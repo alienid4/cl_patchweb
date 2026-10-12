@@ -446,7 +446,7 @@
   }
 
   // 下鑽：開視窗顯示 /api/findings 篩出的明細（可排序、可匯出此清單）
-  async function openFindings(title, params) {
+  async function openFindings(title, params, keep) {   // keep＝重開時保留的畫面狀態（存檔後刷新不要把人踢回原點）
     var box = U.el('div');
     var cols = [['host', '主機'], ['owner', '負責人'], ['severity', '嚴重度'], ['name', '弱點'],
       ['plugin_id', 'Plugin'], ['remediation_due', '原始期限'], ['first_extension_due', '展延上限'], ['exception_due', '例外核准期限'], ['effective_due', '到期日'], ['remark', '備註(Excel)'], ['overdue_days', '逾期天數'],
@@ -480,7 +480,12 @@
     }
     cols = withNote(cols);
     curRows = rows;
-    var self = function () { openFindings(title, params); };
+    // 存檔／批次套用後的刷新：保留搜尋字、到期篩選、檢視方式、統計下鑽、捲動位置（2026-10-12 使用者：容易跳出）
+    var self = function () {
+      var mb = document.getElementById('modal-body');
+      openFindings(title, params, { q: qInput.value, dueOn: Object.assign({}, dueOn), mode: mode, statKey: statKey,
+        scroll: mb ? mb.scrollTop : 0 });
+    };
     function nPluginOf(rs) { var s = {}; rs.forEach(function (r) { s[(r.plugin_id || '') + '|' + (r.name || '')] = 1; }); return Object.keys(s).length; }
     ensureDrillMaxStyle();
     var _mEl = document.querySelector('#modal-overlay .modal'); if (_mEl) _mEl.classList.add('wx-drillmax');   // 下鑽放到接近滿版
@@ -992,8 +997,16 @@
     }
     // 保險：預設的到期篩選若把這份清單整批濾光（有資料卻 0 筆），自動改看全部，不讓人以為沒資料
     if (Object.keys(dueOn).length && allRows.length && !allRows.some(passDue)) { dueOn = {}; paintDue(); }
+    if (keep) {   // 刷新：還原剛才的畫面
+      dueOn = keep.dueOn || {}; paintDue();
+      if (keep.q) { qInput.value = keep.q; fitQ(); }
+      if (keep.statKey && STAT_DEFS[keep.statKey]) statKey = keep.statKey;
+      if (keep.mode) { mode = keep.mode; [bO, bP, bH].forEach(function (b) { b.classList.remove('active'); });
+        ({ byowner: bO, byplugin: bP, byhost: bH }[mode] || bO).classList.add('active'); }
+    }
     applyFilter();   // 先套預設的到期篩選再畫
     draw();
+    if (keep && keep.scroll) { var _mb = document.getElementById('modal-body'); if (_mb) _mb.scrollTop = keep.scroll; }
   }
 
   var PROGRESS_OPTS = [['', '（不變）'], ['處理中', '處理中'], ['要申請展延', '要申請展延'],
