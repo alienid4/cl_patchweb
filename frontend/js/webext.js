@@ -3135,8 +3135,20 @@
         fn(rows);
       };
     }
-    var full = U.el('button', { class: 'btn btn-secondary btn-sm', text: '完整匯出 (CSV)', title: '原始 Excel 全部欄位' });
-    full.addEventListener('click', guard(function (rows) { exportRawCSV(rows, title + '_完整'); }));
+    // 完整匯出改出 xlsx（2026-10-12：CSV 貼回原檔會走樣）：原檔欄序、日期／數字型別還原、不換行，承辦欄接最後
+    var full = U.el('button', { class: 'btn btn-secondary btn-sm', text: '完整匯出 (Excel)', title: '原始 Excel 全部欄位，可整段貼回原檔' });
+    full.addEventListener('click', guard(async function (rows) {
+      var ids = rows.map(function (r) { return r.id; }).filter(function (x) { return x != null; });
+      try {
+        var r = await fetch('/api/export/rows', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ids: ids, title: (title || '弱點清單') + '_完整' }) });
+        if (!r.ok) throw new Error(r.status);
+        var blob = await r.blob(); var url = URL.createObjectURL(blob);
+        var a = U.el('a', { href: url, download: (title || '弱點清單').replace(/[\\/:*?"<>|]/g, '_') + '_完整.xlsx' });
+        document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+        if (UI && UI.toast) UI.toast('已匯出 ' + ids.length + ' 筆（Excel）', 'success');
+      } catch (e) { exportRawCSV(rows, title + '_完整'); }   // 伺服器匯出失敗就退回 CSV
+    }));
     var simple = U.el('button', { class: 'btn btn-secondary btn-sm', text: '簡易匯出 (CSV)', title: '只匯常用幾欄' });
     simple.addEventListener('click', guard(function (rows) { exportRowsCSV(SIMPLE_FINDING_COLS, rows, title + '_簡易'); }));
     // 標記成「清單匯出」：全站統一匯出(wireUnifiedExport)看到這個標記就放行，不改成下載整份原封 Excel

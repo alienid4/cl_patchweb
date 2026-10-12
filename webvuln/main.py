@@ -1136,6 +1136,36 @@ def api_export(batch_id: int | None = None, department: str | None = None,
     )
 
 
+class ExportRowsIn(BaseModel):
+    ids: list[int]
+    title: str | None = None
+
+
+@app.post("/api/export/rows")
+def api_export_rows(body: ExportRowsIn, db: Session = Depends(get_db)):
+    """清單完整匯出（xlsx）：原檔欄序、日期／數字型別還原、不換行，承辦欄接在最後，可整段貼回原 Excel。"""
+    if not body.ids:
+        raise HTTPException(status_code=400, detail="沒有要匯出的資料")
+    if len(body.ids) > 20000:
+        raise HTTPException(status_code=400, detail="一次最多 20000 筆")
+    allowed = {f.id for f in db.execute(select(Finding).where(Finding.id.in_(body.ids))).scalars().all()
+               if query._in_view(f)}   # 登入範圍外的不匯
+    info = {}
+    rb = query._row_builder(db, dt.date.today())
+    for f in db.execute(select(Finding).where(Finding.id.in_(list(allowed)))).scalars().all():
+        d = rb(f)
+        info[f.id] = {"progress": {"等複掃": "結案申請中"}.get(d["progress"], d["progress"]) or None,
+                      "progress_state": d["progress_state"], "target_date": d["target_date"], "track_note": d["track_note"]}
+    wb, filename = export.build_rows_workbook(db, [i for i in body.ids if i in allowed], info)
+    if body.title:
+        import re as _re
+        filename = _re.sub(r'[\\/:*?"<>|]', "_", body.title)[:80] + ".xlsx"
+    disp = f"attachment; filename*=UTF-8''{quote(filename)}"
+    return Response(content=export.to_bytes(wb),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": disp})
+
+
 # 靜態前端掛在最後（/api/* 先比對到，其餘落到這裡）
 if _FRONTEND.exists():
     app.mount("/", StaticFiles(directory=str(_FRONTEND), html=True), name="frontend")
