@@ -89,13 +89,9 @@ def _js_calc(rows, H):
                 apv = True
         elif r["stage"] == "原始修補期限" and dd is not None and dd - LEAD <= H:
             sa = True
-        p = r["progress"]
-        if p == "展延送審中":
-            pend = r["stage"] not in ("首次展延中", "例外管理中")
-        elif p == "例外送審中":
-            pend = r["stage"] != "例外管理中"
-        else:
-            pend = False
+        # 2026-10-19 統一口徑（query.apply_bucket／webext.js applyTree）：標了送審中、且不是有效的已核准 → 送審中
+        #（含核准已過期、承辦已送續申請的列）；有效的已核准一律算已核准
+        pend = r["progress"] in ("展延送審中", "例外送審中")
         sub = (not apv) and pend
         if apv:
             sets["app"].add(r["id"])
@@ -147,7 +143,6 @@ def test_indep_partition_all_horizons(client, horizon):
         assert js["not"] == na
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: applyTree KS 葉子排除 pend，但已反映核准又到期的送審中列落在 sa，葉子相加 < 應申請未申請")
 def test_indep_tree_leaves_sum_to_sa(client):
     """applyTree 的 KS 葉子（排除 pend）應相加＝應申請未申請；若 saRows 有送審中值會漏算。"""
     meta = _setup_mixed(client)
@@ -196,7 +191,6 @@ def test_indep_compare_two_imports(client):
     assert near_exc["id"] in _ids_of(client, applied="true")
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: 列欄位 submitted 沒排除已核准(展延中標例外送審中)，跟 submitted 清單口徑不一致")
 def test_indep_row_flag_submitted_matches_list(client):
     _setup_mixed(client)
     rows = client.get("/api/findings").json()
@@ -350,7 +344,6 @@ def test_indep_progress_validation(client, val, ok):
     assert (r.status_code == 200) == ok, (val, r.status_code, r.text)
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: set_overlay 驗證進度前已改 note/owner；批次迴圈繼續 commit 把失敗筆的其他欄位寫進去")
 def test_indep_bulk_invalid_progress_no_partial_write(client, session):
     """批次帶不認得的進度＋備註：整筆應失敗，備註不應被偷偷寫進去。"""
     _imp(client, [dict(sheet_key="s1", plugin_id=str(i), name="n", host=f"p{i}", severity="High",

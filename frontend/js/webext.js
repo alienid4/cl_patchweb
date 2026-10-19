@@ -274,12 +274,6 @@
   var PROGRESS_SET = ['處理中', '要申請展延', '要申請例外', '等複掃'].concat(SUBMIT_SET);
   function noteNoProgress(r) { return !!(r && String(r.track_note || '').trim() && PROGRESS_SET.indexOf(r.progress) < 0); }
   function isSubmitProg(r) { return !!r && SUBMIT_SET.indexOf(r.progress) >= 0; }
-  // 標了送審中、且資安 Excel 還沒反映核准（展延送審中→階段到展延或例外；例外送審中→階段到例外）＝真的在等（同後端 submit_pending）
-  function submitPendingRow(r) {
-    if (!isSubmitProg(r)) return false;
-    if (r.progress === '展延送審中') return r.stage !== '首次展延中' && r.stage !== '例外管理中';
-    return r.stage !== '例外管理中';
-  }
   // 送審中的進度格：琥珀色（跟已核准的綠色分開，一眼看出還在等）；送審逾時加深
   function paintSubmit(td, r) {
     if (!isSubmitProg(r)) return td;
@@ -3079,8 +3073,10 @@
           if (dd != null && dd < H) sa = true;   // 到那天例外／展延已到期
           else { apv = true; c.app++; }
         } else if (r.stage === '原始修補期限' && dd != null && dd - LEAD <= H) sa = true;   // 到那天已過申請時機
-        // 送審中（等核准）：標了送審中、資安還沒反映核准、且不在已核准 → 自己一類，不算應申請未申請（同後端 find）
-        var sub = !apv && submitPendingRow(r);
+        // 送審中（等核准）：標了送審中、且到那天不是有效的已核准 → 自己一類，不算應申請未申請
+        // （含核准已過期、承辦已送續申請的列；同後端 query.apply_bucket，2026-10-19）。
+        // 所以應申請未申請(saRows)裡不會有送審中的列，底下五個葉子相加＝應申請未申請。
+        var sub = !apv && isSubmitProg(r);
         if (sub) { c.sub++; if (r.progress_state === '送審逾時') c.stale++; }
         else if (sa) { c.sa++; saRows.push(r); if (ap) c.exp++; }
         if (apv || sa || sub) c.need++; else c.not++;

@@ -214,3 +214,38 @@ def test_audit_text_renders_submitted():
     t2 = changes._audit_text(str({"progress": "展延送審中→（資安已核准，自動解除）", "stage": "首次展延中", "due": "2027-01-19"}))
     assert t2.startswith("處理進度：展延送審中（等核准） → （資安已核准，自動解除）")
     assert "處置階段 → 首次展延中" in t2 and "到期日 → 2027-01-19" in t2
+
+
+def test_expired_approval_not_applied_without_horizon(client):
+    """2026-10-19 統一口徑：不給 horizon＝今天（同 horizon=0）。例外／展延今天已過期＝失去例外管理，
+    不算已核准 → 應申請未申請；標了送審中（承辦已送續申請）→ 送審中；送審中的核准過期不會被自動解除。"""
+    fs = _batch1() + [
+        _f(6, remediation_due=d(-60), exception_due=d(-2), remark="例外管理(iForm_6)"),        # F：例外已過期
+        _f(7, remediation_due=d(-60), first_extension_due=d(-1), remark="首次展延(iForm_7)"),  # G：展延已過期
+    ]
+    _imp(client, fs, "a.xlsx")
+    ids = _ids(client)
+    for h in (None, 0):
+        sa, sub, ap = _check_partition(client, h)
+        assert {"10.40.0.6", "10.40.0.7"} <= sa and not ({"10.40.0.6", "10.40.0.7"} & ap)
+    r = client.get("/api/report").json()
+    assert {"10.40.0.6", "10.40.0.7"} <= {x["host"] for x in r["need_apply_list"]}
+    assert r["applied_count"] == 1                     # 只剩 D（例外到 d(90)）
+    assert client.get("/api/summary").json()["should_apply"] == r["need_apply_count"]
+
+    _mark(client, ids["10.40.0.6"], "例外送審中")
+    _mark(client, ids["10.40.0.7"], "展延送審中")      # 展延已過期又標展延送審中：核准已失效，照樣等核准
+    assert _hosts(client, submitted="true") == {"10.40.0.6", "10.40.0.7"}
+    rows = {x["host"]: x for x in client.get("/api/findings").json()}
+    assert rows["10.40.0.7"]["progress_state"] == "等核准" and rows["10.40.0.7"]["submitted"] is True
+    assert rows["10.40.0.7"]["should_apply"] is False
+    _check_partition(client)
+
+    # 重匯同一份：過期的核准不是「資安已核准」，標記保留
+    _imp(client, fs, "b.xlsx")
+    assert _hosts(client, submitted="true") == {"10.40.0.6", "10.40.0.7"}
+    c = client.get("/api/compare").json()
+    m = {x["key"]: x for x in c["metrics"]}
+    rep = client.get("/api/report").json()
+    assert (m["need_apply"]["cur"], m["submitted"]["cur"], m["applied"]["cur"]) == \
+        (rep["need_apply_count"], rep["submitted_count"], rep["applied_count"])
