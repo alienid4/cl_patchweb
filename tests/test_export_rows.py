@@ -6,9 +6,9 @@ from openpyxl import load_workbook
 
 
 def test_export_rows_xlsx_types_and_order(client):
-    raw = {"Plugin ID": "242168", "Host": "10.93.19.5", "Port": "443", "修補期限": "2026/07/19",
+    raw = {"Plugin ID": "242168", "Host": "10.30.19.5", "Port": "443", "修補期限": "2026/07/19",
            "Description": "line1\nline2", "編號": "0012"}
-    fs = [dict(sheet_key="s1", plugin_id="242168", name="v", host="10.93.19.5", severity="High", department="A",
+    fs = [dict(sheet_key="s1", plugin_id="242168", name="v", host="10.30.19.5", severity="High", department="A",
                owner="x", remediation_due="2026-07-19", close_status="未結案", raw=raw)]
     r = client.post("/api/import", json={"source_file": "t.xlsx", "findings": fs,
                                          "sheet_columns": {"s1": ["Plugin ID", "Host", "Port", "修補期限", "Description", "編號"]}})
