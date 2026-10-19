@@ -3146,7 +3146,7 @@
       '.wx-hz-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}' +
       '.wx-hz-chip{border:1px solid #cfdcd5;background:#fff;color:#2a3430;border-radius:999px;padding:3px 12px;font-size:13px;cursor:pointer}' +
       '.wx-hz-chip:hover{border-color:#1a7f4b;color:#0f5f35}.wx-hz-chip.on{background:#c45a1c;border-color:#c45a1c;color:#fff;font-weight:700}' +
-      '@media (max-width:760px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root root" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "not not not not not"}}';
+      '@media (max-width:1200px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root root" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "not not not not not"}}';
     document.head.appendChild(st);
   }
 
