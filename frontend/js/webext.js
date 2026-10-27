@@ -2565,7 +2565,8 @@
   // ---- 每週自動寄信排程（Super Admin；2026-10-27）：設定／預覽／紀錄 三個頁籤，不做一頁到底 ----
   // 以前的「每週一 08:00 自動寄」其實沒有任何排程在跑；現在由伺服器內建排程負責，這裡是它的控制台。
   var AM_WEEKDAYS = ['週一', '週二', '週三', '週四', '週五', '週六', '週日'];
-  var AM_STATUS = { sent: '本週已寄出', test: '本週已用測試模式寄出', running: '本週寄送中', missed: '本週漏寄', error: '本週寄送出錯' };
+  var AM_STATUS = { sent: '本週已寄出', test: '本週已用測試模式寄出', running: '本週寄送中', missed: '本週漏寄', error: '本週寄送出錯（未寄出）',
+    retry: '本週寄不出，補寄截止前每 10 分鐘自動重試', interrupted: '本週寄送中斷（未自動重寄，請看發信紀錄）' };
   var AM_TRIGGER = { schedule: '排程', run_now: '立即寄出', test_run: '完整測試' };
   async function amSend(method, url, body) {
     var r = await fetch(url, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -2605,14 +2606,24 @@
     UI.openModal('自動寄信排程（Super Admin）', box, { sticky: true, wide: true });
     function myTestAddr() { var s = data.settings || {}; return (s.test_addresses && s.test_addresses.length) ? s.test_addresses.join(', ') : (data.my_email || ''); }
     function redraw(d) { if (d) data = d; box.innerHTML = ''; build(); }
+    var bannerHost = U.el('div');
+    function refreshBanner() { bannerHost.innerHTML = ''; bannerHost.appendChild(banner()); }
 
     function banner() {
       var s = data.settings || {}; var wrap = U.el('div');
       var line = '伺服器現在時間：' + (data.server_now || '').replace('T', ' ') + '（' + (data.server_tz || '') + '）　·　' +
         (s.enabled ? ('下次寄送：' + (data.next_run ? data.next_run.replace('T', ' ') : '—')) : '排程未開啟') +
         (data.this_week_status ? '　·　' + (AM_STATUS[data.this_week_status] || data.this_week_status) : '') +
-        (s.paused_week ? '　·　已暫停 ' + s.paused_week : '');
+        '';
       wrap.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left' }, [U.el('span', { text: line })]));
+      if (s.paused_week) {   // 暫停中：看得到是哪一週，一鍵取消（2026-10-27 獨立測試回饋）
+        var unp = U.el('button', { class: 'btn btn-secondary btn-sm', text: '取消暫停', style: 'margin-left:10px' });
+        unp.addEventListener('click', async function () {
+          try { var d = await amSend('POST', '/api/auto-mail/pause-week', { week: '' }); UI.toast('已取消暫停', 'success'); redraw(d); }
+          catch (e) { UI.toast(e.message, 'error'); }
+        });
+        wrap.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:700' }, [U.el('span', { text: '已暫停 ' + s.paused_week + '（這一週不自動寄信）' }), unp]));
+      }
       if (s.test_mode) {
         wrap.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;background:#fff4e5;border:1px solid #f0a33a;color:#8a4b00;font-weight:700' },
           [U.el('span', { text: '⚠ 測試模式開啟中：排程寄送的每一封都只會寄到 ' + (s.test_addresses || []).join('、') + '，正式收件人不會收到。確認沒問題後記得關閉。' })]));
@@ -2796,7 +2807,7 @@
             j = await amSend('POST', '/api/auto-mail/run-now', { confirm: true, force: true });
           }
           showResult(j, '立即寄出'); UI.toast('寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success');
-          data = await jget('/api/auto-mail');
+          data = await jget('/api/auto-mail'); refreshBanner();   // 本週狀態／下次寄送跟著更新
         } catch (e) { UI.toast(e.message, 'error'); }
         finally { bNow.disabled = false; bNow.textContent = '立即寄出一次'; }
       });
@@ -2859,7 +2870,7 @@
     }
 
     function build() {
-      box.appendChild(banner());
+      refreshBanner(); box.appendChild(bannerHost);
       renderTabs(box, [{ label: '設定', render: renderSettings }, { label: '預覽', render: renderPreview }, { label: '紀錄', render: renderLog }], 'automail');
     }
     build();

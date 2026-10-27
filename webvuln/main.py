@@ -904,6 +904,7 @@ _ACTION_LABEL = {
     "auto_mail_run_now": "自動寄信：立即寄出",
     "auto_mail_run": "自動寄信：排程寄出",
     "auto_mail_missed": "自動寄信：漏寄",
+    "auto_mail_interrupted": "自動寄信：寄送中斷",
     "auto_mail_pause": "自動寄信：暫停本週",
 }
 
