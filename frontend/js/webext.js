@@ -264,6 +264,10 @@
     if (key === 'progress' && SUBMIT_SET.indexOf(v) >= 0) {
       return v + '（等核准）' + ((r.progress_state === '送審逾時' && r.submit_days != null) ? '⚠ 已 ' + r.submit_days + ' 天' : '');
     }
+    // 資安已確認結案（2026-10-28）：一律帶「待 Excel 更新」，絕不只寫「已結案」；確認逾期加「⚠ 已 N 天」
+    if (key === 'progress' && v === CONF_PROG) {
+      return '資安已確認結案（待 Excel 更新）' + ((r.progress_state === '確認逾期未更新' && r.confirm_days != null) ? '⚠ 已 ' + r.confirm_days + ' 天' : '');
+    }
     if (key === 'overdue_days') return (v != null && v > 0) ? String(v) : '—';
     return v == null ? '' : String(v);
   }
@@ -271,11 +275,23 @@
   // ⚠ 待補進度：追蹤備註有寫、處理進度沒設（2026-10-06：寫了「修補完畢」卻忘了設等複掃，狀態沒轉卻以為轉了）
   // 送審中（等核准）（2026-10-19）：承辦已送展延／例外申請、資安還沒核准（Excel 還沒更新）
   var SUBMIT_SET = ['展延送審中', '例外送審中'];
-  var PROGRESS_SET = ['處理中', '要申請展延', '要申請例外', '等複掃'].concat(SUBMIT_SET);
+  // 資安已確認結案（待 Excel 更新）（2026-10-28）：資安已確認修好、Excel 還沒更新；系統當已結（不在未結清單裡），要附證據
+  var CONF_PROG = '資安已確認結案';
+  var PROGRESS_SET = ['處理中', '要申請展延', '要申請例外', '等複掃'].concat(SUBMIT_SET).concat([CONF_PROG]);
+  function isConfProg(r) { return !!r && r.progress === CONF_PROG; }
   function noteNoProgress(r) { return !!(r && String(r.track_note || '').trim() && PROGRESS_SET.indexOf(r.progress) < 0); }
   function isSubmitProg(r) { return !!r && SUBMIT_SET.indexOf(r.progress) >= 0; }
   // 送審中的進度格：琥珀色（跟已核准的綠色分開，一眼看出還在等）；送審逾時加深
   function paintSubmit(td, r) {
+    if (isConfProg(r)) {   // 資安已確認：青綠色（跟送審中琥珀、Excel 已結案分開）；確認逾期未更新加深
+      var cst = r.progress_state === '確認逾期未更新';
+      td.style.color = cst ? '#7a4a00' : '#0b6e5f'; td.style.fontWeight = '600';
+      td.style.background = cst ? '#ffe9cc' : '#e3f6f1';
+      td.title = '資安已確認結案，Excel 還沒更新（系統當已結）' + (r.confirm_by ? '；確認人 ' + r.confirm_by : '')
+        + (r.confirm_date ? '；' + r.confirm_date : '') + (r.confirm_basis ? '；依據 ' + r.confirm_basis : '')
+        + (cst ? '；已超過門檻天數 Excel 仍未結案，請追資安更新' : '');
+      return td;
+    }
     if (!isSubmitProg(r)) return td;
     var stale = r.progress_state === '送審逾時';
     td.style.color = stale ? '#a04a00' : '#b9770e'; td.style.fontWeight = '600';
@@ -290,10 +306,11 @@
   //      要申請＝要申請展延／例外；送審中（等核准）＝展延送審中／例外送審中（2026-10-19）；
   //      結案申請中＝等複掃（使用者 2026-10-06 改名；存的值仍是「等複掃」）
   function dispoStats(rs) {
-    var st = { total: rs.length, overdue: 0, notdue: 0, orig: 0, ext: 0, exc: 0, todo: 0, wip: 0, sub: 0, subext: 0, subexc: 0, pend: 0, rescan: 0, notewarn: 0, pendstale: 0 };
+    var st = { total: rs.length, overdue: 0, notdue: 0, orig: 0, ext: 0, exc: 0, todo: 0, wip: 0, sub: 0, subext: 0, subexc: 0, pend: 0, rescan: 0, notewarn: 0, pendstale: 0, secok: 0, confstale: 0 };
     rs.forEach(function (r) {
       if (noteNoProgress(r)) st.notewarn++;   // 提醒用旗標，不屬於三組互斥
       if (STAT_DEFS.pendstale.test(r)) st.pendstale++;   // 送審逾時（提醒用旗標，2026-10-19）
+      if (STAT_DEFS.confstale.test(r)) st.confstale++;   // 確認逾期未更新（提醒用旗標，2026-10-28）
       // 時間（互斥，相加＝總）：逾期＝已過真正到期日；未逾期＝其餘（還在期限內／無到期日）
       if (r.overdue_days != null && r.overdue_days > 0) st.overdue++;
       else st.notdue++;
@@ -309,6 +326,7 @@
         if (r.progress === '要申請展延') st.subext++; else st.subexc++;
       }
       else if (isSubmitProg(r)) st.pend++;
+      else if (isConfProg(r)) st.secok++;   // 只會出現在「全部／資安已確認」清單（未結清單已排除）
       else st.todo++;
     });
     return st;
@@ -322,7 +340,7 @@
     orig: { label: '原始修補', grp: 'stage', test: function (r) { return r.stage !== '首次展延中' && r.stage !== '例外管理中'; } },
     ext: { label: '展延', grp: 'stage', test: function (r) { return r.stage === '首次展延中'; } },
     exc: { label: '例外', grp: 'stage', test: function (r) { return r.stage === '例外管理中'; } },
-    todo: { label: '尚未修補', grp: 'prog', test: function (r) { return r.progress !== '處理中' && r.progress !== '等複掃' && r.progress !== '要申請展延' && r.progress !== '要申請例外' && !isSubmitProg(r); } },
+    todo: { label: '尚未修補', grp: 'prog', test: function (r) { return r.progress !== '處理中' && r.progress !== '等複掃' && r.progress !== '要申請展延' && r.progress !== '要申請例外' && !isSubmitProg(r) && !isConfProg(r); } },
     wip: { label: '修補中', grp: 'prog', test: function (r) { return r.progress === '處理中'; } },
     sub: { label: '要申請展延／例外', grp: 'prog', test: function (r) { return r.progress === '要申請展延' || r.progress === '要申請例外'; } },
     rescan: { label: '結案申請中', grp: 'prog', test: function (r) { return r.progress === '等複掃'; } },
@@ -332,9 +350,11 @@
     pend: { label: '送審中（等核准）', grp: 'prog', test: isSubmitProg },
     notewarn: { label: '⚠ 待補進度', grp: 'warn', test: noteNoProgress },
     pendstale: { label: '⚠ 送審逾時', grp: 'warn', test: function (r) { return isSubmitProg(r) && r.progress_state === '送審逾時'; } },
+    secok: { label: '資安已確認（待更新）', grp: 'prog', test: isConfProg },
+    confstale: { label: '⚠ 確認逾期未更新', grp: 'warn', test: function (r) { return isConfProg(r) && r.progress_state === '確認逾期未更新'; } },
   };
   // 承辦進度互斥各類（相加＝總）；依負責人／依弱點表的欄、統計膠囊都用這份（2026-10-19 加送審中）
-  var PROG_COL_KEYS = ['todo', 'wip', 'subext', 'subexc', 'pend', 'rescan'];
+  var PROG_COL_KEYS = ['todo', 'wip', 'subext', 'subexc', 'pend', 'rescan', 'secok'];
 
   // 表格儲存格：Excel 有填但備註沒有申請紀錄的展延上限／例外核准期限＝不算數，標灰並說明
   // （使用者 2026-10-05：看得出是原始資料的問題，不會誤以為已經展延）
@@ -989,7 +1009,7 @@
     var STAT_GROUPS = [
       { title: '時間（互斥）', color: '#a3342d', keys: ['overdue', 'notdue'] },
       { title: '承辦進度（互斥）', color: '#1a7f4b', keys: PROG_COL_KEYS },
-      { title: '提醒', color: '#b9770e', keys: ['notewarn', 'pendstale'], hideZero: true },   // 備註有寫、進度沒設；送審逾時（另一把尺，不跟上面相加）
+      { title: '提醒', color: '#b9770e', keys: ['notewarn', 'pendstale', 'confstale'], hideZero: true },   // 備註有寫、進度沒設；送審逾時（另一把尺，不跟上面相加）
     ];
     function renderStats(st) {
       statsEl.innerHTML = '';
@@ -1006,7 +1026,7 @@
           var chip = U.el('span', { title: '點我只看「' + STAT_DEFS[key].label + '」（再點取消）',
             style: 'display:inline-flex;gap:4px;align-items:baseline;padding:3px 10px;border:1px solid ' + (active ? g.color : '#dfe8e3') + ';border-radius:999px;cursor:pointer;background:' + (active ? g.color : '#f7faf8') }, [
             U.el('span', { text: STAT_DEFS[key].label, style: 'font-size:13.5px;color:' + (active ? '#fff' : '#6b7a73') }),
-            U.el('b', { text: String(st[key]), style: 'font-size:15px;color:' + (active ? '#fff' : (key === 'overdue' ? '#c0392b' : (key === 'notewarn' || key === 'pendstale') ? '#b9770e' : '#2a3430')) })]);
+            U.el('b', { text: String(st[key]), style: 'font-size:15px;color:' + (active ? '#fff' : (key === 'overdue' ? '#c0392b' : (key === 'notewarn' || key === 'pendstale' || key === 'confstale') ? '#b9770e' : '#2a3430')) })]);
           chip.addEventListener('click', function () { statKey = (statKey === key) ? null : key; draw(); });
           statsEl.appendChild(chip);
         });
@@ -1047,7 +1067,30 @@
 
   var PROGRESS_OPTS = [['', '（不變）'], ['處理中', '處理中'], ['要申請展延', '要申請展延'],
     ['要申請例外', '要申請例外'], ['展延送審中', '展延送審中（等核准）'], ['例外送審中', '例外送審中（等核准）'],
-    ['等複掃', '結案申請中'], ['__clear__', '清除進度']];
+    ['等複掃', '結案申請中'], [CONF_PROG, '資安已確認結案（待 Excel 更新）'], ['__clear__', '清除進度']];
+
+  // 資安已確認結案的證據欄（確認人／確認日期／依據）：單筆編輯與批次共用（2026-10-28）
+  function confirmFields(init) {
+    init = init || {};
+    var CS = 'display:block;width:100%;margin:2px 0 8px;padding:7px;border:1px solid #9fd6c8;border-radius:6px;font-size:14px;font-family:inherit';
+    var by = U.el('input', { type: 'text', value: init.confirm_by || '', placeholder: '例：資安部 王小明', style: CS });
+    var dt = U.el('input', { type: 'date', value: init.confirm_date || '', max: new Date().toISOString().slice(0, 10), style: CS });
+    var basis = U.el('input', { type: 'text', value: init.confirm_basis || '', placeholder: '例：email 主旨「10/27 複測結果」／iForm 編號', style: CS });
+    var box = U.el('div', { style: 'display:none;margin:-4px 0 12px;padding:10px 12px;border:1px solid #9fd6c8;background:#f1fbf8;border-radius:8px;text-align:left' }, [
+      U.el('div', { style: 'font-weight:700;color:#0b6e5f;margin-bottom:4px', text: '資安已確認結案的證據（三項都要填）' }),
+      U.el('div', { class: 'empty-hint', style: 'margin:0 0 6px', text: '系統會把這筆當已結案（不算未結／逾期／需申請）；Excel 不會被改，Excel 更新為結案後匯入時自動解除。' }),
+      U.el('label', { text: '確認人' }), by, U.el('label', { text: '確認日期（不能晚於今天）' }), dt, U.el('label', { text: '依據' }), basis]);
+    return {
+      box: box, by: by, date: dt, basis: basis,
+      show: function (on) { box.style.display = on ? 'block' : 'none'; },
+      missing: function () {
+        var m = [];
+        if (!by.value.trim()) m.push('確認人'); if (!dt.value) m.push('確認日期'); if (!basis.value.trim()) m.push('依據');
+        return m;
+      },
+      values: function () { return { confirm_by: by.value.trim(), confirm_date: dt.value, confirm_basis: basis.value.trim() }; },
+    };
+  }
 
   // 批次改狀態：對已勾選 N 筆套同一組疊加欄（負責人／部門／進度／預計完成日／備註）。詳細預覽後才套。
   function openBatchStatus(ids, onDone) {
@@ -1067,6 +1110,10 @@
     var fDept = rowField('部門', U.el('input', { list: 'webext-depts', placeholder: '改部門為…' }));
     var progSel = U.el('select'); PROGRESS_OPTS.forEach(function (o) { progSel.appendChild(U.el('option', { value: o[0], text: o[1] })); });
     var fProg = rowField('處理進度', progSel);
+    // 選「資安已確認結案」→ 證據欄出現一次，套到全部勾選的列（2026-10-28）
+    var bConf = confirmFields(); box.appendChild(bConf.box);
+    function updBConf() { bConf.show(fProg.use.checked && progSel.value === CONF_PROG); }
+    progSel.addEventListener('change', updBConf); fProg.use.addEventListener('change', updBConf);
     var fTarget = rowField('預計完成日', U.el('input', { type: 'date' }));
     var fNote = rowField('追蹤備註', U.el('input', { placeholder: '管理追蹤備註' }));
     box.appendChild(_datalist('webext-owners', _ownerList));
@@ -1084,6 +1131,10 @@
         body.set_progress = true; body.progress = progSel.value === '__clear__' ? '' : progSel.value;
         var _po = PROGRESS_OPTS.filter(function (o) { return o[0] === progSel.value; })[0];
         changes.push('處理進度 → ' + (body.progress ? (_po ? _po[1] : body.progress) : '（清除）'));
+        if (body.progress === CONF_PROG) {
+          Object.assign(body, bConf.values());
+          changes.push('　證據：' + [body.confirm_by || '（缺確認人）', body.confirm_date || '（缺日期）', body.confirm_basis || '（缺依據）'].join('／'));
+        }
       }
       if (fTarget.use.checked) { body.set_target = true; body.target_date = fTarget.el.value; changes.push('預計完成日 → ' + (body.target_date || '（清除）')); }
       if (fNote.use.checked) { body.set_note = true; body.note = fNote.el.value; changes.push('追蹤備註 → ' + (body.note || '（清除）')); }
@@ -1098,19 +1149,21 @@
       preview.appendChild(U.el('div', { class: 'empty-hint', style: 'margin-top:4px', text: '（無權限的筆數會自動略過並列出）' }));
     }
     [fOwner, fDept, fProg, fTarget, fNote].forEach(function (f) { f.use.addEventListener('change', refresh); f.el.addEventListener('input', refresh); f.el.addEventListener('change', refresh); });
+    [bConf.by, bConf.date, bConf.basis].forEach(function (el) { el.addEventListener('input', refresh); el.addEventListener('change', refresh); });
     refresh();
 
     var apply = U.el('button', { class: 'btn btn-primary', text: '確認套用' });
     apply.addEventListener('click', async function () {
       var c = collect();
       if (!c.changes.length) { UI.toast('請至少勾一個要改的欄位', 'error'); return; }
+      if (c.body.progress === CONF_PROG && bConf.missing().length) { UI.toast('資安已確認結案要附證據，缺：' + bConf.missing().join('、'), 'error'); return; }
       if (!window.confirm('對 ' + ids.length + ' 筆套用：\n' + c.changes.join('\n') + '\n\n確定？')) return;
       apply.disabled = true; apply.textContent = '套用中…';
       try {
         var r = await fetch('/api/findings/bulk-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c.body) });
         var j = await r.json();
         if (!r.ok) { UI.toast(j.detail || '失敗', 'error'); apply.disabled = false; apply.textContent = '確認套用'; return; }
-        UI.toast('已套用 ' + j.applied + ' 筆' + (j.skipped.length ? ('，略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('，失敗 ' + j.failed.length) : ''), j.failed.length ? 'error' : 'success');
+        UI.toast('已套用 ' + j.applied + ' 筆' + (j.skipped.length ? ('，略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('，失敗 ' + j.failed.length + '：' + (j.failed[0].error || '')) : ''), j.failed.length ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
       } catch (e) { UI.toast('套用時發生錯誤', 'error'); apply.disabled = false; apply.textContent = '確認套用'; }
     });
@@ -1234,8 +1287,10 @@
       U.el('option', { value: '展延送審中', text: '展延送審中（等核准）（已送資安、Excel 還沒更新）' }),
       U.el('option', { value: '例外送審中', text: '例外送審中（等核准）（已送資安、Excel 還沒更新）' }),
       U.el('option', { value: '等複掃', text: '結案申請中（承辦回報做完、等資安複掃確認結案）' }),
+      U.el('option', { value: CONF_PROG, text: '資安已確認結案（待 Excel 更新）（要附證據）' }),
     ]);
     progress.value = row.progress || '';
+    var conf = confirmFields(row);   // 選「資安已確認結案」才出現（2026-10-28）
     var note = U.el('textarea', { rows: '4' });
     note.value = row.track_note || '';
     [owner, dept, target, progress, note].forEach(function (i) { i.style.cssText = 'display:block;width:100%;margin:4px 0 12px;padding:8px;border:1px solid #e3e6ea;border-radius:6px;font-size:14px;font-family:inherit'; });
@@ -1243,7 +1298,7 @@
       U.el('p', { class: 'empty-hint', text: title }),
       U.el('label', { text: '負責人（留空＝取消覆蓋、回到 Excel 值）' }), owner,
       U.el('label', { text: '部門（負責人可能是別單位的人；留空＝回到 Excel 值）' }), dept,
-      U.el('label', { text: '處理進度（系統內自己標，不碰 Excel；結論仍以資安 Excel 為主）' }), progress,
+      U.el('label', { text: '處理進度（系統內自己標，不碰 Excel；結論仍以資安 Excel 為主）' }), progress, conf.box,
       U.el('label', { text: '預計完成日（承辦回報預計哪天做完；留空＝清除。供主管週報彙總）' }), target,
       U.el('label', { text: '追蹤備註（承辦回報：何時做什麼動作。只存系統，不會動到 Excel 原備註）' }), note,
       _datalist('webext-owners', _ownerList),
@@ -1257,6 +1312,8 @@
         : (SUBMIT_SET.indexOf(v) >= 0) ? '⚠ 送審中（等核准）：資安核准前到期日不變、仍算未結／逾期；請附上已送出的申請單或 iForm 截圖。資安 Excel 更新後系統會自動解除。' : '';
     }
     progress.addEventListener('change', updAttHint); updAttHint();
+    function updConf() { conf.show(progress.value === CONF_PROG); }
+    progress.addEventListener('change', updConf); updConf();
     // 防呆：這筆已在首次展延中又選「要申請展延」→ 展延只能一次，下一步應申請例外（使用者 2026-10-06）
     // 送審中比照要申請（2026-10-19）：展延送審中≈要申請展延、例外送審中≈要申請例外
     var stageHint = U.el('div', { style: 'display:none;margin:-6px 0 12px;padding:8px 10px;border:1px solid #f0c27b;background:#fff8ec;border-radius:6px;font-size:13.5px;text-align:left' });
@@ -1319,13 +1376,17 @@
         UI.toast('這筆已在展延中，建議改成「' + (progress.value === '展延送審中' ? '例外送審中' : '要申請例外') + '」；確定要照原樣存，再按一次存檔', 'error');
         return;
       }
+      if (progress.value === CONF_PROG && conf.missing().length) {
+        UI.toast('資安已確認結案要附證據，缺：' + conf.missing().join('、'), 'error'); conf.box.scrollIntoView({ block: 'nearest' }); return;
+      }
       if (String(note.value || '').trim() && !progress.value) { showWarn(); return; }
       doSave();
     });
     async function doSave() {
       var r = await fetch('/api/findings/' + row.id + '/overlay', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ set_owner: true, owner: owner.value, set_department: true, department: dept.value, set_target: true, target_date: target.value, set_progress: true, progress: progress.value, set_note: true, note: note.value })
+        body: JSON.stringify(Object.assign({ set_owner: true, owner: owner.value, set_department: true, department: dept.value, set_target: true, target_date: target.value, set_progress: true, progress: progress.value, set_note: true, note: note.value },
+          progress.value === CONF_PROG ? conf.values() : {}))
       });
       if (!r.ok) { var e = await r.json().catch(function () { return {}; }); UI.toast('存失敗：' + (e.detail || r.status), 'error'); return; }
       UI.closeModal(); UI.toast('已更新', 'success'); if (done) done();
@@ -2890,11 +2951,16 @@
     box.appendChild(U.el('div', { style: 'margin:14px 0 6px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '送審逾時天數' })]));
     var stale = U.el('input', { type: 'number', min: '1', max: '180', value: String(cfg.submit_stale_days || 14) }); stale.style.cssText = FS;
     box.appendChild(U.el('div', { style: 'display:flex;gap:10px;align-items:center' }, [stale, U.el('span', { class: 'empty-hint', style: 'margin:0', text: '天（送審中超過這麼多天資安仍未核准 → 標「送審逾時」、列入待追查；1～180，預設 14）' })]));
+    // 資安已確認結案逾期天數（2026-10-28）：確認日期超過幾天 Excel 仍未結案 → 確認逾期未更新、列入待追查
+    box.appendChild(U.el('div', { style: 'margin:14px 0 6px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '資安已確認逾期天數' })]));
+    var cstale = U.el('input', { type: 'number', min: '1', max: '180', value: String(cfg.confirm_stale_days || 14) }); cstale.style.cssText = FS;
+    box.appendChild(U.el('div', { style: 'display:flex;gap:10px;align-items:center' }, [cstale, U.el('span', { class: 'empty-hint', style: 'margin:0', text: '天（資安已確認結案超過這麼多天 Excel 仍未結案 → 標「確認逾期未更新」、列入待追查；1～180，預設 14）' })]));
     var save = U.el('button', { class: 'btn btn-primary btn-sm', text: '儲存', style: 'margin-top:8px' });
     save.addEventListener('click', async function () {
       var r = await fetch('/api/general-settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_ttl_hours: parseInt(ttl.value, 10) || 12, submit_stale_days: parseInt(stale.value, 10) || 14 }) });
-      if (r.ok) { var j = await r.json().catch(function () { return null; }); if (j) { ttl.value = String(j.session_ttl_hours); stale.value = String(j.submit_stale_days); } }
+        body: JSON.stringify({ session_ttl_hours: parseInt(ttl.value, 10) || 12, submit_stale_days: parseInt(stale.value, 10) || 14,
+          confirm_stale_days: parseInt(cstale.value, 10) || 14 }) });
+      if (r.ok) { var j = await r.json().catch(function () { return null; }); if (j) { ttl.value = String(j.session_ttl_hours); stale.value = String(j.submit_stale_days); cstale.value = String(j.confirm_stale_days); } }
       UI.toast(r.ok ? '已儲存' : '儲存失敗', r.ok ? 'success' : 'error');
     });
     box.appendChild(save);
@@ -3094,6 +3160,11 @@
             { label: '送審中（等核准）', value: s.submitted_count || 0, drill: function () { openFindings('送審中（等核准）', { submitted: 'true' }); } },
             { label: '其中送審逾時（超過 ' + (s.submit_stale_days || 14) + ' 天）', value: s.submitted_stale_count || 0, danger: true,
               drill: function () { openFindings('送審逾時（送審超過 ' + (s.submit_stale_days || 14) + ' 天，資安仍未核准）', { submitted: 'true', _stat: 'pendstale' }); } },
+            // 資安已確認結案（待 Excel 更新）（2026-10-28）：已從上面所有數字扣掉；逾期＝超過門檻天數 Excel 仍未結
+            { label: '資安已確認待更新（逾期 ' + (s.sec_confirmed_stale_count || 0) + '）', value: s.sec_confirmed_count || 0,
+              drill: function () { openFindings('資安已確認結案（待 Excel 更新）', { status: '資安已確認' }); } },
+            { label: '其中確認逾期未更新（超過 ' + (s.confirm_stale_days || 14) + ' 天）', value: s.sec_confirmed_stale_count || 0, danger: true,
+              drill: function () { openFindings('確認逾期未更新（資安確認超過 ' + (s.confirm_stale_days || 14) + ' 天，Excel 仍未結案）', { status: '資安已確認', _stat: 'confstale' }); } },
             { label: '未回報預計完成日', value: s.target.no_target, danger: true, drill: function () { openFindings('未回報預計完成日', { no_target: 'true' }); } },
             { label: '待追查', value: pg.flagged || 0, danger: true, drill: function () { openFindings('待追查（聲稱申請或完成，來源未反映）', { flagged: 'true' }); } },
             // 原「處理進度」那排併進來（2026-10-07：展延送審等四格跟分解表重複，拿掉）
@@ -3154,6 +3225,13 @@
           c.appendChild(U.el('p', { class: 'empty-hint', text: '承辦已送出展延／例外申請，資安還沒核准（Excel 未更新）。到期日不變、仍算未結／逾期；資安 Excel 更新後匯入時自動解除。送審超過 '
             + (s.submit_stale_days || 14) + ' 天標「送審逾時」（目前 ' + (s.submitted_stale_count || 0) + ' 筆），並列入待追查。' }));
           listTab(c, '送審中（等核准）', s.submitted_list || []);
+      } },
+      // 資安已確認（待更新）（2026-10-28）：系統當已結、Excel 還沒更新；附證據欄
+      { label: '資安已確認（待更新）（' + (s.sec_confirmed_list || []).length + '）', render: function (c) {
+          c.appendChild(U.el('p', { class: 'empty-hint', text: '資安已確認修好／結案、來源 Excel 還沒更新。系統已把這些當已結案（不算未結、逾期、需申請）；Excel 原資料沒改。'
+            + 'Excel 改為結案後匯入時自動解除。Excel 未結 ' + (s.excel_unresolved != null ? s.excel_unresolved : '—') + ' ＝ 系統未結 ' + s.unresolved + ' ＋ 資安已確認 ' + (s.sec_confirmed_count || 0)
+            + '。確認超過 ' + (s.confirm_stale_days || 14) + ' 天 Excel 仍未結標「確認逾期未更新」（目前 ' + (s.sec_confirmed_stale_count || 0) + ' 筆），並列入待追查。' }));
+          confirmedTable(c, s.sec_confirmed_list || [], function () { renderReportInto(host); });
       } },
       { label: '待追查（' + (s.flagged_list || []).length + '）', render: function (c) {
           listTab(c, '待追查清單（聲稱申請或完成，來源未反映）', s.flagged_list || []);
@@ -3345,7 +3423,7 @@
     // 應申請未申請底下註明「其中例外／展延已到期」：時間推過例外期限，就失去例外管理
     var saNote = U.el('div', { class: 'wx-node-note' }); NODES.sa.appendChild(saNote);
     // 應申請未申請的承辦進度細分（送審中的列已不在應申請未申請，所以沒有 pend 這格）
-    var KS = PROG_COL_KEYS.filter(function (k) { return k !== 'pend'; });
+    var KS = PROG_COL_KEYS.filter(function (k) { return k !== 'pend' && k !== 'secok'; });   // 資安已確認的列不在未結裡
     KS.forEach(function (k, i) { node(k, STAT_DEFS[k].label, 'n-leaf' + (k === 'todo' ? ' n-todo' : ''), 'p' + i); });
     // 拉霸：0–365 天（使用者 2026-10-07 概念圖），拖拉即時重算上面的分解數字
     var rng = U.el('input', { type: 'range', min: '0', max: '365', step: '1', value: String(H), class: 'wx-hz-range' });
@@ -3662,6 +3740,40 @@
     return true;
   }
 
+  // 週報「資安已確認（待更新）」分頁的表：項次＋證據欄，可排序，每列可 🔍／✏️（2026-10-28）
+  function confirmedTable(host, rows, refresh) {
+    if (!rows.length) { host.appendChild(U.el('p', { class: 'empty-hint', text: '目前沒有資安已確認、待 Excel 更新的弱點。' })); return; }
+    host.appendChild(headWithListExport('資安已確認結案（待 Excel 更新）（' + rows.length + '）', function () { return rows; }));
+    var heads = ['#', '負責人', '弱點', '嚴重度', '主機', '原到期日', '確認人', '確認日期', '依據', '已過天數', '狀態', '部門', '操作'];
+    var table = U.el('table', { class: 'tracking-table' });
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, heads.map(function (h) { return U.el('th', { text: h }); }))]));
+    var tb = U.el('tbody');
+    rows.forEach(function (r, i) {
+      var stTd = U.el('td', { text: r.progress_state || '' });
+      if (r.progress_state === '確認逾期未更新') { stTd.style.color = '#a04a00'; stTd.style.fontWeight = '700'; }
+      var basis = U.el('td', { text: r.confirm_basis || '', title: r.confirm_basis || '', style: 'max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left' });
+      tb.appendChild(U.el('tr', {}, [
+        U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }), U.el('td', { text: r.name || r.plugin_id || '' }),
+        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }), U.el('td', { text: r.effective_due || '—' }),
+        U.el('td', { text: r.confirm_by || '' }), U.el('td', { text: r.confirm_date || '' }), basis,
+        U.el('td', { text: r.confirm_days == null ? '' : String(r.confirm_days) }), stTd, U.el('td', { text: r.department || '' }),
+        opsCell(r, function () { if (refresh) refresh(); })]));
+    });
+    table.appendChild(tb); host.appendChild(table); makeSortable(table);
+  }
+
+  // 列印版：資安已確認（待 Excel 更新）清單＋證據欄（2026-10-28）
+  function confTblHtml(rows, esc) {
+    var t = '資安已確認結案（待 Excel 更新）';
+    if (!rows.length) return '<h3>' + t + '（0）</h3><p class="muted">無。</p>';
+    return '<h3>' + t + '（' + rows.length + '）</h3><table><thead><tr>'
+      + ['#', '負責人', '弱點', '主機', '確認人', '確認日期', '依據', '已過天數', '狀態'].map(function (x) { return '<th>' + x + '</th>'; }).join('')
+      + '</tr></thead><tbody>' + rows.map(function (r, i) {
+        return '<tr>' + [i + 1, r.owner || '', r.name || r.plugin_id || '', r.host || '', r.confirm_by || '', r.confirm_date || '',
+          r.confirm_basis || '', r.confirm_days == null ? '' : r.confirm_days, r.progress_state || ''].map(function (x) { return '<td>' + esc(x) + '</td>'; }).join('') + '</tr>';
+      }).join('') + '</tbody></table>';
+  }
+
   // 列印／存 PDF：開乾淨視窗、純文字表格、觸發瀏覽器列印（可選「另存為 PDF」）
   function printReport(s) {
     var scope = (s.department && s.department !== '全部') ? s.department : '全部門';
@@ -3707,6 +3819,7 @@
       + '<div class="block"><b>申請進度</b><br>'
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
+      + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
       + kv('已核准展延／例外', s.applied_count) + '</div>'
       + '<div class="block"><b>預計完成彙總</b><br>'
       + kv('已回報預計日', s.target.with_target) + kv('未回報', s.target.no_target)
@@ -3719,6 +3832,7 @@
       + tbl('應申請未申請清單', s.need_apply_list)
       + tbl('要申請展延／例外（來源尚未反映）', s.apply_intent_list || [])
       + tbl('送審中（等核准）（已送資安，Excel 尚未更新）', s.submitted_list || [])
+      + confTblHtml(s.sec_confirmed_list || [], esc)
       + tbl('待追查（聲稱申請或完成，來源未反映）', s.flagged_list || [])
       + tbl('逾期清單', s.overdue_list)
       + '<p class="muted" style="margin-top:16px">結論以資安 Excel 為準；「處理進度」為管理人追蹤標註。</p>'
@@ -3761,6 +3875,7 @@
       + '<div class="block"><b>申請進度</b><br>'
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
+      + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
       + kv('已核准展延／例外', s.applied_count) + '</div>'
       + '<h3>近一季未結趨勢（每次匯入）</h3>'
       + (trendRows ? ('<table><thead><tr><th>日期</th><th>未結</th><th>其中逾期</th></tr></thead><tbody>' + trendRows + '</tbody></table>') : '<p class="muted">尚無足夠歷史。</p>')
