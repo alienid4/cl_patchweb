@@ -515,6 +515,10 @@ class OverlayIn(BaseModel):
     note: str | None = None    # 管理追蹤備註
     target_date: str | None = None  # 預計完成日(ISO yyyy-mm-dd)；空字串＝清除
     progress: str | None = None  # 處理進度(處理中/等複掃)；空字串＝清除
+    # 資安已確認結案的證據（progress＝資安已確認結案 時必填；2026-10-28）
+    confirm_by: str | None = None
+    confirm_date: str | None = None
+    confirm_basis: str | None = None
     set_owner: bool = False     # 是否要改負責人
     set_department: bool = False  # 是否要改部門
     set_note: bool = False      # 是否要改追蹤備註
@@ -541,6 +545,7 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
         fields["target_date"] = body.target_date
     if body.set_progress:
         fields["progress"] = body.progress
+        fields.update(_confirm_fields(body))
     if not fields:
         raise HTTPException(status_code=400, detail="沒有要改的欄位")
     try:
@@ -548,9 +553,14 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     security.log_audit(db, username=user.username, action="set_overlay",
-                       target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if k in fields}),
+                       target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if k in fields or k.startswith("confirm_")}),
                        ip=_client_ip(request))
     return r
+
+
+def _confirm_fields(body) -> dict:
+    """有帶的證據欄才傳（沒帶＝沿用原本的，只限原本就是資安已確認結案）。"""
+    return {k: getattr(body, k) for k in ("confirm_by", "confirm_date", "confirm_basis") if getattr(body, k) is not None}
 
 
 class BulkOverlayIn(BaseModel):
@@ -560,6 +570,10 @@ class BulkOverlayIn(BaseModel):
     note: str | None = None
     target_date: str | None = None
     progress: str | None = None
+    # 資安已確認結案的證據：批次一次套同一份（2026-10-28）
+    confirm_by: str | None = None
+    confirm_date: str | None = None
+    confirm_basis: str | None = None
     set_owner: bool = False
     set_department: bool = False
     set_note: bool = False
@@ -583,6 +597,7 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         fields["target_date"] = body.target_date
     if body.set_progress:
         fields["progress"] = body.progress
+        fields.update(_confirm_fields(body))
     if not fields:
         raise HTTPException(status_code=400, detail="沒有要改的欄位")
     if not body.ids:
@@ -600,7 +615,7 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             r1 = cases.set_overlay(db, fid, fields)
             applied += 1
             security.log_audit(db, username=getattr(user, "username", None), action="set_overlay",
-                               target=f"vuln:{r1['vuln_key']}", detail=str({k: v for k, v in r1.items() if k in fields}),
+                               target=f"vuln:{r1['vuln_key']}", detail=str({k: v for k, v in r1.items() if k in fields or k.startswith("confirm_")}),
                                ip=_client_ip(request))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
@@ -960,7 +975,8 @@ def api_set_general_settings(body: dict, request: Request, db: Session = Depends
                              user: User = Depends(require_super)):
     cfg = appsettings.set_general_config(db, body or {})
     security.log_audit(db, username=getattr(user, "username", None), action="general_settings",
-                       detail="session_ttl_hours=%s submit_stale_days=%s" % (cfg.get("session_ttl_hours"), cfg.get("submit_stale_days")),
+                       detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s" % (
+                           cfg.get("session_ttl_hours"), cfg.get("submit_stale_days"), cfg.get("confirm_stale_days")),
                        ip=_client_ip(request))
     return cfg
 

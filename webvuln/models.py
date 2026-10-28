@@ -125,6 +125,10 @@ class Case(Base):
     )
     # 承辦最後推進管線狀態的時間（只在 transition 更新，reconcile 不動）；供可疑聲稱的匯入時間差比對
     status_changed_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    # 資安已確認結案的證據（2026-10-28；只在處理進度＝資安已確認結案時有值，清掉狀態就一起清）
+    confirm_by: Mapped[str | None] = mapped_column(String(100))      # 確認人（資安窗口）
+    confirm_date: Mapped[dt.date | None] = mapped_column(Date)       # 確認日期（≤ 今天）
+    confirm_basis: Mapped[str | None] = mapped_column(String(500))   # 依據：email 主旨／iForm 編號…
 
 
 class AppSetting(Base):

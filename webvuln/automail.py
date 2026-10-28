@@ -432,6 +432,8 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 ["暫無需申請", max(0, rep.get("unresolved", 0) - rep.get("apply_universe", need + sub + app_))],
                 ["送審逾時", rep.get("submitted_stale_count", 0)],
                 ["待追查", (rep.get("progress") or {}).get("flagged", 0)],
+                ["資安已確認待 Excel 更新", rep.get("sec_confirmed_count", 0)],   # 2026-10-28：已從上面各數字扣掉
+                ["　其中超過 %s 天" % rep.get("confirm_stale_days", 14), rep.get("sec_confirmed_stale_count", 0)],
             ]
             jobs.append({
                 "department": dept, "kind": KIND_INV, "kind_label": KIND_LABEL[KIND_INV],

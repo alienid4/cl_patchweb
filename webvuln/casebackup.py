@@ -21,12 +21,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import rowkey
-from .logic import PROGRESS_VALUES
+from .logic import PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
 
 FORMAT = "webvuln-case-backup"
-FIELDS = ("status", "track_note", "note", "target_date", "owner_override", "department_override")
+# confirm_*：資安已確認結案的證據（2026-10-28），跟處理進度一起搬；衝突規則同其他欄
+FIELDS = ("status", "track_note", "note", "target_date", "owner_override", "department_override",
+          "confirm_by", "confirm_date", "confirm_basis")
+_TEXT = ("track_note", "note", "owner_override", "department_override", "confirm_by", "confirm_basis")
 
 
 def _scheme(session: Session) -> str:
@@ -65,9 +68,13 @@ def _norm_item(it: dict) -> dict:
         out["status"] = ""                       # 舊預設「未申請」之類不搬
     td = out.get("target_date")
     out["target_date"] = dt.date.fromisoformat(td[:10]) if td else None
-    for k in ("track_note", "note", "owner_override", "department_override"):
+    cd = out.get("confirm_date")
+    out["confirm_date"] = dt.date.fromisoformat(cd[:10]) if cd else None
+    for k in _TEXT:
         v = out.get(k)
         out[k] = v if (v is not None and str(v).strip()) else None
+    if out["status"] != PROGRESS_SEC_CONFIRMED:   # 證據只跟著資安已確認結案走（舊備份檔沒有這三欄＝None）
+        out["confirm_by"] = out["confirm_date"] = out["confirm_basis"] = None
     return out
 
 
@@ -75,9 +82,11 @@ def _same(c: Case, new: dict) -> bool:
     cur = {k: getattr(c, k) for k in FIELDS}
     if cur["status"] not in PROGRESS_VALUES:
         cur["status"] = ""
-    for k in ("track_note", "note", "owner_override", "department_override"):
+    for k in _TEXT:
         if not (cur[k] or "").strip():
             cur[k] = None
+    if cur["status"] != PROGRESS_SEC_CONFIRMED:
+        cur["confirm_by"] = cur["confirm_date"] = cur["confirm_basis"] = None
     return cur == new
 
 

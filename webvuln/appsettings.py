@@ -90,10 +90,11 @@ EMAIL_DEFAULTS: dict[str, Any] = {
 GENERAL_DEFAULTS: dict[str, Any] = {
     "session_ttl_hours": 12,
     "submit_stale_days": 14,
+    "confirm_stale_days": 14,   # 資安已確認結案超過幾天 Excel 仍未結案 → 確認逾期未更新（2026-10-28；1～180）
 }
 
 # 各數值設定的合理範圍（防誤填 0 或天文數字）
-_GENERAL_RANGES = {"session_ttl_hours": (1, 720), "submit_stale_days": (1, 180)}
+_GENERAL_RANGES = {"session_ttl_hours": (1, 720), "submit_stale_days": (1, 180), "confirm_stale_days": (1, 180)}
 
 
 def _clamp_general(cfg: dict) -> dict:

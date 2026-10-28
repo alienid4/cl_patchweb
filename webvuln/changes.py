@@ -229,7 +229,8 @@ def _metric_sets(fs: list, asof: dt.date, prog: Optional[dict]) -> dict:
     """每個指標＝哪些 Finding（以 id 存），差額清單要用。prog=None＝這批沒拍到進度。"""
     out = {k: set() for k, _ in METRICS}
     for f in fs:
-        if f.close_status != CLOSE_OPEN:
+        # 系統口徑未結（2026-10-28）：那個時間點已標資安已確認結案的＝已結，不算（上次用換批當下拍下的進度）
+        if not query.effectively_open(f, prog or {}):
             continue
         out["unresolved"].add(f.id)
         d = (f.effective_due - asof).days if f.effective_due else None
@@ -315,16 +316,25 @@ def _events(session: Session, ctx: dict, today: dt.date) -> dict:
     allm, allp_only, allc_only = pair(_fs(session, ctx["prev"].id), _fs(session, ctx["cur"].id))
     gone_ids = {f.id for f in allp_only}
     new_ids = {f.id for f in allc_only}
-    ev = {k: [] for k in ("closed", "reopened", "new", "moved_in", "gone", "moved_out", "approved",
+    ev = {k: [] for k in ("closed", "sec_confirmed", "reopened", "new", "moved_in", "gone", "moved_out", "approved",
                           "new_overdue", "retest_fixed", "due_changed", "owner_changed")}
+    # 未結＝系統口徑（2026-10-28）：上次用換批當下拍下的進度、本次用目前的標記判斷「資安已確認結案」
+    pp, cp = ctx.get("p_prog") or {}, ctx.get("c_prog") or {}
 
-    def od(f, asof):
-        return f.close_status == CLOSE_OPEN and f.effective_due is not None and f.effective_due < asof
+    def p_open(f):
+        return query.effectively_open(f, pp)
+
+    def c_open(f):
+        return query.effectively_open(f, cp)
+
+    def od(f, asof, is_open):
+        return is_open(f) and f.effective_due is not None and f.effective_due < asof
 
     for p, c in matched:
-        po, co = p.close_status == CLOSE_OPEN, c.close_status == CLOSE_OPEN
+        po, co = p_open(p), c_open(c)
         if po and not co:
-            ev["closed"].append((p, c))
+            # Excel 還是未結、但資安已確認 → 另一類（等式也要扣它），其餘＝Excel 結案
+            ev["sec_confirmed" if c.close_status == CLOSE_OPEN else "closed"].append((p, c))
         elif co and not po:
             ev["reopened"].append((p, c))
         if po and co:
@@ -334,20 +344,22 @@ def _events(session: Session, ctx: dict, today: dt.date) -> dict:
                 ev["due_changed"].append((p, c))
             if (eff(p, "owner") or "") != (eff(c, "owner") or "") or (eff(p, "department") or "") != (eff(c, "department") or ""):
                 ev["owner_changed"].append((p, c))
-        if co and od(c, today) and not od(p, pa):
+        if co and od(c, today, c_open) and not od(p, pa, p_open):
             ev["new_overdue"].append((p, c))
         if co and retest_fixed(c) and retest(c) != retest(p):
             ev["retest_fixed"].append((p, c))
     for c in c_only:
-        if c.close_status == CLOSE_OPEN:
+        if c_open(c):
             ev["new" if c.id in new_ids else "moved_in"].append((None, c))
     for p in p_only:
-        if p.close_status == CLOSE_OPEN:
+        if p_open(p):
             ev["gone" if p.id in gone_ids else "moved_out"].append((p, None))
     return ev
 
 
-EVENTS = [("closed", "結案（離開未結）", "good"), ("approved", "送審 → 核准（展延／例外）", "good"),
+EVENTS = [("closed", "結案（離開未結）", "good"),
+          ("sec_confirmed", "資安已確認結案（待 Excel 更新）", "good"),   # 2026-10-28：系統當已結，等式要扣
+          ("approved", "送審 → 核准（展延／例外）", "good"),
           ("retest_fixed", "資安複測已修復、尚未結案", "good"), ("new", "新出現", "bad"),
           ("new_overdue", "新增逾期", "bad"), ("reopened", "重新開啟", "bad"), ("gone", "從來源消失", "info"),
           ("moved_in", "移入範圍（換部門／負責人）", "info"), ("moved_out", "移出範圍（換部門／負責人）", "info"),
@@ -377,9 +389,10 @@ def compare(session: Session, prev_id: Optional[int] = None, department: Optiona
                         "delta": None if unk else len(cs[k]) - len(ps[k])})
     ev = _events(session, ctx, today)
     events = [{"key": k, "label": lb, "tone": tone, "n": len(ev[k])} for k, lb, tone in EVENTS]
-    # 等式：本次未結 ＝ 上次未結 − 結案 − 消失 − 移出 ＋ 新出現 ＋ 移入 ＋ 重新開啟
+    # 等式：本次未結 ＝ 上次未結 − 結案 − 資安已確認 − 消失 − 移出 ＋ 新出現 ＋ 移入 ＋ 重新開啟
     pu, cu = len(ps["unresolved"]), len(cs["unresolved"])
-    calc = pu - len(ev["closed"]) - len(ev["gone"]) - len(ev["moved_out"]) + len(ev["new"]) + len(ev["moved_in"]) + len(ev["reopened"])
+    calc = (pu - len(ev["closed"]) - len(ev["sec_confirmed"]) - len(ev["gone"]) - len(ev["moved_out"])
+            + len(ev["new"]) + len(ev["moved_in"]) + len(ev["reopened"]))
     out.update(
         has_prev=True,
         prev={"id": prev.id, "imported_at": prev.imported_at.isoformat(timespec="minutes") if prev.imported_at else None,
@@ -387,7 +400,7 @@ def compare(session: Session, prev_id: Optional[int] = None, department: Optiona
         progress_recorded=ctx["p_prog"] is not None,
         metrics=metrics, events=events,
         equation={"prev_open": pu, "cur_open": cu, "calc": calc, "ok": calc == cu,
-                  "text": f"{pu} − 結案{len(ev['closed'])} − 消失{len(ev['gone'])} − 移出{len(ev['moved_out'])} ＋ 新出現{len(ev['new'])} ＋ 移入{len(ev['moved_in'])} ＋ 重開{len(ev['reopened'])} ＝ {calc}"},
+                  "text": f"{pu} − 結案{len(ev['closed'])} − 資安已確認{len(ev['sec_confirmed'])} − 消失{len(ev['gone'])} − 移出{len(ev['moved_out'])} ＋ 新出現{len(ev['new'])} ＋ 移入{len(ev['moved_in'])} ＋ 重開{len(ev['reopened'])} ＝ {calc}"},
         summary=_summary(ev),
     )
     return out
@@ -395,7 +408,7 @@ def compare(session: Session, prev_id: Optional[int] = None, department: Optiona
 
 def _summary(ev: dict) -> str:
     parts = []
-    for k, word in (("closed", "結案"), ("approved", "核准展延／例外"), ("retest_fixed", "複測已修復待結案"),
+    for k, word in (("closed", "結案"), ("sec_confirmed", "資安已確認結案"), ("approved", "核准展延／例外"), ("retest_fixed", "複測已修復待結案"),
                     ("new", "新出現"), ("new_overdue", "新增逾期")):
         if ev[k]:
             parts.append(f"{word} {len(ev[k])} 筆")
@@ -403,6 +416,8 @@ def _summary(ev: dict) -> str:
 
 
 def _note(p: Optional[Finding], c: Optional[Finding], kind: str) -> str:
+    if kind == "sec_confirmed":
+        return "資安已確認結案（待 Excel 更新）"
     if p is None:
         return "移入範圍" if kind == "moved_in" else "新出現"
     if c is None:
@@ -502,7 +517,9 @@ def history(session: Session, finding_id: int) -> dict:
 _AUDIT_LABEL = {"progress": "處理進度", "note": "追蹤備註", "target_date": "預計完成日", "owner": "負責人",
                 "department": "部門", "track_note": "追蹤備註",
                 # 送審中自動解除（cases.auto_resolve_submitted，2026-10-19）
-                "stage": "處置階段", "due": "到期日", "close_status": "結案狀態"}
+                "stage": "處置階段", "due": "到期日", "close_status": "結案狀態",
+                # 資安已確認結案的證據（2026-10-28）
+                "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據"}
 
 
 def _audit_text(detail: Optional[str]) -> str:

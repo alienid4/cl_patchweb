@@ -34,13 +34,21 @@ PROGRESS_RESCAN = "等複掃"        # 承辦回報已做完、等資安複掃�
 PROGRESS_SUBMIT_EXT = "展延送審中"
 PROGRESS_SUBMIT_EXC = "例外送審中"
 PROGRESS_SUBMITTED = (PROGRESS_SUBMIT_EXT, PROGRESS_SUBMIT_EXC)
+# 資安已確認結案（待 Excel 更新）（2026-10-28）：資安已用 email／口頭／iForm 確認修好、結案，但來源 Excel 還沒更新。
+# 必須附證據（確認人／確認日期／依據，存在 Case.confirm_*）。系統所有計數把它當「已結案」（未結、逾期、需申請…都扣掉），
+# 但 Excel／finding 一律不改；Excel 真的結案後匯入時自動解除（見 cases.auto_resolve_confirmed）。
+PROGRESS_SEC_CONFIRMED = "資安已確認結案"
+# find(status=...) 用的「有效結案狀態」：Excel 未結案、但資安已確認 → 這個值（不是 Excel 的值，只在系統內）
+STATUS_SEC_CONFIRMED = "資安已確認"
 PROGRESS_VALUES = (PROGRESS_WIP, PROGRESS_APPLY_EXT, PROGRESS_APPLY_EXC, PROGRESS_RESCAN,
-                   PROGRESS_SUBMIT_EXT, PROGRESS_SUBMIT_EXC)
-# 畫面／匯出顯示用名稱（存值不動）：等複掃→結案申請中（2026-10-06）；送審中一律標「等核准」，絕不顯示成已核准
+                   PROGRESS_SUBMIT_EXT, PROGRESS_SUBMIT_EXC, PROGRESS_SEC_CONFIRMED)
+# 畫面／匯出顯示用名稱（存值不動）：等複掃→結案申請中（2026-10-06）；送審中一律標「等核准」，絕不顯示成已核准；
+# 資安已確認一律帶「待 Excel 更新」，絕不只寫「已結案」（2026-10-28）
 PROGRESS_DISPLAY = {
     PROGRESS_RESCAN: "結案申請中",
     PROGRESS_SUBMIT_EXT: "展延送審中（等核准）",
     PROGRESS_SUBMIT_EXC: "例外送審中（等核准）",
+    PROGRESS_SEC_CONFIRMED: "資安已確認結案（待 Excel 更新）",
 }
 
 
@@ -124,9 +132,39 @@ def classify_submit(progress, stage, marked_at, stale_days=None, now=None, appro
     return SUBMIT_WAITING
 
 
+# 資安已確認結案對帳（2026-10-28）
+CONFIRM_WAITING = "已確認待更新"     # 資安已確認、Excel 還沒更新（正常在途）
+CONFIRM_STALE = "確認逾期未更新"     # 確認日期超過 N 天（confirm_stale_days，預設 14）Excel 仍未結案 → 要追
+CONFIRM_STALE_DAYS_DEFAULT = 14
+
+
+def confirm_age_days(confirm_date, today=None) -> Optional[int]:
+    if confirm_date is None:
+        return None
+    return ((today or dt.date.today()) - confirm_date).days
+
+
+def classify_confirm(progress, source_closed, confirm_date, stale_days=None, today=None):
+    """對『資安已確認結案』做對帳：Excel 已結案→已確認結案；確認超過 N 天 Excel 仍未結→確認逾期未更新；否則已確認待更新。"""
+    if progress != PROGRESS_SEC_CONFIRMED:
+        return None
+    if source_closed:
+        return RESCAN_CONFIRMED
+    n = CONFIRM_STALE_DAYS_DEFAULT if stale_days is None else stale_days
+    age = confirm_age_days(confirm_date, today)
+    if age is not None and age > n:
+        return CONFIRM_STALE
+    return CONFIRM_WAITING
+
+
 def classify_progress(progress, source_closed, stage, marked_at, latest_imported_at,
-                      stale_days=None, now=None, approval_expired=False):
-    """綜合：等複掃走 classify_rescan，要申請展延/例外走 classify_apply，送審中走 classify_submit，其餘 None。"""
+                      stale_days=None, now=None, approval_expired=False,
+                      confirm_date=None, confirm_stale_days=None):
+    """綜合：等複掃走 classify_rescan，要申請展延/例外走 classify_apply，送審中走 classify_submit，
+    資安已確認走 classify_confirm，其餘 None。"""
+    if progress == PROGRESS_SEC_CONFIRMED:
+        return classify_confirm(progress, source_closed, confirm_date, confirm_stale_days,
+                                now.date() if now else None)
     if progress == PROGRESS_RESCAN:
         return classify_rescan(progress, source_closed, marked_at, latest_imported_at)
     if progress in PROGRESS_SUBMITTED:
@@ -136,7 +174,8 @@ def classify_progress(progress, source_closed, stage, marked_at, latest_imported
 
 # 需人工追查的「⚠️」狀態(可疑/待查/送審逾時)——主管週報用來點出風險
 # 送審逾時也列入待追查（2026-10-19）：送出去太久資安沒動靜，跟「說要申請卻沒反映」一樣要有人去追。
-FLAGGED_STATES = (RESCAN_SUSPECT, APPLY_PENDING, SUBMIT_STALE)
+# 確認逾期未更新也列入（2026-10-28）：資安說結了、Excel 卻遲遲不更新，要有人去追資安更新 Excel。
+FLAGGED_STATES = (RESCAN_SUSPECT, APPLY_PENDING, SUBMIT_STALE, CONFIRM_STALE)
 
 
 def parse_iso_date(value) -> Optional[dt.date]:

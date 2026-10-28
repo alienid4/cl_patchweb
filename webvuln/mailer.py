@@ -111,7 +111,7 @@ def build_plan(db: Session, cfg: dict, department: Optional[str] = None,
                today: Optional[dt.date] = None) -> list[dict]:
     """依負責人分組的寄送計畫（不寄信）。department 給值＝只算該部門（dept_admin 範圍）。"""
     today = today or dt.date.today()
-    fs = [f for f in query._latest_findings(db, department) if f.close_status == CLOSE_OPEN]
+    fs = query._open_findings(db, department)   # 系統口徑未結：資安已確認結案的不催（2026-10-28）
     scoped = [f for f in fs if _in_scope(f, cfg, today)]
     by_owner: dict[str, list] = {}
     for f in scoped:
@@ -304,6 +304,9 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
         "· 暫無需申請：%d" % max(0, rep.get("unresolved", 0) - universe),
         "· 送審逾時（送審超過 %s 天仍未核准）：%d" % (rep.get("submit_stale_days", ""), rep.get("submitted_stale_count", 0)),
         "· 待追查：%d" % pg.get("flagged", 0),
+        # 資安已確認結案（2026-10-28）：上面的數字都已扣掉；這行說明 Excel 跟系統差在哪
+        "· 資安已確認待 Excel 更新 %d 筆（其中超過 %s 天 %d 筆）" % (
+            rep.get("sec_confirmed_count", 0), rep.get("confirm_stale_days", 14), rep.get("sec_confirmed_stale_count", 0)),
         "",
         "二、與上次匯入比較",
     ]

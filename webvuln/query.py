@@ -80,6 +80,7 @@ def sheets(session: Session) -> list[dict]:
         return []
     order: list[str] = []
     cnt: dict[str, int] = {}
+    pmap = submitted_map(session)
     for f in session.execute(select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all():
         if not _in_view(f):   # 工作表筆數也只算看得到的
             continue
@@ -87,7 +88,7 @@ def sheets(session: Session) -> list[dict]:
         if k not in cnt:
             cnt[k] = 0
             order.append(k)
-        if f.close_status == CLOSE_OPEN:
+        if effectively_open(f, pmap):
             cnt[k] += 1
     return [{"sheet_key": k, "open": cnt[k]} for k in order]
 
@@ -100,7 +101,10 @@ def reconcile_check(session: Session, department: Optional[str] = None,
     b = latest_batch(session)
     allf = _latest_findings(session, None)
     fs = _latest_findings(session, department)
-    open_ = [f for f in fs if f.close_status == CLOSE_OPEN]
+    pmap = submitted_map(session)
+    excel_open = [f for f in fs if f.close_status == CLOSE_OPEN]
+    open_ = [f for f in fs if effectively_open(f, pmap)]          # 系統未結
+    confirmed = [f for f in fs if is_sec_confirmed(f, pmap)]      # 資安已確認、Excel 待更新
     closed = [f for f in fs if f.close_status == CLOSE_DONE]
     other = [f for f in fs if f.close_status not in (CLOSE_OPEN, CLOSE_DONE)]
     n = len(open_)
@@ -125,13 +129,16 @@ def reconcile_check(session: Session, department: Optional[str] = None,
     # 各部門未結相加(全域)
     dept_open = {}
     for f in allf:
-        if f.close_status == CLOSE_OPEN:
+        if effectively_open(f, pmap):
             dept_open[f.department or "（未填）"] = dept_open.get(f.department or "（未填）", 0) + 1
 
     def eq(name, a_label, a, b_label, b):
         return {"name": name, "a_label": a_label, "a": a, "b_label": b_label, "b": b, "ok": a == b}
 
     checks = [
+        # 資安已確認結案（2026-10-28）：系統把它當已結案，Excel 還沒更新 → 說得清楚差在哪
+        eq("Excel 未結 ＝ 系統未結 ＋ 資安已確認待更新", "Excel 未結", len(excel_open),
+           "系統未結%d+資安已確認%d" % (n, len(confirmed)), n + len(confirmed)),
         eq("未結案 ＝ 到期各桶相加", "未結案", n,
            "+".join(str(due[k]) for k in ["overdue", "d30", "d31_60", "d61_90", "d90plus", "no_due"]),
            sum(due.values())),
@@ -139,8 +146,9 @@ def reconcile_check(session: Session, department: Optional[str] = None,
            "原始%d+展延%d+例外%d+其他%d" % (stg["original"], stg["extension"], stg["exception"], stg["other"]),
            sum(stg.values())),
         eq("未結案 ＝ 嚴重度相加", "未結案", n, "四級%d+Unknown%d" % (sev, sev_unknown), sev + sev_unknown),
-        eq("本報表全部列 ＝ 未結＋已結＋其他", "全部列", len(fs),
-           "未結%d+已結%d+其他%d" % (n, len(closed), len(other)), n + len(closed) + len(other)),
+        eq("本報表全部列 ＝ 未結＋資安已確認＋已結＋其他", "全部列", len(fs),
+           "未結%d+資安已確認%d+已結%d+其他%d" % (n, len(confirmed), len(closed), len(other)),
+           n + len(confirmed) + len(closed) + len(other)),
     ]
     if not department or department == "全部":
         checks.append(eq("全部未結 ＝ 各部門未結相加", "全部未結", n,
@@ -152,6 +160,7 @@ def reconcile_check(session: Session, department: Optional[str] = None,
         "imported_at": b.imported_at.isoformat() if b else None,
         "import_rows": b.row_count if b else 0,
         "latest_rows": len(allf),
+        "excel_open": len(excel_open), "sec_confirmed": len(confirmed),
         "all_ok": all(c["ok"] for c in checks),
         "checks": checks,
     }
@@ -172,12 +181,46 @@ def should_apply(f: Finding, today: dt.date) -> bool:
             and al is not None and al <= today)
 
 
+def _marks() -> tuple:
+    from .logic import PROGRESS_SUBMITTED, PROGRESS_SEC_CONFIRMED
+    return PROGRESS_SUBMITTED + (PROGRESS_SEC_CONFIRMED,)
+
+
 def submitted_map(session: Session) -> dict:
-    """承辦標了「展延送審中／例外送審中」的 {vuln_key 字串: 進度}（2026-10-19）。"""
+    """會改變計數歸類的承辦標記 {vuln_key 字串: 進度}：展延送審中／例外送審中（2026-10-19）、
+    資安已確認結案（2026-10-28）。所有計數都拿這份給 effectively_open／apply_bucket。"""
     from .models import Case
-    from .logic import PROGRESS_SUBMITTED
     return {c.vuln_key: c.status for c in session.execute(
-        select(Case).where(Case.status.in_(PROGRESS_SUBMITTED))).scalars().all()}
+        select(Case).where(Case.status.in_(_marks()))).scalars().all()}
+
+
+def is_sec_confirmed(f: Finding, pmap: dict) -> bool:
+    """Excel 仍未結案、但資安已確認結案（待 Excel 更新）。"""
+    from .logic import PROGRESS_SEC_CONFIRMED
+    return f.close_status == CLOSE_OPEN and pmap.get("|".join(vuln_key(f)), "") == PROGRESS_SEC_CONFIRMED
+
+
+def effectively_open(f: Finding, pmap: dict) -> bool:
+    """★ 系統口徑的「未結」（2026-10-28 唯一判斷）：Excel 未結案、且資安沒有確認結案。
+    未結、已逾期、近期到期、高風險、需申請各類、到期桶、負責人／弱點統計、摘要、排行、趨勢(最新批)、
+    週報分解樹、自動寄信……全部走這一支；Excel／finding 本身不改。"""
+    return f.close_status == CLOSE_OPEN and not is_sec_confirmed(f, pmap)
+
+
+def eff_close_status(f: Finding, pmap: dict) -> Optional[str]:
+    """系統口徑的結案狀態：資安已確認（Excel 仍未結）→「資安已確認」；其餘照 Excel。"""
+    from .logic import STATUS_SEC_CONFIRMED
+    return STATUS_SEC_CONFIRMED if is_sec_confirmed(f, pmap) else f.close_status
+
+
+def confirm_stale_days(session: Session) -> int:
+    """資安已確認結案超過幾天 Excel 仍未結 → 確認逾期未更新（系統設定 confirm_stale_days，預設 14）。"""
+    from . import appsettings
+    try:
+        return int(appsettings.get_general_config(session)["confirm_stale_days"])
+    except Exception:  # noqa: BLE001
+        from .logic import CONFIRM_STALE_DAYS_DEFAULT
+        return CONFIRM_STALE_DAYS_DEFAULT
 
 
 def is_submitted(f: Finding, smap: dict) -> bool:
@@ -203,8 +246,8 @@ def apply_bucket(f: Finding, today: dt.date, smap: dict, T: Optional[dt.date] = 
            （含原本的核准已過期、承辦已送續申請的列）
       need 應申請未申請：原始期限且到 T 已過行動線，或例外／展延到 T 已過期；且沒標送審中
       None 暫無需申請（或已結案）
-    不改到期日、不改階段；送審中只是承辦疊加層的標記。"""
-    if f.close_status != CLOSE_OPEN:
+    不改到期日、不改階段；送審中只是承辦疊加層的標記。資安已確認結案的列＝已結案，不在任何一類（2026-10-28）。"""
+    if not effectively_open(f, smap):
         return None
     T = T or today
     ap = f.stage in (STAGE_EXCEPTION, STAGE_EXTENSION)
@@ -270,8 +313,10 @@ def summary(session: Session, department: Optional[str] = None,
             lead: int = 0, today: Optional[dt.date] = None) -> dict:
     today = today or dt.date.today()
     fs = _latest_findings(session, department)
-    open_ = [f for f in fs if f.close_status == CLOSE_OPEN]
-    done = [f for f in fs if f.close_status == CLOSE_DONE]
+    _smap = submitted_map(session)
+    open_ = [f for f in fs if effectively_open(f, _smap)]
+    # 已結＝Excel 已結案＋資安已確認結案（系統口徑當已結，2026-10-28；總覽快照同步改成結案，數字才一致）
+    done = [f for f in fs if f.close_status == CLOSE_DONE or is_sec_confirmed(f, _smap)]
 
     bands = {k: 0 for k in BANDS}
     for f in open_:
@@ -298,7 +343,6 @@ def summary(session: Session, department: Optional[str] = None,
     total = len(open_) + len(done)
     b = latest_batch(session)
     imported = b.imported_at if b else None
-    _smap = submitted_map(session)
     return {
         "department": department or "全部",
         "unresolved": len(open_),
@@ -384,8 +428,17 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
     _sub = lambda f: _bk(f) == BUCKET_SUB
     _need = lambda f: _bk(f) == BUCKET_NEED
 
+    # 結案狀態篩選走系統口徑（2026-10-28）：未結案＝effectively_open（不含資安已確認）；
+    # 「資安已確認」＝Excel 未結、資安已確認待更新；其餘（已結案／其他）照 Excel；全部＝不篩。
+    # 待追查(flagged)的母體另含資安已確認（確認逾期未更新也要追），所以 flagged 時未結案改用 Excel 未結案。
+    from .logic import STATUS_SEC_CONFIRMED
     if status and status != "全部":
-        fs = [f for f in fs if f.close_status == status]
+        if status == CLOSE_OPEN:
+            fs = [f for f in fs if (f.close_status == CLOSE_OPEN if flagged else effectively_open(f, _smap))]
+        elif status == STATUS_SEC_CONFIRMED:
+            fs = [f for f in fs if is_sec_confirmed(f, _smap)]
+        else:
+            fs = [f for f in fs if f.close_status == status]
     if owner:
         fs = [f for f in fs if f.owner == owner]
     if severity:
@@ -437,13 +490,16 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
         from .logic import classify_progress, FLAGGED_STATES, PROGRESS_VALUES, CLOSE_DONE as _CD
         _b2 = latest_batch(session); _imp2 = _b2.imported_at if _b2 else None
         _sd2 = submit_stale_days(session)
+        _cd2 = confirm_stale_days(session)
         _cm = {c.vuln_key: c for c in session.execute(select(_Cf)).scalars().all()}
         def _flag(f):
             c = _cm.get("|".join(vuln_key(f)))
             p = c.status if (c and c.status in PROGRESS_VALUES) else ""
             return classify_progress(p, f.close_status == _CD, f.stage,
                                      (c.status_changed_at if c else None), _imp2, _sd2,
-                                     approval_expired=approval_expired(f, today)) in FLAGGED_STATES
+                                     approval_expired=approval_expired(f, today),
+                                     confirm_date=(c.confirm_date if c else None),
+                                     confirm_stale_days=_cd2) in FLAGGED_STATES
         fs = [f for f in fs if _flag(f)]
     if note_no_progress:   # ⚠ 待補進度：追蹤備註有寫、處理進度沒設（常見：寫了「修補完畢」卻忘了設等複掃）
         from .models import Case as _Cn
@@ -486,14 +542,18 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
     _b = latest_batch(session)
     _imp = _b.imported_at if _b else None
     _sd = submit_stale_days(session)
-    _smap = {k: c.status for k, c in ov.items() if c.status in PROGRESS_SUBMITTED}
+    _cd = confirm_stale_days(session)
+    _smap = {k: c.status for k, c in ov.items() if c.status in _marks()}
+    from .logic import PROGRESS_SEC_CONFIRMED, confirm_age_days
 
     def row(f: Finding) -> dict:
         c = ov.get("|".join(vuln_key(f)))   # Case.vuln_key 是字串(| 接)
         progress = (c.status if (c and c.status in PROGRESS_VALUES) else "")
         pstate = classify_progress(progress, f.close_status == CLOSE_DONE, f.stage,
                                    (c.status_changed_at if c else None), _imp, _sd,
-                                   approval_expired=approval_expired(f, today))
+                                   approval_expired=approval_expired(f, today),
+                                   confirm_date=(c.confirm_date if c else None), confirm_stale_days=_cd)
+        _conf = progress == PROGRESS_SEC_CONFIRMED
         _bucket = apply_bucket(f, today, _smap)   # 跟清單同一支判斷，列旗標才不會跟清單對不上
         return {
             "id": f.id, "sheet_key": f.sheet_key, "plugin_id": f.plugin_id, "name": f.name,
@@ -511,6 +571,13 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
             # 送審中標了幾天（送審逾時判斷用；畫面顯示「已 N 天」）
             "submit_days": (submit_age_days(c.status_changed_at) if (c and progress in PROGRESS_SUBMITTED) else None),
             "stage": f.stage, "close_status": f.close_status, "remark": f.remark,
+            # 系統口徑結案狀態（Excel 未結、資安已確認 →「資安已確認」）與證據（2026-10-28）
+            "eff_close_status": eff_close_status(f, _smap),
+            "sec_confirmed": is_sec_confirmed(f, _smap),
+            "confirm_by": c.confirm_by if (c and _conf) else None,
+            "confirm_date": (c.confirm_date.isoformat() if (c and _conf and c.confirm_date) else None),
+            "confirm_basis": c.confirm_basis if (c and _conf) else None,
+            "confirm_days": (confirm_age_days(c.confirm_date, today) if (c and _conf and c.confirm_date) else None),
             "track_note": c.track_note if c else None,
             "target_date": (c.target_date.isoformat() if (c and c.target_date) else None),
             "progress": progress,          # 管理人手動標(處理中/要申請展延/要申請例外/等複掃/展延送審中/例外送審中/'')
@@ -632,11 +699,21 @@ def _overrides(session: Session) -> tuple[dict, dict]:
             {c.vuln_key: c.department_override for c in cs if c.department_override})
 
 
+def _confirmed_keys(session: Session) -> set:
+    """處理進度＝資安已確認結案的 vuln_key（快照把這些列的結案狀態改成已結案，2026-10-28）。"""
+    from .models import Case
+    from .logic import PROGRESS_SEC_CONFIRMED
+    return {c.vuln_key for c in session.execute(
+        select(Case).where(Case.status == PROGRESS_SEC_CONFIRMED)).scalars().all()}
+
+
 def override_sig(session: Session) -> str:
-    """換人紀錄的指紋（穩定、跨重啟不變）：伺服器快取與瀏覽器 IndexedDB 快取都用它判斷要不要重抓。"""
+    """換人紀錄＋資安已確認結案的指紋（穩定、跨重啟不變）：伺服器快取與瀏覽器 IndexedDB 快取都用它判斷要不要重抓。"""
     import hashlib
     ov_o, ov_d = _overrides(session)
-    return hashlib.sha1(repr((sorted(ov_o.items()), sorted(ov_d.items()))).encode("utf-8")).hexdigest()[:12]
+    conf = sorted(_confirmed_keys(session))
+    sig = (sorted(ov_o.items()), sorted(ov_d.items())) + ((tuple(conf),) if conf else ())   # 沒確認時指紋跟舊版一樣
+    return hashlib.sha1(repr(sig).encode("utf-8")).hexdigest()[:12]
 
 
 def snapshot_bytes(session: Session, light: bool = True) -> bytes:
@@ -667,13 +744,22 @@ def warm_snapshot_cache() -> None:
 # 使用者 2026-10-06：「數字要對得上才有說服力」——原本總覽照 Excel、週報照改過的，同一部門差 6 筆。
 _UNIT_NK = [_nk(c) for c in ("負責單位", "部門")]
 _OWNER_NK = [_nk(c) for c in ("負責人", "負責人員")]
+# 結案狀態欄（profiles.js closeStatus 別名）：資安已確認結案的列改成這個值，總覽（瀏覽器算）就跟週報同一套數字。
+# 值帶「已結案」讓 sheets.js classifyClose 判成 closed（不含「未結」等未結字樣），括號讓人看得出是系統標的。
+_CLOSE_NK = [_nk(c) for c in ("結案狀態", "改善狀況")]
+SNAP_CONFIRMED_VALUE = "已結案（資安已確認，待Excel更新）"
 
 
-def _with_overrides(f: Finding, ov_o: dict, ov_d: dict) -> dict:
+def _with_overrides(f: Finding, ov_o: dict, ov_d: dict, confirmed: Optional[set] = None) -> dict:
     raw = f.raw or {}
+    k = "|".join(vuln_key(f))
+    conf = bool(confirmed) and f.close_status == CLOSE_OPEN and k in confirmed
+    if conf:
+        raw = dict(raw)
+        for c in [c for c in raw if _nk(c) in _CLOSE_NK]:
+            raw[c] = SNAP_CONFIRMED_VALUE
     if not ov_o and not ov_d:
         return raw
-    k = "|".join(vuln_key(f))
     o, d = ov_o.get(k), ov_d.get(k)
     if not o and not d:
         return raw
@@ -708,12 +794,13 @@ def snapshot(session: Session, light: bool = False) -> dict:
     order: list[str] = []
     by: dict[str, list] = {}
     ov_o, ov_d = _overrides(session)
+    conf = _confirmed_keys(session)
     for f in findings:
         k = f.sheet_key or "未分類"
         if k not in by:
             by[k] = []
             order.append(k)
-        by[k].append(_with_overrides(f, ov_o, ov_d))
+        by[k].append(_with_overrides(f, ov_o, ov_d, conf))
     sheets = []
     for k in order:
         rows = _collapse_counted(by[k])
@@ -732,7 +819,7 @@ def matrix(session: Session, department: Optional[str] = None,
            today: Optional[dt.date] = None) -> dict:
     """交叉分析：嚴重度 × 到期時間帶（未結案）。列/欄總和皆可對帳到未結案總數。"""
     today = today or dt.date.today()
-    open_ = [f for f in _latest_findings(session, department) if f.close_status == CLOSE_OPEN]
+    open_ = _open_findings(session, department)
     grid: dict = {s: {b: 0 for b in BANDS} for s in SEVERITIES}
     unknown = {b: 0 for b in BANDS}
     has_unknown = False
@@ -760,7 +847,7 @@ def stage_stats(session: Session, department: Optional[str] = None,
                 today: Optional[dt.date] = None) -> dict:
     """例外／展延階段統計（未結案）：各處置階段計數＋占比＋『例外核准未到期』安全名單。"""
     today = today or dt.date.today()
-    open_ = [f for f in _latest_findings(session, department) if f.close_status == CLOSE_OPEN]
+    open_ = _open_findings(session, department)
     total = len(open_)
     order = [STAGE_EXCEPTION, STAGE_EXTENSION, STAGE_ORIGINAL]
     cnt = {k: 0 for k in order}
@@ -779,6 +866,12 @@ def stage_stats(session: Session, department: Optional[str] = None,
     safe = sum(1 for f in open_ if f.stage == STAGE_EXCEPTION
                and f.effective_due and f.effective_due > today)
     return {"total": total, "stages": stages, "safe_count": safe}
+
+
+def _open_findings(session: Session, department: Optional[str] = None) -> list[Finding]:
+    """最新批、系統口徑未結（effectively_open，不含資安已確認結案）。"""
+    pmap = submitted_map(session)
+    return [f for f in _latest_findings(session, department) if effectively_open(f, pmap)]
 
 
 def _is_overdue(f: Finding, today: dt.date) -> bool:
@@ -810,7 +903,7 @@ def owner_summary(session: Session, department: Optional[str] = None,
     from .models import Case
     from .logic import PROGRESS_RESCAN, PROGRESS_VALUES
     today = today or dt.date.today()
-    fs = [f for f in _latest_findings(session, department) if f.close_status == CLOSE_OPEN]
+    fs = _open_findings(session, department)
     if due_max is not None:
         fs = [f for f in fs if f.effective_due and (f.effective_due - today).days - lead <= due_max]
     prog = {c.vuln_key: c.status for c in session.execute(
@@ -844,7 +937,7 @@ def _ranking(session: Session, key_fn, department: Optional[str], today: dt.date
                                      "high_risk": 0, "closed": 0})
     for f in fs:
         a = agg[key_fn(f)]
-        if f.close_status == CLOSE_OPEN:
+        if effectively_open(f, _smap):
             a["unresolved"] += 1
             if _is_overdue(f, today):
                 a["overdue"] += 1
@@ -852,7 +945,7 @@ def _ranking(session: Session, key_fn, department: Optional[str], today: dt.date
                 a["should_apply"] += 1
             if f.severity in HIGH_RISK:
                 a["high_risk"] += 1
-        elif f.close_status == CLOSE_DONE:
+        elif f.close_status == CLOSE_DONE or is_sec_confirmed(f, _smap):   # 資安已確認＝已結（2026-10-28）
             a["closed"] += 1
     rows = []
     for name, a in agg.items():
@@ -905,6 +998,7 @@ def trend(session: Session, department: Optional[str] = None,
     if limit and len(batches) > limit:
         batches = batches[-limit:]        # 只看最近 N 批
     out = []
+    pmap = submitted_map(session)
     for b in batches:
         q = select(Finding).where(Finding.batch_id == b.id, Finding.close_status == CLOSE_OPEN)
         if department and department != "全部":
@@ -912,6 +1006,8 @@ def trend(session: Session, department: Optional[str] = None,
         if SHEET_SCOPE.get():   # 跟著週報選的工作表走（2026-10-27：趨勢線用了全部工作表，逾期 55 對不上卡片 54）
             q = q.where(Finding.sheet_key == SHEET_SCOPE.get())
         rows = _view_filter(session.execute(q).scalars().all())
+        if b.is_latest:   # 最新批扣掉資安已確認結案（跟卡片同一套；舊批照當時的 Excel，2026-10-28）
+            rows = [f for f in rows if effectively_open(f, pmap)]
         out.append({
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "date": b.imported_at.date().isoformat() if b.imported_at else None,
@@ -985,7 +1081,9 @@ def weekly_report(session: Session, department: Optional[str] = None,
     fs = _latest_findings(session, department)
     if owner:
         fs = [f for f in fs if (f.owner or "").strip() == owner]
-    open_ = [f for f in fs if f.close_status == CLOSE_OPEN]
+    _pm = submitted_map(session)
+    open_ = [f for f in fs if effectively_open(f, _pm)]          # 系統口徑未結（不含資安已確認）
+    sec_conf = [f for f in fs if is_sec_confirmed(f, _pm)]       # 資安已確認、Excel 待更新
     _b = latest_batch(session)
     imported = _b.imported_at if _b else None
 
@@ -1005,6 +1103,14 @@ def weekly_report(session: Session, department: Optional[str] = None,
         rows = _view_filter(session.execute(q).scalars().all())
         if owner:
             rows = [f for f in rows if (f.owner or "").strip() == owner]
+        # 資安已確認結案＝已結（2026-10-28）：本批用目前的標記；上批用換批當下拍下的進度（沒拍到就照 Excel）
+        if batch is _latest_b:
+            rows = [f for f in rows if effectively_open(f, _pm)]
+        else:
+            from .models import ProgressSnap
+            snap = {r.vuln_key: r.progress for r in session.execute(
+                select(ProgressSnap).where(ProgressSnap.batch_id == batch.id)).scalars().all()}
+            rows = [f for f in rows if effectively_open(f, snap)]
         return Counter("|".join(vuln_key(f)) for f in rows)   # 多重集合：同鍵重複列各算一次
     if _prev_b:
         _cur_k = _open_keys(_latest_b); _prv_k = _open_keys(_prev_b)
@@ -1022,6 +1128,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
                         PROGRESS_RESCAN, PROGRESS_SUBMIT_EXT, PROGRESS_SUBMIT_EXC, PROGRESS_SUBMITTED,
                         SUBMIT_STALE, classify_progress, submit_age_days, FLAGGED_STATES, CLOSE_DONE)
     _sd = submit_stale_days(session)
+    _cd = confirm_stale_days(session)
+    from .logic import CONFIRM_STALE, confirm_age_days, PROGRESS_SEC_CONFIRMED
     ov = {c.vuln_key: c for c in session.execute(
         select(Case).where((Case.track_note.isnot(None)) | (Case.target_date.isnot(None))
                            | (Case.status.in_(PROGRESS_VALUES)))).scalars().all()}
@@ -1043,11 +1151,17 @@ def weekly_report(session: Session, department: Optional[str] = None,
         prog = c.status if (c and c.status in PROGRESS_VALUES) else ""
         pstate = classify_progress(prog, f.close_status == CLOSE_DONE, f.stage,
                                    (c.status_changed_at if c else None), imported, _sd,
-                                   approval_expired=approval_expired(f, today))
+                                   approval_expired=approval_expired(f, today),
+                                   confirm_date=(c.confirm_date if c else None), confirm_stale_days=_cd)
+        _conf = prog == PROGRESS_SEC_CONFIRMED and c is not None
         return {
             "id": f.id, "host": display_host(f), "owner": f.owner, "department": f.department,
             "severity": f.severity, "name": f.name, "plugin_id": f.plugin_id,
             "stage": f.stage, "progress": prog, "progress_state": pstate,
+            "confirm_by": c.confirm_by if _conf else None,
+            "confirm_date": c.confirm_date.isoformat() if (_conf and c.confirm_date) else None,
+            "confirm_basis": c.confirm_basis if _conf else None,
+            "confirm_days": confirm_age_days(c.confirm_date, today) if (_conf and c.confirm_date) else None,
             "submit_days": (submit_age_days(c.status_changed_at) if (c and prog in PROGRESS_SUBMITTED) else None),
             "effective_due": f.effective_due.isoformat() if f.effective_due else None,
             "overdue_days": overdue_days(f.effective_due, today),
@@ -1060,7 +1174,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
 
     # 需申請三類互斥（2026-10-19）：應申請未申請／送審中（等核准）／已核准；其餘＝暫無需申請
     # 已核准＝例外／展延今天還沒過期（2026-10-19 起：已過期的不算已核准，同分解樹 H=0）
-    _smap = {k: c.status for k, c in ov.items() if c.status in PROGRESS_SUBMITTED}
+    _smap = _pm
     _bkt = {f.id: apply_bucket(f, today, _smap) for f in open_}
     applied = [f for f in open_ if _bkt[f.id] == BUCKET_APP]
     submitted = [f for f in open_ if _bkt[f.id] == BUCKET_SUB]
@@ -1131,15 +1245,24 @@ def weekly_report(session: Session, department: Optional[str] = None,
         p = c.status if (c and c.status in PROGRESS_VALUES) else ""
         if p in pcount:
             pcount[p] += 1
+    # 待追查的母體＝系統未結＋資安已確認待更新（確認逾期未更新也要追，2026-10-28）
+    _flag_base = open_ + sec_conf
+    for f in _flag_base:
+        c = _c(f)
+        p = c.status if (c and c.status in PROGRESS_VALUES) else ""
         st = classify_progress(p, f.close_status == CLOSE_DONE, f.stage,
                                (c.status_changed_at if c else None), imported, _sd,
-                               approval_expired=approval_expired(f, today))
+                               approval_expired=approval_expired(f, today),
+                               confirm_date=(c.confirm_date if c else None), confirm_stale_days=_cd)
         if st in FLAGGED_STATES:
             flagged += 1
 
     # 要申請·送審中清單(管理人標了要申請展延/例外的)；需追查清單(⚠️的，主管要盯)
     apply_intent = [f for f in open_ if _progress(f) in (PROGRESS_APPLY_EXT, PROGRESS_APPLY_EXC)]
-    flagged_rows = [d for d in (_detail(f) for f in open_) if d["progress_state"] in FLAGGED_STATES]
+    flagged_rows = [d for d in (_detail(f) for f in _flag_base) if d["progress_state"] in FLAGGED_STATES]
+    # 資安已確認（待 Excel 更新）清單；其中確認逾期未更新(超過 confirm_stale_days 天 Excel 仍未結)另計
+    confirmed_rows = [_detail(f) for f in sec_conf]
+    confirmed_stale = sum(1 for d in confirmed_rows if d["progress_state"] == CONFIRM_STALE)
     # 送審中（等核准）清單；其中送審逾時(超過 submit_stale_days 天資安仍未核准)另計
     submitted_rows = [_detail(f) for f in submitted]
     submitted_stale = sum(1 for d in submitted_rows if d["progress_state"] == SUBMIT_STALE)
@@ -1168,6 +1291,11 @@ def weekly_report(session: Session, department: Optional[str] = None,
         "submitted_stale_count": submitted_stale,  # 其中送審逾時
         "submit_stale_days": _sd,                 # 送審逾時門檻(天)
         "applied_count": len(applied),            # 已申請處置中
+        # 資安已確認結案（待 Excel 更新）：系統當已結、不在上面任何一個數字裡（2026-10-28）
+        "excel_unresolved": len(open_) + len(sec_conf),   # Excel 未結＝系統未結＋資安已確認
+        "sec_confirmed_count": len(sec_conf),
+        "sec_confirmed_stale_count": confirmed_stale,
+        "confirm_stale_days": _cd,
         "apply_universe": len(universe),          # 需申請母體＝應申請未申請＋送審中＋已核准
         "stages": stages,                         # 處置落點：原始/首次展延/例外管理各計數與到期區間
         "severity": sev_dist,                     # 嚴重度分佈(未結案)：供圓餅
@@ -1183,6 +1311,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "submit_exc": pcount[PROGRESS_SUBMIT_EXC],
             "submitted": len(submitted),                  # 送審中（等核准）＝submitted_count
             "submitted_stale": submitted_stale,
+            "sec_confirmed": len(sec_conf),
+            "sec_confirmed_stale": confirmed_stale,
             "flagged": flagged,
             "reported": sum(1 for f in open_ if _is_reported(_c(f))),
             "note_no_progress": sum(1 for f in open_ if _note_no_progress(_c(f))),   # ⚠ 備註有寫、進度未設   # 已回報(進度/預計完成日/備註任一)
@@ -1203,6 +1333,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
             key=lambda r: -(r["overdue_days"] or 0)),
         "submitted_list": sorted(
             submitted_rows, key=lambda r: (-(r["submit_days"] or 0), (r["overdue_days"] is None), -(r["overdue_days"] or 0))),
+        "sec_confirmed_list": sorted(
+            confirmed_rows, key=lambda r: (-(r["confirm_days"] or 0), r["owner"] or "")),
         "apply_intent_list": sorted(
             (_detail(f) for f in apply_intent),
             key=lambda r: ((r["overdue_days"] is None), -(r["overdue_days"] or 0))),
@@ -1215,7 +1347,7 @@ def sla(session: Session, department: Optional[str] = None,
         today: Optional[dt.date] = None) -> list[dict]:
     """各嚴重度 SLA 達成率（未結案中未逾期比率，政策天數見設定）。"""
     today = today or dt.date.today()
-    open_ = [f for f in _latest_findings(session, department) if f.close_status == CLOSE_OPEN]
+    open_ = _open_findings(session, department)
     out = []
     for sev in SEVERITIES:
         items = [f for f in open_ if f.severity == sev]

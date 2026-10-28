@@ -79,6 +79,8 @@ def create_batch(session: Session, data: ImportIn) -> ImportBatch:
     cases.apply_owner_overrides(session, batch)
     # 送審中（等核准）自動解除：資安已核准(階段已反映)或已結案的，清掉標記並留紀錄（2026-10-19）
     cases.auto_resolve_submitted(session, batch)
+    # 資安已確認結案自動解除：Excel 這次已不是未結案（終於更新了）→ 清狀態與證據並留紀錄（2026-10-28）
+    cases.auto_resolve_confirmed(session, batch)
     # 跟上一批逐筆比對，寫變化紀錄（失敗不擋匯入；開機補算會再補）
     try:
         changes.compute_run(session, batch, old, prev_asof=old_asof, progress_captured=old is not None)

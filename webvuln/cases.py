@@ -135,6 +135,44 @@ def auto_resolve_submitted(session: Session, batch: ImportBatch) -> int:
     return n
 
 
+AUTO_RESOLVE_CONFIRM_ACTION = "auto_resolve_confirm"
+
+
+def _confirm_text(by, date, basis) -> str:
+    return "%s／%s／%s" % (by or "", date.isoformat() if hasattr(date, "isoformat") else (date or ""), basis or "")
+
+
+def auto_resolve_confirmed(session: Session, batch: ImportBatch) -> int:
+    """匯入新批後，自動解除「資安已確認結案」（2026-10-28）：最新一批這筆已不是未結案（Excel 終於更新了）
+    → 清掉狀態與證據，留操作紀錄（含原本的確認人／日期／依據）。這批沒有這筆（來源消失）→ 留著不動。冪等。"""
+    from .models import AuditLog
+    cs = session.execute(select(Case).where(Case.status == logic.PROGRESS_SEC_CONFIRMED)).scalars().all()
+    if not cs:
+        return 0
+    first: dict = {}
+    for f in session.execute(select(Finding).where(Finding.batch_id == batch.id)
+                             .order_by(Finding.id)).scalars().all():
+        first.setdefault(key_str(f), f)
+    now = dt.datetime.now()
+    n = 0
+    for c in cs:
+        f = first.get(c.vuln_key)
+        if f is None or f.close_status == logic.CLOSE_OPEN:
+            continue
+        detail = {"progress": "%s→（資安 Excel 已結案，自動解除（原確認：%s））" % (
+                      c.status, _confirm_text(c.confirm_by, c.confirm_date, c.confirm_basis)),
+                  "close_status": f.close_status}
+        c.status = logic.PROGRESS_NONE
+        c.status_changed_at = now
+        c.confirm_by = c.confirm_date = c.confirm_basis = None
+        session.add(AuditLog(username="系統", action=AUTO_RESOLVE_CONFIRM_ACTION, target=f"vuln:{c.vuln_key}",
+                             detail=str(detail), at=now))
+        n += 1
+    if n:
+        session.commit()
+    return n
+
+
 def _get_or_create_case(session: Session, f0: Finding) -> Case:
     c = session.execute(select(Case).where(Case.vuln_key == key_str(f0))).scalars().first()
     if c is None:
@@ -156,10 +194,15 @@ def set_overlay(session: Session, finding_id: int, fields: dict) -> dict:
         raise ValueError("弱點不存在")
     # 先驗證、再動任何欄位（2026-10-19）：驗不過就整筆不改，批次迴圈接著 commit 也不會把別的欄位偷偷寫進去
     new_prog = None
+    evidence = None   # 資安已確認結案的證據 (by, date, basis)；None＝不動
     if "progress" in fields:
         new_prog = (fields["progress"] or "").strip()
         if new_prog and new_prog not in logic.PROGRESS_VALUES:
             raise ValueError("處理進度不認得：%s" % new_prog)
+        if new_prog == logic.PROGRESS_SEC_CONFIRMED:
+            evidence = _check_evidence(session, f0, fields)
+        else:
+            evidence = (None, None, None)   # 清掉／改成別的狀態 → 證據一起清
     vk = key_str(f0)
     c = _get_or_create_case(session, f0)
     out = {"vuln_key": vk, "updated": 0}
@@ -199,8 +242,40 @@ def set_overlay(session: Session, finding_id: int, fields: dict) -> dict:
             c.status_changed_at = dt.datetime.now()
         c.status = new
         out["progress"] = c.status
+        if evidence is not None:
+            c.confirm_by, c.confirm_date, c.confirm_basis = evidence
+            if new == logic.PROGRESS_SEC_CONFIRMED:   # 操作紀錄／歷程要看得到證據
+                out["confirm_by"] = c.confirm_by
+                out["confirm_date"] = c.confirm_date.isoformat()
+                out["confirm_basis"] = c.confirm_basis
     session.commit()
     return out
+
+
+def _check_evidence(session: Session, f0: Finding, fields: dict) -> tuple:
+    """設「資安已確認結案」一定要有證據：確認人、確認日期(≤今天)、依據。沒帶就沿用原本的（只限原本就是這個狀態）。
+    Excel 已不是未結案的列不能設（不需要）。不合格丟 ValueError（端點轉 400）。"""
+    if f0.close_status != logic.CLOSE_OPEN:
+        raise ValueError("這筆在 Excel 已不是未結案，不需要標「資安已確認結案」")
+    cur = session.execute(select(Case).where(Case.vuln_key == key_str(f0))).scalars().first()
+    keep = cur is not None and cur.status == logic.PROGRESS_SEC_CONFIRMED
+
+    def pick(k, old):
+        if k in fields and fields[k] is not None:
+            return fields[k]
+        return old if keep else None
+    by = str(pick("confirm_by", cur.confirm_by if cur else None) or "").strip()
+    basis = str(pick("confirm_basis", cur.confirm_basis if cur else None) or "").strip()
+    raw_date = pick("confirm_date", cur.confirm_date if cur else None)
+    d = logic.parse_iso_date(raw_date) if raw_date not in (None, "") else None
+    missing = [n for n, v in (("確認人", by), ("確認日期", d), ("依據", basis)) if not v]
+    if raw_date not in (None, "") and d is None:
+        raise ValueError("確認日期格式不對（要 YYYY-MM-DD）：%s" % raw_date)
+    if missing:
+        raise ValueError("設「資安已確認結案」要附證據，缺：" + "、".join(missing))
+    if d > dt.date.today():
+        raise ValueError("確認日期不能晚於今天：%s" % d.isoformat())
+    return by[:100], d, basis[:500]
 
 
 def set_owner(session: Session, finding_id: int, owner: Optional[str]) -> dict:
