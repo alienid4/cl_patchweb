@@ -389,6 +389,10 @@
     if (key === 'progress_state' && (r.progress_state === '等核准' || r.progress_state === '送審逾時')) {
       td.style.color = r.progress_state === '送審逾時' ? '#a04a00' : '#b9770e'; td.style.fontWeight = '600';
     }
+    // 資安已確認：已確認待更新＝青綠、確認逾期未更新＝琥珀（2026-10-28）
+    if (key === 'progress_state' && (r.progress_state === '已確認待更新' || r.progress_state === '確認逾期未更新')) {
+      td.style.color = r.progress_state === '確認逾期未更新' ? '#a04a00' : '#0b6e5f'; td.style.fontWeight = '600';
+    }
     return td;
   }
 
@@ -1069,12 +1073,18 @@
     ['要申請例外', '要申請例外'], ['展延送審中', '展延送審中（等核准）'], ['例外送審中', '例外送審中（等核准）'],
     ['等複掃', '結案申請中'], [CONF_PROG, '資安已確認結案（待 Excel 更新）'], ['__clear__', '清除進度']];
 
+  // 本機日期 YYYY-MM-DD（toISOString 是 UTC，台灣早上 8 點前會變成昨天，2026-10-28 獨立測試指出）
+  function localToday() {
+    var t = new Date();
+    return t.getFullYear() + '-' + ('0' + (t.getMonth() + 1)).slice(-2) + '-' + ('0' + t.getDate()).slice(-2);
+  }
+
   // 資安已確認結案的證據欄（確認人／確認日期／依據）：單筆編輯與批次共用（2026-10-28）
   function confirmFields(init) {
     init = init || {};
     var CS = 'display:block;width:100%;margin:2px 0 8px;padding:7px;border:1px solid #9fd6c8;border-radius:6px;font-size:14px;font-family:inherit';
     var by = U.el('input', { type: 'text', value: init.confirm_by || '', placeholder: '例：資安部 王小明', style: CS });
-    var dt = U.el('input', { type: 'date', value: init.confirm_date || '', max: new Date().toISOString().slice(0, 10), style: CS });
+    var dt = U.el('input', { type: 'date', value: init.confirm_date || '', max: localToday(), style: CS });
     var basis = U.el('input', { type: 'text', value: init.confirm_basis || '', placeholder: '例：email 主旨「10/27 複測結果」／iForm 編號', style: CS });
     var box = U.el('div', { style: 'display:none;margin:-4px 0 12px;padding:10px 12px;border:1px solid #9fd6c8;background:#f1fbf8;border-radius:8px;text-align:left' }, [
       U.el('div', { style: 'font-weight:700;color:#0b6e5f;margin-bottom:4px', text: '資安已確認結案的證據（三項都要填）' }),

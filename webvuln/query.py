@@ -746,18 +746,50 @@ _UNIT_NK = [_nk(c) for c in ("負責單位", "部門")]
 _OWNER_NK = [_nk(c) for c in ("負責人", "負責人員")]
 # 結案狀態欄（profiles.js closeStatus 別名）：資安已確認結案的列改成這個值，總覽（瀏覽器算）就跟週報同一套數字。
 # 值帶「已結案」讓 sheets.js classifyClose 判成 closed（不含「未結」等未結字樣），括號讓人看得出是系統標的。
-_CLOSE_NK = [_nk(c) for c in ("結案狀態", "改善狀況")]
+_CLOSE_ALIASES = ("結案狀態", "改善狀況")
 SNAP_CONFIRMED_VALUE = "已結案（資安已確認，待Excel更新）"
+_CONF_MARK = "\u0000sec_confirmed"   # 暫時標記（收回重複列後就拿掉，不會送到前端）
+
+
+def _resolve_close_col(cols: list) -> Optional[str]:
+    """跟前端 sheets.js resolveField 同一套（2026-10-28 獨立測試指出）：先「正規化後完全相同」、再「前綴」，
+    別名依序 結案狀態 → 改善狀況。所以「結案狀態(資安填)」這種欄名也找得到。"""
+    hs = [(c, _nk(c)) for c in cols if str(c).strip()]
+    for a in _CLOSE_ALIASES:
+        for c, k in hs:
+            if k == _nk(a):
+                return c
+    for a in _CLOSE_ALIASES:
+        for c, k in hs:
+            if k.startswith(_nk(a)):
+                return c
+    return None
+
+
+def _patch_confirmed(cols: list, rows: list) -> tuple[list, list]:
+    """資安已確認結案的列（帶暫時標記）：把這張表的結案狀態欄改成「已結案（資安已確認…）」。
+    這張表沒有結案狀態欄 → 補一欄「結案狀態」（只有已確認的列有值；其餘空白＝前端照舊判未結）。"""
+    if not any(_CONF_MARK in r for r in rows):
+        return cols, rows
+    col = _resolve_close_col(cols)
+    if col is None:
+        col = "結案狀態"
+        cols = list(cols) + [col]
+    out = []
+    for r in rows:
+        if _CONF_MARK in r:
+            r = {k: v for k, v in r.items() if k != _CONF_MARK}
+            r[col] = SNAP_CONFIRMED_VALUE
+        out.append(r)
+    return cols, out
 
 
 def _with_overrides(f: Finding, ov_o: dict, ov_d: dict, confirmed: Optional[set] = None) -> dict:
     raw = f.raw or {}
     k = "|".join(vuln_key(f))
-    conf = bool(confirmed) and f.close_status == CLOSE_OPEN and k in confirmed
-    if conf:
+    if confirmed and f.close_status == CLOSE_OPEN and k in confirmed:
         raw = dict(raw)
-        for c in [c for c in raw if _nk(c) in _CLOSE_NK]:
-            raw[c] = SNAP_CONFIRMED_VALUE
+        raw[_CONF_MARK] = True   # 哪一欄要改等整張表的欄名確定後再決定（_patch_confirmed）
     if not ov_o and not ov_d:
         return raw
     o, d = ov_o.get(k), ov_d.get(k)
@@ -804,7 +836,8 @@ def snapshot(session: Session, light: bool = False) -> dict:
     sheets = []
     for k in order:
         rows = _collapse_counted(by[k])
-        cols = scs.get(k) or (list(rows[0].keys()) if rows else [])
+        cols = scs.get(k) or ([c for c in rows[0].keys() if c != _CONF_MARK] if rows else [])
+        cols, rows = _patch_confirmed(cols, rows)   # 資安已確認結案 → 總覽跟週報同一套（2026-10-28）
         cols, rows = _drop_blank_columns(cols, rows)
         dropped: list = []
         if light:
@@ -985,6 +1018,13 @@ def _two_latest_batches(session: Session):
     return (bs[0] if bs else None, bs[1] if len(bs) > 1 else None)
 
 
+def _batch_snap(session: Session, batch_id: int) -> dict:
+    """某批被換掉當下拍下的承辦進度 {vuln_key: 進度}（changes.capture_progress 寫的）；沒拍到回 {}。"""
+    from .models import ProgressSnap
+    return {r.vuln_key: r.progress for r in session.execute(
+        select(ProgressSnap).where(ProgressSnap.batch_id == batch_id)).scalars().all()}
+
+
 def trend(session: Session, department: Optional[str] = None,
           today: Optional[dt.date] = None, limit: int = 12) -> list[dict]:
     """未結趨勢：每次匯入(批)當下的未結數與其中逾期數，依時間排序。供主管週報折線。
@@ -1006,8 +1046,12 @@ def trend(session: Session, department: Optional[str] = None,
         if SHEET_SCOPE.get():   # 跟著週報選的工作表走（2026-10-27：趨勢線用了全部工作表，逾期 55 對不上卡片 54）
             q = q.where(Finding.sheet_key == SHEET_SCOPE.get())
         rows = _view_filter(session.execute(q).scalars().all())
-        if b.is_latest:   # 最新批扣掉資安已確認結案（跟卡片同一套；舊批照當時的 Excel，2026-10-28）
+        if b.is_latest:   # 最新批扣掉資安已確認結案（跟卡片同一套，2026-10-28）
             rows = [f for f in rows if effectively_open(f, pmap)]
+        else:             # 舊批：用那批被換掉當下拍下的進度（跟「與上次比較」的上次未結同一套）；沒拍到就照 Excel
+            snap = _batch_snap(session, b.id)
+            if snap:
+                rows = [f for f in rows if effectively_open(f, snap)]
         out.append({
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "date": b.imported_at.date().isoformat() if b.imported_at else None,
@@ -1042,8 +1086,11 @@ def close_stats(session: Session, department: Optional[str] = None,
     old = _rows(prev)
 
     newly_closed = []
+    # 上期「未結」用系統口徑（2026-10-28，同「與上次比較」）：上期換批當下已標資安已確認結案的，那時就算已結，
+    # 這期 Excel 才結案不算本期新結案。
+    prev_snap = _batch_snap(session, prev.id) if prev else {}
     for k, f in cur.items():
-        was_open = (k in old) and (old[k].close_status == CLOSE_OPEN)
+        was_open = (k in old) and effectively_open(old[k], prev_snap)
         if f.close_status == CLOSE_DONE and (was_open or (k not in old)):
             # 上期未結→這期已結，或這期才出現就已結案
             newly_closed.append(f)
@@ -1107,10 +1154,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
         if batch is _latest_b:
             rows = [f for f in rows if effectively_open(f, _pm)]
         else:
-            from .models import ProgressSnap
-            snap = {r.vuln_key: r.progress for r in session.execute(
-                select(ProgressSnap).where(ProgressSnap.batch_id == batch.id)).scalars().all()}
-            rows = [f for f in rows if effectively_open(f, snap)]
+            rows = [f for f in rows if effectively_open(f, _batch_snap(session, batch.id))]
         return Counter("|".join(vuln_key(f)) for f in rows)   # 多重集合：同鍵重複列各算一次
     if _prev_b:
         _cur_k = _open_keys(_latest_b); _prv_k = _open_keys(_prev_b)

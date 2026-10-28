@@ -21,7 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import rowkey
-from .logic import PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
+from .logic import CLOSE_OPEN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
 
@@ -87,7 +87,7 @@ def _same(c: Case, new: dict) -> bool:
             cur[k] = None
     if cur["status"] != PROGRESS_SEC_CONFIRMED:
         cur["confirm_by"] = cur["confirm_date"] = cur["confirm_basis"] = None
-    return cur == new
+    return all(cur[k] == new[k] for k in new)   # 只比要寫的欄（略過的狀態欄不算）
 
 
 def restore(session: Session, data: dict, overwrite: bool = False, apply: bool = False,
@@ -100,15 +100,17 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
                          "請兩台都升到同一版再做")
     b = latest_batch(session)
     live_keys = set()
+    live_close: dict = {}
     if b:
-        for f in session.execute(select(Finding).where(Finding.batch_id == b.id)).scalars().all():
+        for f in session.execute(select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all():
             live_keys.add("|".join(vuln_key(f)))
+            live_close.setdefault("|".join(vuln_key(f)), f.close_status)
     cases = {c.vuln_key: c for c in session.execute(select(Case)).scalars().all()}
 
     rep = {"total": 0, "new": 0, "same": 0, "conflict": 0, "overwritten": 0, "skipped_conflict": 0,
            "unmatched": 0, "unmatched_samples": [], "conflict_samples": [],
            "backup_source_file": data.get("source_file"), "here_source_file": b.source_file if b else None,
-           "applied": False, "db_backup": None}
+           "applied": False, "db_backup": None, "warnings": []}
     plan = []
     for it in data.get("items") or []:
         rep["total"] += 1
@@ -116,6 +118,20 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
         new = _norm_item(it)
         c = cases.get(k)
         desc = f"{(it.get('sheet_key') or '')[:12]} {it.get('host') or ''} {it.get('plugin_id') or ''}".strip()
+        # 資安已確認結案要有完整證據、且這台的這筆 Excel 仍未結案，才照搬（2026-10-28）；
+        # 不合格就略過「處理進度＋證據」這幾欄（其他欄照常），預覽列出原因
+        if new["status"] == PROGRESS_SEC_CONFIRMED:
+            why = None
+            if not (new["confirm_by"] and new["confirm_date"] and new["confirm_basis"]):
+                why = "缺證據"
+            elif new["confirm_date"] > dt.date.today():
+                why = "確認日期晚於今天"
+            elif k in live_close and live_close[k] != CLOSE_OPEN:
+                why = "這台 Excel 已不是未結案"
+            if why:
+                rep["warnings"].append(f"{desc}：資安已確認結案{why}，處理進度不還原")
+                for fk in ("status", "confirm_by", "confirm_date", "confirm_basis"):
+                    new.pop(fk)
         if c is None and k not in live_keys:
             rep["unmatched"] += 1
             if len(rep["unmatched_samples"]) < 20:
