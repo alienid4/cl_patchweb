@@ -271,9 +271,9 @@ def test_trend_prev_point_matches_compare_prev(client):
     tr = client.get("/api/trend").json()
     c = client.get("/api/compare").json()
     m = {x["key"]: x for x in c["metrics"]}
-    # 記錄現況：舊批照 Excel、比較照拍下的進度
+    # 2026-10-28 修正：舊批也用拍下的進度，趨勢上一點＝比較的「上次未結」
     assert tr[-1]["open"] == m["unresolved"]["cur"]
-    assert tr[-2]["open"] == m["unresolved"]["prev"] + 1, "trend 舊點仍含資安已確認列（預期差 1，見報告 minor）"
+    assert tr[-2]["open"] == m["unresolved"]["prev"]
 
 
 def test_close_stats_vs_compare_when_excel_finally_closes(client):
@@ -286,8 +286,8 @@ def test_close_stats_vs_compare_when_excel_finally_closes(client):
     _imp(client, b, "c.xlsx")
     cs = client.get("/api/close-stats").json()
     ev = {e["key"]: e["n"] for e in client.get("/api/compare").json()["events"]}
-    # 記錄現況（兩邊口徑不同）：close-stats 1、compare closed 0
-    assert (cs["new_closed"], ev["closed"]) == (1, 0)
+    # 2026-10-28 修正：兩邊同口徑——上次就已當已結，本期都不算新結案
+    assert (cs["new_closed"], ev["closed"]) == (0, 0)
 
 
 # ───────────────────────── 3. 驗證 ─────────────────────────
@@ -411,7 +411,6 @@ def test_snapshot_cache_invalidation(client):
     assert _overview_open(client, True) == before_light
 
 
-@pytest.mark.xfail(strict=True, reason="表沒有結案狀態欄時快照沒得改，總覽（瀏覽器算）仍算未結，跟週報差 1")
 def test_snapshot_sheet_without_close_column(client):
     fs = dataset()
     x = _f("h20", sheet="3-無狀態欄", due=10)
@@ -423,7 +422,6 @@ def test_snapshot_sheet_without_close_column(client):
     assert _overview_open(client, True)["3-無狀態欄"] == sh["3-無狀態欄"]
 
 
-@pytest.mark.xfail(strict=True, reason="前端欄名可前綴比對（如『結案狀態(資安填)』），快照只認完全相同的欄名")
 def test_snapshot_close_header_prefix_variant(client):
     x = _f("h21", due=10)
     x["raw"] = {("結案狀態(資安填)" if k == "結案狀態" else k): v for k, v in x["raw"].items()}
@@ -472,7 +470,7 @@ def test_casebackup_fresh_and_old_format(tmp_path):
 
 
 def test_casebackup_restore_confirmed_without_evidence(tmp_path):
-    """手改／壞掉的備份檔：狀態是資安已確認結案但沒有證據 → 記錄現況（還原不擋）。"""
+    """手改／壞掉的備份檔：狀態是資安已確認結案但沒有證據 → 處理進度不還原、預覽列警告（2026-10-28 修正）。"""
     a = _db(tmp_path, "a.db", dataset())
     fa = {f.host: f for f in a.execute(select(Finding)).scalars().all()}
     cases.set_overlay(a, fa["h02"].id, dict({"progress": CONF}, **EV()))
@@ -480,9 +478,12 @@ def test_casebackup_restore_confirmed_without_evidence(tmp_path):
     for it in data["items"]:
         it["confirm_by"] = it["confirm_date"] = it["confirm_basis"] = None
     b = _db(tmp_path, "b.db", dataset())
+    pre = casebackup.restore(b, data)
+    assert any("缺證據" in w for w in pre["warnings"])
     casebackup.restore(b, data, apply=True)
     cb = next(c for c in b.execute(select(Case)).scalars().all() if c.host == "h02")
-    assert cb.status == CONF and cb.confirm_by is None      # 證據必填的規則被還原繞過（minor）
+    assert cb.status != CONF and cb.confirm_by is None
+    assert query.weekly_report(b)["sec_confirmed_count"] == 0
 
 
 # ───────────────────────── 7. 自動寄信 ─────────────────────────

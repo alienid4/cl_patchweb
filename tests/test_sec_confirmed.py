@@ -285,6 +285,24 @@ def test_casebackup_carries_evidence(tmp_path):
     assert query.find(b, status="資安已確認")[0]["host"] == "10.50.0.1"
 
 
+def test_casebackup_skips_confirmed_when_target_closed(tmp_path):
+    """還原到的那台這筆 Excel 已結案 → 不還原成資安已確認（備註照搬），預覽列警告。"""
+    a = _db(tmp_path, "a.db")
+    fa = a.execute(select(Finding).where(Finding.host == "10.50.0.1")).scalars().first()
+    cases.set_overlay(a, fa.id, dict({"progress": CONF, "note": "照搬"}, **EV))
+    data = casebackup.export(a)
+    eng = _make_engine(f"sqlite:///{(tmp_path / 'b.db').as_posix()}")
+    Base.metadata.create_all(eng)
+    b = sessionmaker(bind=eng, expire_on_commit=False, class_=Session)()
+    rowkey.migrate(b)
+    importer.create_batch(b, ImportIn(source_file="t.xlsx", findings=[FindingIn(**_f(1, close_status="已結案")), FindingIn(**_f(2))]))
+    pre = casebackup.restore(b, data)
+    assert any("Excel 已不是未結案" in w for w in pre["warnings"])
+    casebackup.restore(b, data, apply=True)
+    c = b.execute(select(Case).where(Case.host == "10.50.0.1")).scalars().first()
+    assert c.status != CONF and c.confirm_by is None and c.track_note == "照搬"
+
+
 def test_db_migration_adds_columns(tmp_path):
     """舊 DB（case_overlay 沒有 confirm_* 欄）開機時自動補欄。"""
     import sqlite3
