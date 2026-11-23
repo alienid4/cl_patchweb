@@ -3413,7 +3413,23 @@
     var H = parseInt(_lsGet('wx_proj') || '0', 10); if (!(H >= 0 && H <= 365)) H = 0;
     var g = U.el('div', { class: 'wx-tree' });
     var cap = U.el('div', { class: 'wx-tree-cap', text: '未結弱點分解（點任一數字看清單）' });
-    var wrap = U.el('div', { class: 'wx-tree-wrap' }, [cap, g]);
+    // 到期警示（V2.109，使用者 2026-11-23 看過模擬圖）：分解樹看「申請流程走到哪」，這條看「時間上誰危險」。
+    // 一律以今天為準、不跟拉霸；各段互斥（同清單的到期篩選段），點下去依負責人列出。
+    var DUE_BANDS = [['overdue', '已逾期', null, -1, 'd-red'], ['d14', '14 天內', 0, 14, 'd-org'], ['d30', '15–30 天', 15, 30, 'd-amb'],
+      ['d60', '31–60 天', 31, 60, 'd-gry'], ['d90', '61–90 天', 61, 90, 'd-gry']];
+    var dueEls = {};
+    var dueStrip = U.el('div', { class: 'wx-due' }, [U.el('div', { class: 'wx-due-lb', text: '到期警示（今天）' })]);
+    DUE_BANDS.forEach(function (b) {
+      var n = U.el('div', { class: 'wx-due-c ' + b[4], title: b[0] === 'overdue' ? '已過真正到期日' : ('距到期 ' + b[2] + '–' + b[3] + ' 天') },
+        [U.el('div', { class: 'wx-due-n', text: '…' }), U.el('div', { class: 'wx-due-t', text: b[1] })]);
+      n.addEventListener('click', function () {
+        if (!n._v) return;
+        var p = {}; if (b[2] != null) p.due_min = b[2]; p.due_max = b[3];
+        openFindings('到期警示・' + b[1], p);
+      });
+      dueStrip.appendChild(n); dueEls[b[0]] = n;
+    });
+    var wrap = U.el('div', { class: 'wx-tree-wrap' }, [cap, dueStrip, g]);
     host.appendChild(wrap);
     var NODES = {};
     function node(id, label, cls, area, hint) {
@@ -3434,6 +3450,11 @@
     // 不能當「期限內」不管，算在需申請裡、要人去確認期限（同後端 query.apply_bucket 的 nodue）
     node('nodue', '缺期限・待確認', 'n-nodue', 'nodue', '未結但沒有可用的到期日（Excel 日期欄空白或看不懂），請確認期限');
     // 應申請未申請底下註明「其中例外／展延已到期」：時間推過例外期限，就失去例外管理
+    var saOver = U.el('div', { class: 'wx-node-note wx-note-red', title: '以今天為準，不跟拉霸' }); NODES.sa.appendChild(saOver);
+    saOver.addEventListener('click', function (e) {   // 點「其中已逾期」只列這幾筆（別觸發整格下鑽）
+      e.stopPropagation();
+      if (saOver._v) openFindings('應申請未申請・其中已逾期', { should_apply: 'true', horizon: String(H), due_max: -1 });
+    });
     var saNote = U.el('div', { class: 'wx-node-note' }); NODES.sa.appendChild(saNote);
     // 應申請未申請的承辦進度細分（送審中的列已不在應申請未申請，所以沒有 pend 這格）
     var KS = PROG_COL_KEYS.filter(function (k) { return k !== 'pend' && k !== 'secok'; });   // 資安已確認的列不在未結裡
@@ -3468,12 +3489,17 @@
       if (!rows) return;
       var today = new Date(); today.setHours(0, 0, 0, 0);
       var LEAD = 30;   // 申請提前期：到期前 30 天就該申請（同後端 lead_days 預設）
-      var c = { root: 0, need: 0, not: 0, sa: 0, app: 0, exp: 0, sub: 0, stale: 0, nodue: 0 };
+      var c = { root: 0, need: 0, not: 0, sa: 0, app: 0, exp: 0, sub: 0, stale: 0, nodue: 0, saOver: 0, subOver: 0 };
+      var due = { overdue: 0, d14: 0, d30: 0, d60: 0, d90: 0 };
       var saRows = [];
       rows.forEach(function (r) {
         c.root++;
         var ap = r.stage === '例外管理中' || r.stage === '首次展延中';
         var dd = r.effective_due ? Math.round((new Date(r.effective_due + 'T00:00:00') - today) / 86400000) : null;
+        if (dd != null) {   // 到期警示：以今天為準（不跟拉霸），段與清單到期篩選相同
+          if (dd < 0) due.overdue++; else if (dd <= 14) due.d14++; else if (dd <= 30) due.d30++;
+          else if (dd <= 60) due.d60++; else if (dd <= 90) due.d90++;
+        }
         var sa = false, apv = false;
         if (ap) {
           if (dd != null && dd < H) sa = true;   // 到那天例外／展延已到期
@@ -3485,8 +3511,8 @@
         var sub = !apv && isSubmitProg(r);
         // 缺期限・待確認：沒有可用到期日、又不是已核准／送審中（例外／展延一定有日期，所以只會是原始階段）
         var nd = !apv && !sub && !sa && dd == null;
-        if (sub) { c.sub++; if (r.progress_state === '送審逾時') c.stale++; }
-        else if (sa) { c.sa++; saRows.push(r); if (ap) c.exp++; }
+        if (sub) { c.sub++; if (r.progress_state === '送審逾時') c.stale++; if (dd != null && dd < 0) c.subOver++; }
+        else if (sa) { c.sa++; saRows.push(r); if (ap) c.exp++; if (dd != null && dd < 0) c.saOver++; }
         else if (nd) c.nodue++;
         if (apv || sa || sub || nd) c.need++; else c.not++;
       });
@@ -3502,8 +3528,16 @@
       set('app', c.app, function () { openFindings('已核准展延／例外' + lb, Object.assign({ applied: 'true' }, hp)); });
       set('sub', c.sub, function () { openFindings('送審中（等核准）' + lb, Object.assign({ submitted: 'true' }, hp)); });
       set('nodue', c.nodue, function () { openFindings('缺期限・待確認' + lb, Object.assign({ no_due_bucket: 'true' }, hp)); });
-      subNote.textContent = c.stale ? '其中送審逾時 ' + c.stale : '';
-      saNote.textContent = c.exp ? '其中例外／展延已到期 ' + c.exp : '';
+      subNote.textContent = [c.stale ? '其中送審逾時 ' + c.stale : '', c.subOver ? '其中已逾期 ' + c.subOver + '（今天）' : '']
+        .filter(Boolean).join('／');
+      saOver._v = c.saOver;
+      saOver.textContent = c.saOver ? '其中已逾期 ' + c.saOver + '（今天）' : '';
+      saNote.textContent = c.exp ? '其中例外／展延到期 ' + c.exp + (H ? '（到 ' + ds + '）' : '') : '';
+      DUE_BANDS.forEach(function (b) {
+        var n = dueEls[b[0]]; n._v = due[b[0]];
+        n.querySelector('.wx-due-n').textContent = String(due[b[0]]);
+        n.classList.toggle('clk', !!due[b[0]]); n.classList.toggle('zero', !due[b[0]]);
+      });
       KS.forEach(function (k) {
         set(k, st[k], function () { openFindings('應申請未申請・' + STAT_DEFS[k].label + lb, Object.assign({ should_apply: 'true', _stat: k }, hp)); });
       });
@@ -3544,6 +3578,18 @@
       '.n-leaf.n-todo{background:#fff5f4;border-color:#f3c3bd;color:#c0392b}' +
       '.n-leaf.zero{opacity:.55}' +
       '.wx-node-note{font-size:12.5px;font-weight:700;color:#b9620e;margin-top:2px}.wx-node-note:empty{display:none}' +
+      '.wx-node-note.wx-note-red{color:#c0392b;cursor:pointer;text-decoration:underline dotted}' +
+      // 到期警示條（V2.109）
+      '.wx-due{display:grid;grid-template-columns:auto repeat(5,minmax(70px,1fr));gap:8px;margin:0 0 10px;align-items:stretch}' +
+      '.wx-due-lb{display:flex;align-items:center;font-weight:700;color:#0f5f35;font-size:14px;padding-right:4px}' +
+      '.wx-due-c{border-radius:10px;padding:8px 6px;text-align:center;border:1px solid #d3dade;background:#eef1f3;color:#55625c}' +
+      '.wx-due-c.clk{cursor:pointer}.wx-due-c.clk:hover{transform:translateY(-2px);box-shadow:0 6px 14px -6px rgba(0,0,0,.35)}' +
+      '.wx-due-c.zero{opacity:.55}' +
+      '.wx-due-n{font-size:24px;font-weight:800;line-height:1.2}.wx-due-t{font-size:13px;font-weight:600}' +
+      '.wx-due-c.d-red{background:#fdecea;border-color:#f3c3bd;color:#a3342d}' +
+      '.wx-due-c.d-org{background:#fde9d9;border-color:#f2b48a;color:#a04a0b}' +
+      '.wx-due-c.d-amb{background:#fff4e0;border-color:#f0c27b;color:#9a5b00}' +
+      '@media (max-width:760px){.wx-due{grid-template-columns:repeat(3,1fr)}.wx-due-lb{grid-column:1/-1}}' +
       '.wx-hz-date{color:#0f5f35;margin-right:4px}' +
       '.wx-hz{margin:12px 2px 4px;padding:10px 14px 12px;background:#f4f8f6;border:1px solid #dbe7e0;border-radius:10px}' +
       '.wx-hz-head{font-size:14px;color:#2a3430;margin-bottom:8px}.wx-hz-val{font-size:20px;color:#c0392b;margin:0 2px}' +
