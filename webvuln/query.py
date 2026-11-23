@@ -1234,7 +1234,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
     need_apply = [f for f in open_ if _bkt[f.id] == BUCKET_NEED]
     no_due_rows = [f for f in open_ if _bkt[f.id] == BUCKET_NODUE]   # 缺期限・待確認（V2.108）
     overdue = [f for f in open_ if _is_overdue(f, today)]
-    on_track = [f for f in open_ if not _is_overdue(f, today)]
+    # 如期＝有期限且未逾期；沒有期限的不能叫「如期」（GPT 檢核 #18，V2.108）
+    on_track = [f for f in open_ if f.effective_due and not _is_overdue(f, today)]
 
     # 處置落點：每筆目前「真正到期日」是落在哪一關(原始修補 / 首次展延 / 例外管理)。
     # 落點日期＝effective_due(已套備註閘門)；這裡給各關計數與日期區間,細節可下鑽 stage 看。
