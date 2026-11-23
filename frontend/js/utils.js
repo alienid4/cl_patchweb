@@ -74,18 +74,22 @@
    * 取最早的那一天（保守：寧可早到期也不晚到期）。例：「DMZ 2026/9/27\nintranet 2027/2/27」→ 2026/9/27、
    * 「DMZ 2026/10/27」→ 2026/10/27。Date／Excel 序號／找不到日期的文字 → 照原本 parseDate。
    * 民國年規則同 parseDate（<1911 視為民國）。不合法日期（2025/2/31）略過不採。 */
-  var DATE_SCAN_RE = /(^|[^\d])(\d{3,4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?!\d)/g;
+  // 分隔符前後一致（2026/9/27、2026-9-27、2026.9.27），不吃 2026/9-27 這種混用（GPT 檢核 #3 #4）
+  var DATE_SCAN_RE = /(^|[^\d])(\d{3,4})([\/\-.])(\d{1,2})\3(\d{1,2})(?!\d)/g;
   function parseDateEarliest(v) {
     if (typeof v !== 'string') return parseDate(v);
-    var s = v, m, best = null;
+    var s = v, m, best = null, seen = false;
     DATE_SCAN_RE.lastIndex = 0;
     while ((m = DATE_SCAN_RE.exec(s)) !== null) {
+      seen = true;
       var y = +m[2];
       if (y < 1911) y += 1911;
-      var d = mkDate(y, +m[3], +m[4]);
+      var d = mkDate(y, +m[4], +m[5]);
       if (d && (!best || d.getTime() < best.getTime())) best = d;
     }
-    return best || parseDate(v);
+    if (best) return best;
+    // 有日期樣式但全不合法（如 2025/2/31）→ 當讀不出來（進缺期限待確認），不交給寬鬆解析猜成別天
+    return seen ? null : parseDate(v);
   }
 
   /* [CL_WebVuln 加 V2.108] 單號欄判定（與後端 logic._ticket_filled 同規則）：

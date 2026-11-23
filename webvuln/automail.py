@@ -425,12 +425,14 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 else:
                     mode, reason = "skip", "此部門無窗口信箱"
             need, sub, app_ = rep.get("need_apply_count", 0), rep.get("submitted_count", 0), rep.get("applied_count", 0)
+            nodue = rep.get("no_due_count", 0)
+            univ = rep.get("apply_universe", need + sub + app_ + nodue)   # 備援加總含缺期限（GPT 檢核 #11）
             metrics = [
                 ["未結", rep.get("unresolved", 0)], ["已逾期", rep.get("overdue", 0)],
-                ["近期到期（30天）", rep.get("soon", 0)], ["需申請", rep.get("apply_universe", need + sub + app_)],
+                ["近期到期（30天）", rep.get("soon", 0)], ["需申請", univ],
                 ["　應申請未申請", need], ["　送審中（等核准）", sub], ["　已核准", app_],
-                ["　缺期限・待確認", rep.get("no_due_count", 0)],
-                ["暫無需申請", max(0, rep.get("unresolved", 0) - rep.get("apply_universe", need + sub + app_))],
+                ["　缺期限・待確認", nodue],
+                ["暫無需申請", max(0, rep.get("unresolved", 0) - univ)],
                 ["送審逾時", rep.get("submitted_stale_count", 0)],
                 ["待追查", (rep.get("progress") or {}).get("flagged", 0)],
                 ["資安已確認待 Excel 更新", rep.get("sec_confirmed_count", 0)],   # 2026-10-28：已從上面各數字扣掉

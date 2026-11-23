@@ -347,7 +347,7 @@
     var _etA = (r.extApplied !== undefined) ? r.extApplied : U.appliedExt(_rm);
     var stage = (r.exceptionApproval && _exA) ? 'exception'
               : (r.firstExtension && _etA)    ? 'extension'
-              : r.fixDeadline                              ? 'original' : 'none';
+              : (r.fixDeadline || r.otherDue)              ? 'original' : 'none';   // 同 realDue 的 fix||other（GPT 檢核 #2）
     r.stage = stage;
     r.safeException = (stage === 'exception' && r.daysLeft !== null && r.daysLeft >= 0);
     var actions = parseActions(r.remark || '');
