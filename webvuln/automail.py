@@ -1141,6 +1141,23 @@ def _check_last_week(db: Session, cfg: dict, now: dt.datetime) -> None:
                        "auto_mail_missed", sched=u["sched"])
 
 
+def _rules_stale(db: Session) -> Optional[str]:
+    """最新一批的判斷規則版本跟伺服器不同（升版後還沒重算）→ 回說明字串；一致或無資料 → None。
+    裁判 2026-11-23：沒重算就寄，信裡是舊規則算的期限（違反不掉球、數字要準）。重算＝最高管理員開一次網頁。"""
+    try:
+        from . import logic as _lg
+        from .query import latest_batch as _lb
+        b = _lb(db)
+        if b is None:
+            return None
+        rv = getattr(b, "rules_version", None)
+        if rv != _lg.RULES_VERSION:
+            return "最新一批資料的判斷規則版本（%s）跟系統（%s）不同，尚未重算" % (rv or "未記錄", _lg.RULES_VERSION)
+    except Exception:  # noqa: BLE001
+        log.exception("rules version check failed")
+    return None
+
+
 def tick(db: Session, now: Optional[dt.datetime] = None) -> dict:
     """排程每分鐘呼叫一次。回 {action, reason, result?}。"""
     now = now or dt.datetime.now()
@@ -1176,6 +1193,12 @@ def tick(db: Session, now: Optional[dt.datetime] = None) -> dict:
             return {"action": "idle", "reason": "狀態已變更"}
         action, reason = decide(cfg, now, st)
         if action == "send":
+            stale = _rules_stale(db)
+            if stale:   # 先不寄、告警請管理者開頁重算；重算完下一分鐘就會照常寄（補寄截止前）
+                raise_alert(db, cfg, week, "rules_stale", "自動寄信暫停：資料尚未用新判斷規則重算",
+                            stale + "。" + chr(10) + "請用最高管理員帳號開啟弱點系統首頁一次（會自動重算），重算完成後排程會在補寄截止前自動寄出。",
+                            now)
+                return {"action": "idle", "reason": "等待規則重算：" + stale}
             if not try_claim(db, week, "running", now):
                 return {"action": "idle", "reason": "其他程序已認領本週"}
             return _send_round(db, cfg, now, week, reason)
@@ -1192,6 +1215,9 @@ def run_now(db: Session, now: dt.datetime, who: str, force: bool = False) -> dic
     漏寄、整批寄不出等待重試中 → 不用 force。丟 ValueError（端點轉 409）。測試模式開著時一樣只寄測試信箱。"""
     cfg = get_settings(db)
     week = iso_week(now.date())
+    stale = _rules_stale(db)
+    if stale:
+        raise ValueError(stale + "；請重新整理首頁讓系統重算後再寄")
     claimed = try_claim(db, week, "running", now)
     if not claimed:
         raw = _claim_raw(db, week)

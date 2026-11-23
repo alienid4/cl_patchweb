@@ -70,3 +70,13 @@ def _clear_snapshot_cache():
     query._SNAP_CACHE.clear()
     yield
     query._SNAP_CACHE.clear()
+
+
+@pytest.fixture(autouse=True)
+def _rules_gate(request, monkeypatch):
+    """V2.110「規則未重算不寄信」閘門：舊的寄信測試匯入時沒帶規則版本，預設關閉閘門；
+    要測閘門本身的測試加 @pytest.mark.rules_gate。"""
+    if request.node.get_closest_marker("rules_gate"):
+        return
+    from webvuln import automail
+    monkeypatch.setattr(automail, "_rules_stale", lambda db: None)
