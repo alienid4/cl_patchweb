@@ -684,6 +684,8 @@ def _drop_heavy_columns(columns: list, rows: list) -> tuple[list, list, list]:
         k = _nk(c)
         if any(k == p or k.startswith(p) for p in _PROTECT_NK):
             continue
+        if "單號" in str(c):   # 例外單號／展延單號＝已申請的依據（V2.108），再長也要送，不然前端判定會跟後端不一樣
+            continue
         vals = [r.get(c) for r in rows if r.get(c) not in (None, "")]
         if vals and sum(len(str(v)) for v in vals) / len(vals) > HEAVY_AVG_CHARS:
             heavy.append(c)
@@ -1337,6 +1339,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
         "high_risk": sum(1 for f in open_ if f.severity in HIGH_RISK),
         "high_risk_overdue": sum(1 for f in overdue if f.severity in HIGH_RISK),  # 主管最在意:高風險且逾期
         "soon": sum(1 for f in open_ if f.effective_due and 0 <= (f.effective_due - today).days <= SOON_DAYS),
+        # 一致性自檢用（V2.110）：未結各筆「距到期天數」加總。筆數剛好相同、但到期日不同（A 變不逾期、B 變逾期）也抓得到
+        "due_days_sum": sum((f.effective_due - today).days for f in open_ if f.effective_due),
         "high_risk_only": sum(1 for f in open_ if _is_high_only(f, today)),   # 與總覽「高風險未結」同口徑
         "change": change,                          # 本週變化(週對週):prev/now/delta/new/resolved
 

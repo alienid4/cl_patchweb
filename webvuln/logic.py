@@ -10,6 +10,11 @@ from __future__ import annotations
 import datetime as dt
 from typing import Optional
 
+# 規則版本（V2.110）：不是程式版本。期限解析（文字日期、多日期取最早）、單號欄、備註申請判定、結案分類
+# 這類「會改變 effective_due／stage／close_status」的規則一改就要改這裡，**前端 sheets.js MultiSheet.RULES_VERSION
+# 必須同值**（test_v2110_import_check 會檢查）。最新一批的版本跟這裡不同 → 管理者開頁時前端就地重算（不新增批次）。
+RULES_VERSION = "V2.108"
+
 STAGE_EXCEPTION = "例外管理中"
 STAGE_EXTENSION = "首次展延中"
 STAGE_ORIGINAL = "原始修補期限"

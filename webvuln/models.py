@@ -24,6 +24,11 @@ class ImportBatch(Base):
     row_count: Mapped[int] = mapped_column(Integer, default=0)
     is_latest: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    # 這批的衍生欄位（到期日／階段／結案分類）是用哪一版規則算的（logic.RULES_VERSION，V2.110）。
+    # 跟程式目前的規則版本不同 → 前端開頁時由管理者就地重算（不新增批次），見 importcheck.recompute
+    rules_version: Mapped[str | None] = mapped_column(String(40))
+    # 匯入檢核報告（V2.110）：日期讀不到、缺期限、申請無日期、工作表／欄位消失、消失的項目、舊檔覆蓋…
+    import_report: Mapped[dict | None] = mapped_column(JSON)
 
     findings: Mapped[list["Finding"]] = relationship(
         back_populates="batch", cascade="all, delete-orphan", passive_deletes=True

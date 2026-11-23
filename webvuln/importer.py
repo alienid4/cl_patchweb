@@ -13,7 +13,8 @@ from .models import Finding, ImportBatch, SheetColumns
 from .schemas import ImportIn
 
 
-def create_batch(session: Session, data: ImportIn) -> ImportBatch:
+def create_batch(session: Session, data: ImportIn, older: dict | None = None) -> ImportBatch:
+    """older＝使用者已確認「用舊檔覆蓋」時的衝突內容（記進匯入檢核報告）。"""
     # 變化紀錄：舊的最新版被換掉前，先把它當下的承辦進度拍下來（「上次展延送審幾筆」要用）
     from . import changes
     from .models import ImportBatch as _IB
@@ -31,33 +32,36 @@ def create_batch(session: Session, data: ImportIn) -> ImportBatch:
         note=data.note,
         is_latest=True,
         row_count=len(data.findings),
+        # 前端用哪一版規則解析的（舊版前端沒帶＝None → 之後管理者開頁會就地重算，V2.110）
+        rules_version=data.rules_version,
     )
 
+    _rows = []   # (Finding, Excel 列號)：匯入檢核報告用
     for f in data.findings:
         rem = logic.parse_iso_date(f.remediation_due)
         fext = logic.parse_iso_date(f.first_extension_due)
         exc = logic.parse_iso_date(f.exception_due)
-        batch.findings.append(
-            Finding(
-                sheet_key=f.sheet_key,
-                plugin_id=f.plugin_id,
-                name=f.name,
-                host=f.host,
-                severity=logic.normalize_severity(f.severity) or logic.normalize_severity(f.severity_raw),
-                severity_raw=f.severity_raw,
-                department=f.department,
-                owner=f.owner,
-                remediation_due=rem,
-                first_extension_due=fext,
-                exception_due=exc,
-                effective_due=logic.compute_effective_due(exc, fext, rem, f.remark, f.raw),
-                stage=logic.compute_stage(exc, fext, rem, f.remark, f.raw),
-                close_status=logic.classify_close(f.close_status),
-                close_date=logic.parse_iso_date(f.close_date),
-                remark=f.remark,
-                raw=f.raw,
-            )
+        _fo = Finding(
+            sheet_key=f.sheet_key,
+            plugin_id=f.plugin_id,
+            name=f.name,
+            host=f.host,
+            severity=logic.normalize_severity(f.severity) or logic.normalize_severity(f.severity_raw),
+            severity_raw=f.severity_raw,
+            department=f.department,
+            owner=f.owner,
+            remediation_due=rem,
+            first_extension_due=fext,
+            exception_due=exc,
+            effective_due=logic.compute_effective_due(exc, fext, rem, f.remark, f.raw),
+            stage=logic.compute_stage(exc, fext, rem, f.remark, f.raw),
+            close_status=logic.classify_close(f.close_status),
+            close_date=logic.parse_iso_date(f.close_date),
+            remark=f.remark,
+            raw=f.raw,
         )
+        batch.findings.append(_fo)
+        _rows.append((_fo, f.row_no))
 
     # 各表欄序（供原封匯出）
     for sheet_key, columns in (data.sheet_columns or {}).items():
@@ -71,6 +75,17 @@ def create_batch(session: Session, data: ImportIn) -> ImportBatch:
     session.add(batch)
     session.commit()
     session.refresh(batch)
+
+    # 匯入檢核報告（V2.110）：失敗不擋匯入，報告裡記錯誤
+    from . import importcheck
+    try:
+        batch.import_report = importcheck.build_report(
+            session, batch, old, {fo.id: rn for fo, rn in _rows}, data.sheet_columns, data.client_checks,
+            data.rules_version, older=older)
+    except Exception as e:  # noqa: BLE001
+        session.rollback()
+        batch.import_report = {"version": importcheck.REPORT_VERSION, "error": f"檢核報告產生失敗：{e!r}"}
+    session.commit()
 
     # 承辦疊加層：把新快照對到既有 case（見 W3）。import 內部呼叫，避免循環匯入放這。
     from . import cases

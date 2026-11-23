@@ -280,7 +280,11 @@ def batches_info(session: Session) -> list[dict]:
     out = []
     for b in reversed(_batches(session)):
         out.append({"id": b.id, "imported_at": b.imported_at.isoformat(timespec="minutes") if b.imported_at else None,
-                    "source_file": b.source_file, "row_count": b.row_count, "is_latest": bool(b.is_latest)})
+                    "source_file": b.source_file, "row_count": b.row_count, "is_latest": bool(b.is_latest),
+                    # V2.110：規則版本＋匯入檢核報告的問題數（批次管理可點開報告）
+                    "rules_version": getattr(b, "rules_version", None),
+                    "report_issues": ((b.import_report or {}).get("issues") if isinstance(b.import_report, dict) else None),
+                    "has_report": isinstance(getattr(b, "import_report", None), dict)})
     return out
 
 

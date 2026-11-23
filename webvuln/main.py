@@ -17,10 +17,10 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import ad, appsettings, attachments, automail, cases, changes, config, export, importer, logic, mailer, query, security
+from . import ad, appsettings, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
 from .models import AuditLog, Finding, MailLog, User, UserSession
-from .schemas import ImportIn, ImportResult
+from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
 
@@ -249,15 +249,76 @@ def api_me(user: User | None = Depends(current_user), db: Session = Depends(get_
 def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_db),
                 user: User = Depends(require_super)):
     """收前端解析好的一批 finding → 存成新快照，舊快照退位。
-    匯入＝覆蓋最新快照，屬寫入：需登入（承辦/管理員），免登入模式才放行；動作留稽核。"""
-    batch = importer.create_batch(db, payload)
+    匯入＝覆蓋最新快照，屬寫入：需登入（承辦/管理員），免登入模式才放行；動作留稽核。
+    V2.110：檔名資料日期（VYYYYMMDD）比目前最新一批舊 → 409，要 confirm_older=true 才覆蓋；
+    回傳匯入檢核報告（不擋匯入，同存在批次上）。"""
+    older = importcheck.older_conflict(db, payload.source_file)
+    if older and not payload.confirm_older:
+        raise HTTPException(status_code=409, detail={
+            "code": "older_file",
+            "message": f"這份檔案的資料日期（{older['new_date']}）比目前使用中的（{older['latest_date']}，"
+                       f"{older['latest_file']}）舊，確定要用舊檔覆蓋嗎？",
+            **older})
+    batch = importer.create_batch(db, payload, older=older)
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()   # 換了新批次 → 先算好開頁快照
+    rep = batch.import_report or {}
     security.log_audit(db, username=user.username, action="import",
                        target=f"batch:{batch.id}",
-                       detail=f"{payload.source_file or ''} {batch.row_count}筆",
+                       detail=f"{payload.source_file or ''} {batch.row_count}筆"
+                              + (f"；舊檔覆蓋已確認（{older['new_date']} < {older['latest_date']}）" if older else "")
+                              + (f"；檢核 {rep.get('counts')}" if rep.get("counts") else ""),
                        ip=_client_ip(request))
-    return ImportResult(batch_id=batch.id, row_count=batch.row_count, is_latest=batch.is_latest)
+    return ImportResult(batch_id=batch.id, row_count=batch.row_count, is_latest=batch.is_latest, report=rep)
+
+
+def require_super_read(user: User | None = Depends(current_user), db: Session = Depends(get_db)):
+    """只讀、但限 Super Admin（匯入檢核報告／重算來源）：維護開關不擋讀。"""
+    if _open_mode(db):
+        return user or _AnonUser()
+    if user is None:
+        raise HTTPException(status_code=401, detail="請先登入")
+    if config.canon_role(user.role) != config.ROLE_SUPER:
+        raise HTTPException(status_code=403, detail="需最高權限（Super Admin）")
+    return user
+
+
+@app.get("/api/import-report")
+def api_import_report(batch_id: int | None = None, db: Session = Depends(get_db),
+                      user=Depends(require_super_read)):
+    """匯入檢核報告（V2.110）。不給 batch_id＝目前使用中的最新一批。"""
+    from .models import ImportBatch
+    b = db.get(ImportBatch, batch_id) if batch_id else query.latest_batch(db)
+    if b is None:
+        raise HTTPException(status_code=404, detail="找不到這批匯入")
+    return {"batch_id": b.id, "source_file": b.source_file, "is_latest": bool(b.is_latest),
+            "imported_at": b.imported_at.isoformat(timespec="minutes") if b.imported_at else None,
+            "rules_version": b.rules_version, "report": b.import_report}
+
+
+@app.get("/api/recompute/source")
+def api_recompute_source(db: Session = Depends(get_db), user=Depends(require_super_read)):
+    """規則版本重算用：最新一批每筆的原始列＋finding id（前端用同一套解析重算日期，見 importcheck）。"""
+    return Response(content=json.dumps(importcheck.recompute_source(db), ensure_ascii=False, default=str).encode("utf-8"),
+                    media_type="application/json")
+
+
+@app.post("/api/recompute")
+def api_recompute(body: RecomputeIn, request: Request, db: Session = Depends(get_db),
+                  user: User = Depends(require_super)):
+    """規則升版後，就地更新最新一批的衍生欄位（不新增批次；冪等，已是目前版本就不動）。"""
+    try:
+        r = importcheck.recompute(db, body.batch_id, body.rules_version, body.items)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except LookupError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    if not r.get("already"):
+        security.log_audit(db, username=user.username, action="recompute_rules", target=f"batch:{r['batch_id']}",
+                           detail=f"規則 {r.get('from') or '(未記錄)'} → {r['rules_version']}；更新 {r['updated']}/{r['total']} 筆 "
+                                  f"{r.get('fields')}" + (f"；缺 {r['missing']} 筆沒重算" if r.get("missing") else ""),
+                           ip=_client_ip(request))
+    return r
 
 
 @app.get("/api/sheets")
@@ -429,10 +490,15 @@ def api_snapshot_meta(db: Session = Depends(get_db)):
     """輕量：最新批次識別（匯入時間/檔名/列數），供前端快取判斷『資料換了沒』，免下載整包 snapshot。"""
     b = query.latest_batch(db)
     if not b:
-        return {"batch_id": None, "imported_at": None, "source_file": None, "row_count": 0}
+        return {"batch_id": None, "imported_at": None, "source_file": None, "row_count": 0,
+                "rules_version": logic.RULES_VERSION, "batch_rules_version": None}
+    dd = importcheck.data_date(b.source_file)
     return {"batch_id": b.id,
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "source_file": b.source_file, "row_count": b.row_count,
+            "data_date": dd.isoformat() if dd else None,
+            # 規則版本（V2.110）：兩個不同＝最新一批是舊規則算的，管理者開頁時前端會就地重算
+            "rules_version": logic.RULES_VERSION, "batch_rules_version": b.rules_version,
             "ov_sig": query.override_sig(db)}   # 換了負責人／部門→瀏覽器快取也要重抓
 
 
