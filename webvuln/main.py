@@ -184,8 +184,16 @@ def _require_scope(user, finding, db):
 
 
 @app.get("/api/health")
-def health():
-    return {"status": "ok"}
+def health(db: Session = Depends(get_db)):
+    """健康檢查（免登入，外部監控如 WhatsUp 輪詢）。auto_mail 只給狀態欄位，不含姓名／信箱（V2.109）：
+    overdue_unsent＝本週已過補寄截止、正式寄送還沒完成；alerts_undelivered＝告警信還沒寄出的件數。"""
+    out = {"status": "ok"}
+    try:
+        out["auto_mail"] = automail.health_status(db, dt.datetime.now())
+    except Exception:  # noqa: BLE001 - 健康檢查本身不能因此失敗
+        db.rollback()
+        out["auto_mail"] = {"error": "unavailable"}
+    return out
 
 
 # ── 登入 ──
@@ -922,6 +930,7 @@ _ACTION_LABEL = {
     "auto_mail_missed": "自動寄信：漏寄",
     "auto_mail_interrupted": "自動寄信：寄送中斷",
     "auto_mail_pause": "自動寄信：暫停本週",
+    "auto_mail_escalate": "自動寄信：切換主管副本",
 }
 
 
@@ -1072,7 +1081,7 @@ def _auto_mail_view(db: Session, user) -> dict:
                         "configured": bool((ecfg.get("smtp_host") or "").strip()),
                         "from_default": (ecfg.get("from_default") or "").strip()},
         "my_email": (getattr(user, "email", None) or "").strip(),
-        "alerts": automail.alert_banner(db, now, try_mail=False),   # 紅色橫幅（V2.109）
+        "alerts": automail.alert_banner(db, now),   # 紅色橫幅（V2.109，唯讀）
     }
 
 
@@ -1084,8 +1093,8 @@ def api_auto_mail_get(db: Session = Depends(get_db), user: User = Depends(requir
 @app.get("/api/auto-mail/alerts")
 def api_auto_mail_alerts(db: Session = Depends(get_db), user: User = Depends(require_super)):
     """Super Admin 登入後畫面頂端紅色橫幅：本週自動寄信沒完成、或告警信寄不出（V2.109）。
-    發現「排程沒跑」時順便補寄一次告警（每週只寄一次）。"""
-    return {"items": automail.alert_banner(db, dt.datetime.now(), try_mail=True)}
+    唯讀：不寄信；漏寄偵測與告警寄送都在背景排程裡做。"""
+    return {"items": automail.alert_banner(db, dt.datetime.now())}
 
 
 @app.put("/api/auto-mail")
@@ -1100,6 +1109,25 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
                            cfg["enabled"], cfg["weekday"], cfg["time"], cfg["catchup_until"],
                            cfg["dunning_days"], cfg["escalate_days"], len(cfg["alert_recipients"]), cfg["test_mode"],
                            ",".join(d["department"] for d in cfg["departments"] if d["enabled"]) or "（無）"),
+                       ip=_client_ip(request))
+    return _auto_mail_view(db, user)
+
+
+class AutoMailEscalateIn(BaseModel):
+    enabled: bool
+    confirm: bool = False
+
+
+@app.post("/api/auto-mail/escalate")
+def api_auto_mail_escalate(body: AutoMailEscalateIn, request: Request, db: Session = Depends(get_db),
+                           user: User = Depends(require_super)):
+    """「啟用主管副本」總開關（V2.109）：預設關；要明確確認才改，並記稽核。一般「儲存設定」改不到這個開關。"""
+    if not body.confirm:
+        raise HTTPException(status_code=400, detail="請確認後再變更（confirm）")
+    before = automail.get_settings(db).get("escalate_enabled")
+    automail.set_escalate_enabled(db, body.enabled)
+    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_escalate",
+                       detail="啟用主管副本：%s → %s" % ("開" if before else "關", "開" if body.enabled else "關"),
                        ip=_client_ip(request))
     return _auto_mail_view(db, user)
 

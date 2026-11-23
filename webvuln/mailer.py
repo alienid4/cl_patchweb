@@ -303,7 +303,7 @@ def _attention_lines(att: dict) -> list[str]:
              "· 已逾期（不含送審中）：%d 筆" % len(own)]
     lines += _cap_lines(own, cap, lambda i, d: _att_row(i, d, "｜到期 %s（逾期 %s 天）｜進度：%s" % (
         d.get("effective_due") or "—", d.get("overdue_days"), d.get("progress") or "未回報")))
-    lines.append("· 缺期限・待確認：%d 筆（彙總表沒有可用到期日，請負責人向資安確認期限）" % len(nodue))
+    lines.append("· 缺期限・待確認：%d 筆（目前無法計算剩餘天數，請負責人向資安確認到期日）" % len(nodue))
     lines += _cap_lines(nodue, cap, lambda i, d: _att_row(i, d, "｜進度：%s" % (d.get("progress") or "未回報")))
     lines += ["【等資安處理（我方已送件）】（僅供參考）",
               "· 送審中：%d 筆（其中已逾期 %d 筆、送審逾時 %d 筆）：我方已送件，等資安更新 Excel；不需處理。" % (
@@ -395,10 +395,10 @@ def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
         sec += 1
         lines.append("%s、期限待確認（請向資安確認到期日），共 %d 筆：" % ("一二三"[sec - 1], len(nodue)))
         for i, it in enumerate(nodue, 1):
-            lines.append("%d. %s｜%s｜%s｜處理進度：%s" % (
+            lines.append("%d. %s｜%s｜%s｜%s｜處理進度：%s" % (
                 i, it.get("host") or "", it.get("name") or "", it.get("severity") or "",
-                it.get("progress_text") or "未回報"))
-        lines.append("（這些弱點在彙總表上沒有可用的到期日，系統無法提醒；請向資安確認期限，避免不知不覺逾期。）")
+                it.get("due_text") or "目前無法計算剩餘天數，請向資安確認到期日", it.get("progress_text") or "未回報"))
+        lines.append("（彙總表上沒有可用的到期日，目前無法計算剩餘天數；請向資安確認到期日，避免不知不覺逾期。）")
         lines.append("")
     lines += ["請儘速修補；無法如期完成請依程序申請展延／例外，並在系統填預計完成日。",
               "已送展延／例外審核（送審中）的項目我方已送件、等資安更新，不列在本信。"]

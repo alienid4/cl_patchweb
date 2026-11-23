@@ -2749,6 +2749,18 @@
       var ed = row('升級天數', U.el('input', { type: 'number', min: '0', max: '365', value: String(s.escalate_days != null ? s.escalate_days : 14) }),
         '已逾期，或這幾天內到期但沒填／已過預計完成日 → 催辦信副本該部門的「升級副本（主管）」；0＝只有已逾期');
       ed.style.cssText = FS + ';width:90px';
+      // 啟用主管副本：總開關（預設關），專用按鈕＋確認，後端記稽核；一般「儲存」改不到
+      var escOn = !!s.escalate_enabled;
+      var escBtn = U.el('button', { class: 'btn btn-sm ' + (escOn ? 'btn-secondary' : 'btn-primary'), text: escOn ? '關閉主管副本' : '啟用主管副本' });
+      escBtn.addEventListener('click', async function () {
+        var msg = escOn ? '關閉後，催辦信不再副本主管（升級項目仍標 ★）。確定關閉？'
+          : '開啟後，含升級項目的催辦信會「正式副本」各部門設定的主管。\n建議先用「完整測試寄送」確認內容。確定開啟？';
+        if (!confirm(msg)) return;
+        try { var d = await amSend('POST', '/api/auto-mail/escalate', { enabled: !escOn, confirm: true }); UI.toast(escOn ? '已關閉主管副本' : '已啟用主管副本', 'success'); redraw(d); }
+        catch (e) { UI.toast(e.message, 'error'); }
+      });
+      row('主管副本', U.el('span', { style: 'display:flex;gap:8px;align-items:center' }, [
+        U.el('span', { text: escOn ? '已啟用（正式寄送會副本主管）' : '尚未啟用（正式寄送不會副本主管；測試寄送照樣模擬）', style: 'font-weight:700;color:' + (escOn ? '#1a7f4b' : '#8a4b00') }), escBtn]));
       var alr = U.el('textarea', { rows: '2', placeholder: '告警收件人，可多個（逗號或換行分隔）；建議填系統管理者' });
       alr.value = (s.alert_recipients || []).join(', '); alr.style.cssText = FS + ';width:100%;max-width:520px';
       row('告警收件人', alr, '排程有信寄不到、漏寄、中斷時寄一封告警（測試模式時改寄測試信箱）');
@@ -2806,12 +2818,16 @@
         var al = amEmails(alr.value); bad = bad.concat(amBadEmails(al));
         if (bad.length) { UI.toast('信箱格式不正確：' + bad.slice(0, 3).join('、'), 'error'); return; }
         if (tmode.checked && !ta.length) { UI.toast('測試模式需填測試收件信箱', 'error'); return; }
+        function intIn(el, lo, hi) { var t = String(el.value || '').trim(); if (!/^\d+$/.test(t)) return null; var n = parseInt(t, 10); return (n >= lo && n <= hi) ? n : null; }
+        var ddN = intIn(dd, 1, 365), edN = intIn(ed, 0, 365);
+        if (ddN === null) { UI.toast('催辦天數需為 1～365 的整數', 'error'); return; }
+        if (edN === null) { UI.toast('升級天數需為 0～365 的整數（0＝只有已逾期）', 'error'); return; }
         save.disabled = true; out.textContent = '儲存中…'; out.style.color = '#666';
         try {
           var d = await amSend('PUT', '/api/auto-mail', { enabled: en.checked, weekday: parseInt(wd.value, 10), time: tm.value || '08:00',
-            catchup_until: cu.value || '12:00', dunning_days: parseInt(dd.value, 10) || 60, departments: deps,
+            catchup_until: cu.value || '12:00', dunning_days: ddN, departments: deps,
             test_mode: tmode.checked, test_addresses: ta,
-            escalate_days: (function () { var v = parseInt(ed.value, 10); return isNaN(v) ? 14 : v; })(), alert_recipients: al });
+            escalate_days: edN, alert_recipients: al });
           UI.toast('已儲存自動寄信設定', 'success'); redraw(d);
         } catch (e) { out.textContent = '⚠️ ' + e.message; out.style.color = '#c0392b'; save.disabled = false; }
       });
@@ -2834,9 +2850,11 @@
       host.innerHTML = '';
       var tt = pv.totals || {}; var jobs = pv.jobs || [];
       host.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600' }, [U.el('span', { text:
-        '下次會寄出 ' + (tt.mails || 0) + ' 封（盤點週報 ' + (tt.inventory || 0) + '、到期催辦 ' + (tt.dunning || 0) + '）' +
+        '預計寄出 ' + (tt.mails || 0) + ' 封（盤點週報 ' + (tt.inventory || 0) + '、到期催辦 ' + (tt.dunning || 0) + '）' +
+        (tt.escalate_missing ? '；⚠ ' + tt.escalate_missing + ' 封應升級但未設定主管／寄不出' : '') +
         (tt.skipped ? '，另有 ' + tt.skipped + ' 封查無收件人會略過' : '') +
         (tt.escalated ? '；其中 ' + tt.escalated + ' 封催辦含升級項目、會副本主管' : '') +
+        (tt.escalate_pending ? '；' + tt.escalate_pending + ' 封含升級項目（主管副本尚未啟用（測試通過後再開））' : '') +
         ((pv.alert_recipients || []).length ? '' : '　·　尚未設定告警收件人（寄不到時只有畫面紅色橫幅）') +
         (pv.test_mode ? '　·　⚠ 測試模式：全部改寄 ' + (pv.test_addresses || []).join('、') : '') })]));
 
@@ -2853,7 +2871,7 @@
         if ((j.details || []).length) out.appendChild(amTable([
           ['項次', function (d, i) { return i + 1; }], ['部門', function (d) { return d.department; }],
           ['種類', function (d) { return d.kind === 'inventory' ? '盤點週報' : '到期催辦'; }], ['對象', function (d) { return d.label; }],
-          ['寄到', function (d) { return d.to; }], ['結果', function (d) { return d.status === 'ok' ? '成功' : d.status === 'skip' ? '略過' : '失敗'; }],
+          ['寄到', function (d) { return d.to; }], ['結果', function (d) { return d.status === 'ok' ? '成功' : d.status === 'skip' ? '略過' : d.status === 'partial' ? '部分收件人被拒' : '失敗'; }],
           ['說明', function (d) { return d.error || ''; }]], j.details));
       }
       // 測試收件人：自己填，可多個；預設帶本人信箱
@@ -2922,7 +2940,8 @@
         if (j.kind === 'inventory') {
           b.appendChild(amTable([['項次', function (m, i) { return i + 1; }], ['項目', function (m) { return m[0]; }], ['數量', function (m) { return m[1]; }]], j.metrics || []));
         } else {
-          if (j.escalate_count) b.appendChild(U.el('p', { class: 'empty-hint', style: 'color:#c0392b;font-weight:700', text: '含 ' + j.escalate_count + ' 筆升級項目（★）' + ((j.escalate_cc || []).length ? '，副本主管：' + j.escalate_cc.join('、') : '，但此部門未設「升級副本（主管）」') }));
+          if (j.escalate_count) b.appendChild(U.el('p', { class: 'empty-hint', style: 'color:#c0392b;font-weight:700', text: '含 ' + j.escalate_count + ' 筆升級項目（★）' + ((j.escalate_cc || []).length ? '，副本主管：' + j.escalate_cc.join('、') : '') + (j.escalate_missing ? '　⚠ ' + j.escalate_missing : '') +
+            (j.escalate_note ? '　' + j.escalate_note + ((j.escalate_would_cc || []).length ? '：開啟後會副本 ' + j.escalate_would_cc.join('、') : '') : '') }));
           b.appendChild(amTable([['項次', function (it, i) { return i + 1; }], ['段落', function (it) { return it.section === 'nodue' ? '期限待確認' : '到期未修補'; }],
             ['升級', function (it) { return it.escalate ? '★' : ''; }], ['主機', function (it) { return it.host; }], ['弱點', function (it) { return it.name; }],
             ['嚴重度', function (it) { return it.severity; }], ['到期日', function (it) { return it.effective_due; }],
@@ -2936,9 +2955,10 @@
       host.appendChild(amTable([
         ['項次', function (j) { return j.no; }], ['部門', function (j) { return j.department; }],
         ['種類', function (j) { return j.kind_label; }], ['對象', function (j) { return j.label; }],
-        ['收件人', function (j) { return (j.to || []).join(', '); }], ['CC', function (j) { return (j.cc || []).join(', '); }],
+        ['收件人', function (j) { return j.actual_to ? ((j.actual_to.join(', ') || '（略過）') + '（測試；正式：' + ((j.to || []).join(', ') || '無') + '）') : (j.to || []).join(', '); }],
+        ['CC', function (j) { return j.actual_to ? '（測試不寄 CC；正式：' + ((j.cc || []).join(', ') || '無') + '）' : (j.cc || []).join(', '); }],
         ['筆數', function (j) { return amLink(j.count, function () { drill(j); }); }],
-        ['升級', function (j) { return j.escalate_count ? amLink('★' + j.escalate_count, function () { drill(j); }) : ''; }],
+        ['升級', function (j) { return j.escalate_count ? amLink('★' + j.escalate_count + (j.escalate_missing ? '（' + j.escalate_missing + '）' : (j.escalate_note ? '（' + j.escalate_note + '）' : '')), function () { drill(j); }) : ''; }],
         ['狀態', function (j) { return j.mode === 'skip' ? '略過（' + (j.reason || '查無信箱') + '）' : j.mode === 'fallback' ? '轉寄（' + (j.reason || '') + '）' : '寄本人'; }],
       ], jobs, function (tr, j) { if (j.mode === 'skip') tr.classList.add('row-overdue'); }));
     }
@@ -2972,7 +2992,7 @@
         ['原因', function (m) { return m.reason; }]], missed));
       else host.appendChild(U.el('p', { class: 'empty-hint', text: '沒有漏寄。' }));
       var alerts = st.alerts || [];
-      var AL_ST = { ok: '已寄出', failed: '寄不出', no_recipient: '未設定告警收件人' };
+      var AL_ST = { ok: '已寄出', failed: '寄不出（會自動重試）', no_recipient: '未設定告警收件人（設定後自動補寄）', partial: '部分收件人被拒', sending: '寄送中', pending: '待寄' };
       host.appendChild(U.el('div', { style: 'margin:14px 0 4px;font-weight:700;color:#c0392b' }, [U.el('span', { text: '失敗告警（' + alerts.length + '）' })]));
       if (alerts.length) host.appendChild(amTable([
         ['項次', function (a, i) { return 'A' + (i + 1); }], ['週', function (a) { return a.week; }],

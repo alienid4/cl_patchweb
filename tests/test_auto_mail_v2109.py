@@ -64,12 +64,14 @@ def _load(session, extra=()):
                                            "from_default": "sys@corp.test", "copy_to": "archive@corp.test"})
 
 
-def _settings(session, **kw):
+def _settings(session, esc=True, **kw):
+    """esc＝「啟用主管副本」總開關（預設關；這裡的升級測試大多要開著測，關著的另有專門測試）。"""
     base = {"enabled": True, "departments": [
         {"department": DEPT, "enabled": True, "cc": "lead@corp.test", "escalate_cc": "chief@corp.test",
          "send_inventory": True, "send_dunning": True}]}
     base.update(kw)
-    return automail.save_settings(session, base, now=MON - dt.timedelta(days=7))
+    automail.save_settings(session, base, now=MON - dt.timedelta(days=7))
+    return automail.set_escalate_enabled(session, esc)
 
 
 @pytest.fixture
@@ -91,6 +93,7 @@ def smtp(monkeypatch):
                 raise OSError("boom")
             m = email.message_from_string(msg)
             sent.append({"env": list(to), "msg": m})
+            return {}
 
         def quit(self):
             pass
@@ -164,7 +167,7 @@ def test_nodue_in_owner_mail_own_section(session):
     assert it["section"] == "nodue" and not it["escalate"]
     assert q["items"][-1]["host"] == "h-nodue"           # 放最後一段
     assert "期限待確認（請向資安確認到期日）" in q["body"]
-    assert "期限待確認 1 筆" in q["subject"] and "60 天內到期未修補" in q["subject"]
+    assert "期限待確認 1 筆" in q["subject"] and "60 天內到期（含已逾期）未修補" in q["subject"]
 
 
 def test_owner_with_only_nodue_gets_mail(session):
@@ -282,7 +285,7 @@ def test_alert_on_failed_mail_once(session, smtp):
     assert session.query(MailLog).filter_by(mode="alert", status="ok").count() == 1
     automail.tick(session, MON.replace(minute=5))
     assert len([m for m in sent if "告警" in _subj(m)]) == 1
-    a = automail.get_state(session)["alerts"][0]
+    a = automail.list_alerts(session)[0][1]
     assert a["status"] == "ok" and a["week"] == "2026-W44"
     assert automail.alert_banner(session, MON.replace(minute=10)) == []   # 告警已寄到 → 不出橫幅
 
@@ -304,52 +307,94 @@ def test_no_alert_when_all_ok(session, smtp):
     _settings(session, alert_recipients="ops@corp.test")
     automail.tick(session, MON)
     assert sent and not any("告警" in _subj(m) for m in sent)
-    assert automail.get_state(session)["alerts"] == []
+    assert automail.list_alerts(session) == []
 
 
 def test_missed_week_alert_and_banner(session, smtp):
     sent, _ = smtp
     _load(session)
     _settings(session, alert_recipients="ops@corp.test")
-    # 補寄截止前沒有橫幅
-    assert automail.alert_banner(session, MON.replace(hour=11), try_mail=False) == []
-    # 服務整個早上沒開：過截止後畫面就有橫幅（還沒 tick 也看得到），並補寄一次告警
+    assert automail.alert_banner(session, MON.replace(hour=11)) == []          # 補寄截止前沒有橫幅
+    # 服務整個早上沒開：過截止後畫面就有橫幅（唯讀，不寄信）
     b = automail.alert_banner(session, MON.replace(hour=13))
-    assert b and "沒有完成" in b[0]["text"]
-    automail.alert_banner(session, MON.replace(hour=14))
-    automail.tick(session, MON.replace(hour=14, minute=1))        # tick 記漏寄，不重複寄告警
+    assert b and "沒有完成" in b[0]["text"] and not sent
+    # 背景排程 tick 才記漏寄＋寄告警；之後的 tick 不重寄
+    automail.tick(session, MON.replace(hour=13, minute=1))
+    automail.tick(session, MON.replace(hour=14, minute=1))
     alerts = [m for m in sent if "告警" in _subj(m)]
     assert len(alerts) == 1 and alerts[0]["env"] == ["ops@corp.test"]
     assert automail.alert_banner(session, MON.replace(hour=15))      # 仍未完成 → 橫幅還在
-    # 手動補寄完成 → 橫幅消失
-    automail.run_now(session, MON.replace(hour=15), "admin")
+    automail.run_now(session, MON.replace(hour=15), "admin")          # 手動補寄完成 → 橫幅消失
     assert automail.alert_banner(session, MON.replace(hour=16)) == []
+    assert automail.health_status(session, MON.replace(hour=16))["last_formal_sent_at"].startswith("2026-10-26T15")
 
 
-def test_smtp_down_banner_is_fallback(session, smtp):
+def test_banner_and_alerts_api_are_read_only(client, session, smtp):
+    sent, _ = smtp
+    _load(session)
+    automail.save_settings(session, {"enabled": True, "alert_recipients": "ops@corp.test", "departments": [
+        {"department": DEPT, "enabled": True}]}, now=dt.datetime.now() - dt.timedelta(days=30))
+    for _ in range(3):
+        assert client.get("/api/auto-mail/alerts").status_code == 200
+        client.get("/api/auto-mail")
+    assert not sent and automail.list_alerts(session) == []
+    assert session.query(MailLog).count() == 0
+
+
+def test_smtp_down_then_alert_retried_until_delivered(session, smtp):
     sent, st = smtp
     _load(session)
     _settings(session, alert_recipients="ops@corp.test")
     st["down"] = True
     automail.tick(session, MON)                                     # retry
-    assert automail.get_state(session)["alerts"] == []               # 重試中不告警
+    assert automail.list_alerts(session) == []                      # 重試中不告警
     automail.tick(session, MON.replace(hour=12, minute=5))           # 截止 → error → 告警（也寄不出）
-    a = automail.get_state(session)["alerts"][0]
-    assert a["status"] == "failed" and "寄不出" in a["error"]
-    texts = [x["text"] for x in automail.alert_banner(session, MON.replace(hour=13), try_mail=False)]
+    (_k, ev), = automail.list_alerts(session)
+    assert ev["status"] == "failed" and "寄不出" in ev["error"]
+    texts = [x["text"] for x in automail.alert_banner(session, MON.replace(hour=13))]
     assert any("沒有完成" in t for t in texts) and any("告警信沒寄出" in t for t in texts)
     assert session.query(MailLog).filter_by(mode="alert", status="failed").count() == 1
+    assert automail.health_status(session, MON.replace(hour=13))["overdue_unsent"] is True
+    # SMTP 修好 → 下一次 tick（滿 10 分鐘）補寄告警，只寄一次
+    st["down"] = False
+    automail.tick(session, MON.replace(hour=12, minute=10))         # 未滿 10 分鐘 → 不試
     assert not sent
+    automail.tick(session, MON.replace(hour=12, minute=20))
+    automail.tick(session, MON.replace(hour=12, minute=40))
+    alerts = [m for m in sent if "告警" in _subj(m)]
+    assert len(alerts) == 1
+    assert automail.list_alerts(session)[0][1]["status"] == "ok"
+    assert not any("告警信沒寄出" in x["text"] for x in automail.alert_banner(session, MON.replace(hour=13)))
 
 
-def test_no_alert_recipient_shows_banner(session, smtp):
-    _, st = smtp
+def test_no_alert_recipient_banner_then_delivered_after_setting(session, smtp):
+    sent, st = smtp
     _load(session)
     _settings(session)
     st["fail_on"] = 1
     automail.tick(session, MON)
-    texts = [x["text"] for x in automail.alert_banner(session, MON.replace(minute=5), try_mail=False)]
+    texts = [x["text"] for x in automail.alert_banner(session, MON.replace(minute=5))]
     assert any("未設定告警收件人" in t for t in texts)
+    assert session.query(MailLog).filter_by(mode="alert").count() == 0
+    automail.tick(session, MON.replace(minute=30))                  # 還沒設 → 不寄
+    assert not [m for m in sent if "告警" in _subj(m)]
+    _settings(session, alert_recipients="ops@corp.test")
+    automail.tick(session, MON.replace(minute=40))
+    alerts = [m for m in sent if "告警" in _subj(m)]
+    assert len(alerts) == 1 and alerts[0]["env"] == ["ops@corp.test"]
+
+
+def test_alert_event_db_unique_across_sessions(engine, session, smtp):
+    from sqlalchemy.orm import Session, sessionmaker
+    sent, _ = smtp
+    _load(session)
+    cfg = _settings(session, alert_recipients="ops@corp.test")
+    factory = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
+    with factory() as a, factory() as b:
+        r1 = automail.raise_alert(a, cfg, "2026-W44", "missed", "s", "b", MON)
+        r2 = automail.raise_alert(b, cfg, "2026-W44", "missed", "s", "b", MON)
+    assert r1 and r1["status"] == "ok" and r2 is None
+    assert len(sent) == 1 and len(automail.list_alerts(session)) == 1
 
 
 def test_banner_quiet_when_disabled_paused_or_enabled_late(session):
@@ -362,12 +407,188 @@ def test_banner_quiet_when_disabled_paused_or_enabled_late(session):
     assert automail.alert_banner(session, MON.replace(hour=14)) == []
 
 
-def test_banner_last_week_never_ran(session):
+def test_last_week_never_ran_detected_by_scheduler(session, smtp):
+    sent, _ = smtp
+    _load(session)
+    _settings(session, alert_recipients="ops@corp.test")
+    nxt = MON + dt.timedelta(days=7, hours=-1)     # 下週一 07:00，本週排程還沒到
+    texts = [x["text"] for x in automail.alert_banner(session, nxt)]
+    assert any("2026-W44" in t for t in texts) and not sent
+    automail.tick(session, nxt)
+    automail.tick(session, nxt.replace(minute=30))
+    assert automail.claim_status(session, "2026-W44") == "missed"
+    alerts = [m for m in sent if "告警" in _subj(m)]
+    assert len(alerts) == 1 and "2026-W44" in _subj(alerts[0])
+    assert automail.alert_banner(session, nxt.replace(minute=31)) == []   # 已記漏寄、告警已寄 → 上週不再出橫幅
+
+
+def test_test_mode_run_does_not_count_as_formal(session, smtp):
+    _load(session)
+    _settings(session, test_mode=True, test_addresses="t1@corp.test")
+    automail.tick(session, MON)
+    assert automail.claim_status(session, "2026-W44") == "test"
+    texts = [x["text"] for x in automail.alert_banner(session, MON.replace(hour=13))]
+    assert any("測試模式" in t for t in texts)
+    h = automail.health_status(session, MON.replace(hour=13))
+    assert h["overdue_unsent"] is True and h["last_formal_sent_at"] is None and h["week_state"] == "test"
+    # 完整測試寄送不認領本週 → 一樣算沒寄
+    automail.save_settings(session, {"test_mode": False})
+    automail.test_run(session, MON.replace(hour=9), "admin", ["t1@corp.test"])
+    assert automail.health_status(session, MON.replace(hour=13))["overdue_unsent"] is True
+
+
+def test_health_endpoint_no_personal_data(client, session):
+    _load(session)
+    automail.save_settings(session, {"enabled": True, "alert_recipients": "ops@corp.test", "test_mode": True,
+                                     "test_addresses": "t1@corp.test", "departments": [
+                                         {"department": DEPT, "enabled": True, "cc": "lead@corp.test"}]},
+                           now=dt.datetime.now() - dt.timedelta(days=30))
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    j = r.json()
+    am = j["auto_mail"]
+    assert j["status"] == "ok" and isinstance(am["overdue_unsent"], bool) and am["enabled"] is True
+    assert "@" not in r.text and "喬峰" not in r.text and DEPT not in r.text
+
+
+def test_partial_refusal_counts_as_failure_and_alerts(session, smtp, monkeypatch):
+    sent, st = smtp
+    _load(session)
+    _settings(session, alert_recipients="ops@corp.test")
+    orig = automail.smtplib.SMTP
+
+    class _Refuse(orig):
+        def sendmail(self, frm, to, msg):
+            super().sendmail(frm, to, msg)
+            if "qiaofeng@corp.test" in to:
+                return {"chief@corp.test": (550, b"no such user")}
+            if "ops@corp.test" in to:
+                return {"ops@corp.test": (550, b"full")}
+            return {}
+
+    monkeypatch.setattr(automail.smtplib, "SMTP", _Refuse)
+    r = automail.tick(session, MON)
+    q = [d for d in r["result"]["details"] if d["label"] == "喬峰"][0]
+    assert q["status"] == "partial" and "chief@corp.test" in q["error"] and r["result"]["failed"] == 1
+    assert session.query(MailLog).filter_by(status="partial").count() >= 1
+    (_k, ev), = automail.list_alerts(session)
+    assert ev["status"] == "partial"                 # 告警本身也被部分拒收 → 記下、不重寄
+    automail.tick(session, MON.replace(minute=30))
+    assert len([m for m in sent if "告警" in _subj(m)]) == 1
+    assert any("告警信沒寄出" in x["text"] for x in automail.alert_banner(session, MON.replace(minute=31)))
+
+
+# ── 單一分類／邊界 ──
+def test_submitted_without_due_only_in_waiting(session):
+    _load(session)
+    cases.set_overlay(session, session.query(Finding).filter_by(host="h-nodue").one().id, {"progress": "例外送審中"})
+    _settings(session)
+    jobs = _jobs(session)
+    assert not [i for j in jobs if j["kind"] == "dunning" for i in j["items"] if i["host"] == "h-nodue"]
+    inv = [j for j in jobs if j["kind"] == "inventory"][0]
+    head, wait = inv["body"].split("【等資安處理")
+    assert "h-nodue" not in head and "h-nodue" in wait.split("二、盤點數字")[0]
+    assert dict(inv["metrics"])["缺期限・待確認（請向資安確認到期日）"] == 0
+
+
+def test_rescan_exception_window_boundaries(session):
+    E = lambda h, n: FindingIn(sheet_key="s", close_status="未結案", department=DEPT, host=h, plugin_id="x" + h,  # noqa: E731
+                               severity="Low", owner="慕容復", remediation_due=_d(-200), exception_due=_d(n),
+                               remark="例外管理(iForm_1)")
+    _load(session, extra=[E("e60", 60), E("e61", 61), E("eod", -3)])
+    for h in ("e60", "e61", "eod"):
+        cases.set_overlay(session, session.query(Finding).filter_by(host=h).one().id, {"progress": "等複掃"})
+    _settings(session)
+    items = {i["host"]: i for i in _dun(session)["慕容復"]["items"]}
+    assert set(items) == {"e60", "eod"}                       # 第 60 天入、第 61 天不入、已逾期入
+    assert items["e60"]["effective_due"] == _d(60)            # 窗口看的是例外期限
+    assert all(automail.RESCAN_HINT in i["progress_text"] for i in items.values())
+
+
+def test_rows_with_empty_id_not_collapsed(session, monkeypatch):
     _load(session)
     _settings(session)
-    # 上週一整週服務都沒開（沒有任何認領），本週一 07:00 還沒到本週排程 → 仍看得到上週沒寄
-    texts = [x["text"] for x in automail.alert_banner(session, MON + dt.timedelta(days=7, hours=-1), try_mail=False)]
-    assert any("2026-W44" in t for t in texts)
+    base = {"id": None, "owner": "喬峰", "severity": "High", "name": "n", "apply_bucket": None,
+            "submitted": False, "target_date": None, "progress": ""}
+    rows = [dict(base, host="x1", effective_due=_d(-1), overdue_days=1),
+            dict(base, host="x2", effective_due=_d(-1), overdue_days=1),
+            dict(base, host="x3", effective_due=None, overdue_days=None, apply_bucket="nodue")]
+    monkeypatch.setattr(automail.query, "find", lambda *a, **k: [dict(r) for r in rows])
+    q = _dun(session)["喬峰"]
+    assert [i["host"] for i in q["items"]] == ["x1", "x2", "x3"]
+
+
+def test_escalation_days_zero_and_robust_dates():
+    T = TODAY
+    assert automail.is_escalation({"overdue_days": 0}, T, 0) is False          # 0＝只有已逾期，今天到期不算
+    assert automail.is_escalation({"overdue_days": 1}, T, 0) is True
+    assert automail.is_escalation({"overdue_days": 0}, T, 14) is True
+    assert automail.is_escalation({"overdue_days": -5, "target_date": T + dt.timedelta(days=3)}, T, 14) is False
+    assert automail.is_escalation({"overdue_days": -5, "target_date": dt.datetime(2026, 1, 1)}, T, 14) is True
+    assert automail.is_escalation({"overdue_days": -5, "target_date": "壞日期"}, T, 14) is False   # 記 log 略過
+    assert automail.is_escalation({"overdue_days": "x"}, T, 14) is False
+
+
+def test_bad_row_dates_do_not_crash_run(session, smtp, monkeypatch):
+    _load(session)
+    _settings(session)
+    base = {"id": None, "owner": "喬峰", "severity": "High", "name": "n", "apply_bucket": None, "submitted": False,
+            "progress": ""}
+    rows = [dict(base, host="ok1", effective_due=_d(-1), overdue_days=1, target_date=None),
+            dict(base, host="bad", effective_due=_d(-2), overdue_days=-2, target_date="2026/13/45")]
+    monkeypatch.setattr(automail.query, "find", lambda *a, **k: [dict(r) for r in rows])
+    r = automail.tick(session, MON)
+    assert r["action"] == "send" and r["result"]["sent"] >= 1
+
+
+def test_escalation_missing_manager_preview_and_alert(session, smtp):
+    sent, _ = smtp
+    _load(session)
+    _settings(session, alert_recipients="ops@corp.test", departments=[
+        {"department": DEPT, "enabled": True, "cc": "lead@corp.test", "send_inventory": True, "send_dunning": True}])
+    pv = automail.preview(session, MON)
+    q = [j for j in pv["jobs"] if j["label"] == "喬峰"][0]
+    assert q["escalate_count"] == 2 and q["escalate_missing"] == "應升級但未設定主管"
+    assert pv["totals"]["escalate_missing"] == 1
+    automail.tick(session, MON)
+    alert = [m for m in sent if "告警" in _subj(m)]
+    assert len(alert) == 1 and "應升級但主管沒收到" in _body(alert[0]) and "喬峰" in _body(alert[0])
+
+
+def test_escalation_missing_when_owner_mail_skipped(session):
+    _load(session)
+    session.query(User).filter(User.username.in_(["u1", "u3"])).update({"email": None}, synchronize_session=False)
+    session.commit()
+    _settings(session)
+    q = _dun(session)["喬峰"]
+    assert q["mode"] == "skip" and q["escalate_missing"].startswith("應升級但此信寄不出")
+
+
+def test_wording_and_preview_test_recipients(session):
+    _load(session)
+    _settings(session, test_mode=True, test_addresses="t1@corp.test, t2@corp.test")
+    pv = automail.preview(session, MON)
+    q = [j for j in pv["jobs"] if j["label"] == "喬峰"][0]
+    assert "（含已逾期）" in q["subject"]
+    assert [i for i in q["items"] if i["section"] == "nodue"][0]["due_text"] == automail.NODUE_TEXT
+    assert automail.NODUE_TEXT in q["body"]
+    assert q["actual_to"] == ["t1@corp.test", "t2@corp.test"] and q["actual_cc"] == []
+    assert q["to"] == ["qiaofeng@corp.test"]                  # 正式收件人保留給畫面對照
+
+
+def test_int_settings_strict_and_legacy_normalised(session):
+    _load(session)
+    _settings(session)
+    for k in ("dunning_days", "escalate_days", "weekday"):
+        for bad in (True, False, 7.5, "abc", "3.0", None if k != "escalate_days" else "x"):
+            with pytest.raises(ValueError):
+                automail.save_settings(session, {k: bad})
+    assert automail.save_settings(session, {"dunning_days": "45", "escalate_days": 7.0})["dunning_days"] == 45
+    raw = appsettings.get_json(session, automail.KEY)
+    raw.update(dunning_days="壞", escalate_days=True, weekday=9)
+    appsettings.set_json(session, automail.KEY, raw)
+    cfg = automail.get_settings(session)
+    assert cfg["dunning_days"] == 60 and cfg["escalate_days"] == 14 and cfg["weekday"] == 0
 
 
 def test_alerts_endpoint_and_view(client, session):
@@ -394,3 +615,58 @@ def test_settings_validation_new_fields(session):
         automail.save_settings(session, {"escalate_days": 400})
     with pytest.raises(ValueError, match="升級天數"):
         automail.save_settings(session, {"escalate_days": "abc"})
+
+
+# ── 啟用主管副本總開關（預設關）──
+def test_escalate_switch_default_off_and_not_via_save(session):
+    _load(session)
+    cfg = automail.save_settings(session, {"enabled": True, "escalate_enabled": True})
+    assert cfg["escalate_enabled"] is False                 # 一般儲存改不到
+    assert automail.DEFAULTS["escalate_enabled"] is False
+
+
+def test_escalate_off_real_send_no_supervisor_cc(session, smtp):
+    sent, _ = smtp
+    _load(session)
+    _settings(session, esc=False)
+    pv = automail.preview(session, MON)
+    q = [j for j in pv["jobs"] if j["label"] == "喬峰"][0]
+    assert q["escalate_cc"] == [] and "chief@corp.test" not in q["cc"]
+    assert q["escalate_would_cc"] == ["chief@corp.test"] and q["escalate_note"].startswith("主管副本尚未啟用（測試通過後再開）")
+    assert q["escalate_missing"] == "" and pv["totals"]["escalate_pending"] == 1
+    automail.tick(session, MON)
+    assert sent and all("chief@corp.test" not in m["env"] and "chief@corp.test" not in (m["msg"]["Cc"] or "")
+                        for m in sent)
+    automail.run_now(session, MON.replace(hour=9), "admin", force=True)
+    assert all("chief@corp.test" not in m["env"] for m in sent)
+
+
+def test_escalate_on_real_send_has_cc(session, smtp):
+    sent, _ = smtp
+    _load(session)
+    _settings(session, esc=True)
+    automail.tick(session, MON)
+    q = [m for m in sent if "qiaofeng@corp.test" in m["env"]][0]
+    assert "chief@corp.test" in q["env"] and "chief@corp.test" in q["msg"]["Cc"]
+
+
+def test_escalate_off_test_run_exercises_path_but_redirects(session, smtp):
+    sent, _ = smtp
+    _load(session)
+    _settings(session, esc=False)
+    automail.test_run(session, MON, "admin", ["t1@corp.test"])
+    assert sent and all(m["env"] == ["t1@corp.test"] and not m["msg"].get("Cc") for m in sent)
+    q = [m for m in sent if "喬峰" in _subj(m)][0]
+    b = _body(q)
+    assert "主管副本（主管副本尚未啟用（測試通過後再開））：chief@corp.test" in b
+    assert "本信已副本主管：chief@corp.test" in b            # 測試信是「開了之後」的樣子
+
+
+def test_escalate_switch_endpoint_audited(client, session):
+    from webvuln.models import AuditLog
+    _load(session)
+    assert client.post("/api/auto-mail/escalate", json={"enabled": True}).status_code == 400
+    r = client.post("/api/auto-mail/escalate", json={"enabled": True, "confirm": True})
+    assert r.status_code == 200 and r.json()["settings"]["escalate_enabled"] is True
+    a = session.query(AuditLog).filter_by(action="auto_mail_escalate").all()
+    assert len(a) == 1 and "關 → 開" in a[0].detail

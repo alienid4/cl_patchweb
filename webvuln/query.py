@@ -575,6 +575,7 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
             "ext_applied": applied_ext(f.remark, f.raw), "exc_applied": applied_exc(f.remark, f.raw),
             "overdue_days": overdue_days(f.effective_due, today),
             "action_line": action_line(f, today).isoformat() if action_line(f, today) else None,
+            "apply_bucket": _bucket,                  # 需申請四類（need/sub/app/nodue/None）；自動寄信分段用同一份（V2.109）
             "should_apply": _bucket == BUCKET_NEED,   # 應申請未申請（同 ?should_apply=true；不含送審中、含已過期的例外／展延）
             "submitted": _bucket == BUCKET_SUB,       # 送審中（等核准）（同 ?submitted=true）
             # 送審中標了幾天（送審逾時判斷用；畫面顯示「已 N 天」）
@@ -1190,6 +1191,9 @@ def weekly_report(session: Session, department: Optional[str] = None,
     def _c(f):
         return ov.get("|".join(vuln_key(f)))
 
+    def _bkt_of(f):
+        return apply_bucket(f, today, _pm)
+
     def _target(f):
         c = _c(f)
         return c.target_date if c else None
@@ -1221,6 +1225,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "action_line": action_line(f, today).isoformat() if action_line(f, today) else None,
             "target_date": td.isoformat() if td else None,
             "target_overdue": bool(td and td < today),   # 已過自己承諾的完成日
+            "apply_bucket": _bkt_of(f),                  # 需申請四類（V2.109 自動寄信分段用）
             "track_note": c.track_note if c else None,
             "raw": f.raw or {},   # 原始整列，供「匯出此清單」帶出全部原始欄位
         }
