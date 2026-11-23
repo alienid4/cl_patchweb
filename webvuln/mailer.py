@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import config, query
-from .logic import CLOSE_OPEN, overdue_days
+from .logic import CLOSE_OPEN, SUBMIT_STALE, overdue_days
 from .query import display_host
 from .models import Finding, MailLog, User
 
@@ -282,6 +282,46 @@ def _compare_lines(cp: dict) -> list[str]:
 STALE_DATA_DAYS = 14   # 資料超過幾天沒更新，盤點週報加一行警告（2026-10-27）
 
 
+def _att_row(i: int, d: dict, extra: str = "") -> str:
+    return "  %d. %s｜%s｜%s｜%s%s" % (i, d.get("owner") or "（未指定）", d.get("host") or "", d.get("name") or "",
+                                    d.get("severity") or "", extra)
+
+
+def _cap_lines(rows: list, cap: int, fmt) -> list[str]:
+    out = [fmt(i, d) for i, d in enumerate(rows[:cap], 1)]
+    if len(rows) > cap:
+        out.append("  …另 %d 筆，請上系統查看完整清單" % (len(rows) - cap))
+    return out
+
+
+def _attention_lines(att: dict) -> list[str]:
+    """盤點週報「要窗口追的」（V2.109）：我方待辦（已逾期、缺期限）與等資安處理（我方已送件）分開算。"""
+    cap = int(att.get("cap") or 30)
+    own, nodue, wait = att.get("own_overdue") or [], att.get("nodue") or [], att.get("waiting") or []
+    lines = ["一、本週要追的（請窗口處理）",
+             "【我方待辦】",
+             "· 已逾期（不含送審中）：%d 筆" % len(own)]
+    lines += _cap_lines(own, cap, lambda i, d: _att_row(i, d, "｜到期 %s（逾期 %s 天）｜進度：%s" % (
+        d.get("effective_due") or "—", d.get("overdue_days"), d.get("progress") or "未回報")))
+    lines.append("· 缺期限・待確認：%d 筆（目前無法計算剩餘天數，請負責人向資安確認到期日）" % len(nodue))
+    lines += _cap_lines(nodue, cap, lambda i, d: _att_row(i, d, "｜進度：%s" % (d.get("progress") or "未回報")))
+    lines += ["【等資安處理（我方已送件）】（僅供參考）",
+              "· 送審中：%d 筆（其中已逾期 %d 筆、送審逾時 %d 筆）：我方已送件，等資安更新 Excel；不需處理。" % (
+                  len(wait), att.get("waiting_overdue", 0), att.get("waiting_stale", 0))]
+
+    def _w(i, d):
+        flags = []
+        if (d.get("overdue_days") or 0) > 0:
+            flags.append("已逾期 %d 天" % d["overdue_days"])
+        if d.get("progress_state") == SUBMIT_STALE:
+            flags.append("送審逾時")
+        return _att_row(i, d, "｜%s｜已送審 %s 天｜到期 %s%s" % (
+            d.get("progress") or "送審中", d.get("submit_days") if d.get("submit_days") is not None else "?",
+            d.get("effective_due") or "—", ("｜⚠ " + "、".join(flags)) if flags else ""))
+    lines += _cap_lines(wait, cap, _w)
+    return lines
+
+
 def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
     """自動排程「盤點狀態」週報內文（寄部門窗口；2026-10-27）。數字全部取 query.weekly_report 同一套口徑。"""
     fr = rep.get("freshness") or {}
@@ -295,9 +335,12 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
     lines.append("資料日期：%s" % ("%s 匯入（%s 天前）" % (imp, ago) if imp else "尚無匯入資料"))
     if ago is not None and ago > STALE_DATA_DAYS:
         lines.append("⚠ 資料已超過 %d 天未更新，以下數字可能不是最新，請確認是否已匯入最新彙總表。" % STALE_DATA_DAYS)
+    att = rep.get("attention")
+    if att is not None:
+        lines += [""] + _attention_lines(att)
     lines += [
         "",
-        "一、盤點數字（未結案）",
+        "%s、盤點數字（未結案，含送審中，與資安 Excel 同口徑）" % ("二" if att is not None else "一"),
         "· 未結：%d" % rep.get("unresolved", 0),
         "· 已逾期：%d（其中高風險 %d）" % (rep.get("overdue", 0), rep.get("high_risk_overdue", 0)),
         "· 近期到期（30 天內）：%d" % rep.get("soon", 0),
@@ -310,7 +353,7 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
         "· 資安已確認待 Excel 更新 %d 筆（其中超過 %s 天 %d 筆）" % (
             rep.get("sec_confirmed_count", 0), rep.get("confirm_stale_days", 14), rep.get("sec_confirmed_stale_count", 0)),
         "",
-        "二、與上次匯入比較",
+        "%s、與上次匯入比較" % ("三" if att is not None else "二"),
     ]
     cp = rep.get("compare") or {}
     if cp.get("has_prev"):
@@ -324,16 +367,41 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
 
 
 def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
-                 site_url: str = "", note: str = "") -> str:
-    """自動排程「N 天內到期未修補」催辦信內文（寄負責人；2026-10-27）。items 已依到期日排序。"""
+                 site_url: str = "", note: str = "", escalate_cc: Optional[list] = None,
+                 escalate_days: int = 14) -> str:
+    """自動排程催辦信內文（寄負責人；2026-10-27，V2.109 分段）。
+    items 已排序：section="due"（N 天內到期，含已逾期）在前、"nodue"（期限待確認）在後；
+    escalate=True 的列標 ★（升級項目，副本主管）。送審中（等資安處理）的列不會在 items 裡。"""
+    due = [it for it in items if it.get("section", "due") == "due"]
+    nodue = [it for it in items if it.get("section") == "nodue"]
+    n_esc = sum(1 for it in due if it.get("escalate"))
     lines = ["%s 您好：" % owner, "",
-             "以下是您負責、%d 天內到期（含已逾期）尚未修補的弱點，共 %d 筆（依到期日排序，%s）：" % (
-                 days, len(items), today.isoformat()), ""]
-    for i, it in enumerate(items, 1):
-        lines.append("%d. %s｜%s｜%s｜到期 %s（%s）｜處理進度：%s" % (
-            i, it.get("host") or "", it.get("name") or "", it.get("severity") or "",
-            it.get("effective_due") or "—", it.get("due_text") or "", it.get("progress_text") or "未回報"))
-    lines += ["", "請儘速修補；無法如期完成請依程序申請展延／例外，已送審者請追蹤核准進度。"]
+             "以下是您負責、尚未修補的弱點，共 %d 筆（%s）：" % (len(items), today.isoformat())]
+    if n_esc:
+        lines.append("※ 其中 %d 筆標 ★ 為升級項目（已逾期，或 %d 天內到期但未填預計完成日／預計完成日已過）%s。" % (
+            n_esc, escalate_days, "，本信已副本主管：" + "、".join(escalate_cc) if escalate_cc else ""))
+    lines.append("")
+    sec = 0
+    if due:
+        sec += 1
+        lines.append("%s、%d 天內到期（含已逾期），共 %d 筆（依到期日排序）：" % ("一二三"[sec - 1], days, len(due)))
+        for i, it in enumerate(due, 1):
+            lines.append("%d. %s%s｜%s｜%s｜到期 %s（%s）｜預計完成 %s｜處理進度：%s" % (
+                i, "★ " if it.get("escalate") else "", it.get("host") or "", it.get("name") or "",
+                it.get("severity") or "", it.get("effective_due") or "—", it.get("due_text") or "",
+                it.get("target_date") or "未填", it.get("progress_text") or "未回報"))
+        lines.append("")
+    if nodue:
+        sec += 1
+        lines.append("%s、期限待確認（請向資安確認到期日），共 %d 筆：" % ("一二三"[sec - 1], len(nodue)))
+        for i, it in enumerate(nodue, 1):
+            lines.append("%d. %s｜%s｜%s｜%s｜處理進度：%s" % (
+                i, it.get("host") or "", it.get("name") or "", it.get("severity") or "",
+                it.get("due_text") or "目前無法計算剩餘天數，請向資安確認到期日", it.get("progress_text") or "未回報"))
+        lines.append("（彙總表上沒有可用的到期日，目前無法計算剩餘天數；請向資安確認到期日，避免不知不覺逾期。）")
+        lines.append("")
+    lines += ["請儘速修補；無法如期完成請依程序申請展延／例外，並在系統填預計完成日。",
+              "已送展延／例外審核（送審中）的項目我方已送件、等資安更新，不列在本信。"]
     if site_url:
         lines.append("系統網址：%s" % site_url.rstrip("/"))
     lines.append("（本信由弱點彙總系統每週自動發送）")

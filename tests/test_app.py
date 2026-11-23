@@ -8,7 +8,10 @@ def test_index_served(client):
 
 
 def test_health(client):
-    assert client.get("/api/health").json() == {"status": "ok"}
+    j = client.get("/api/health").json()
+    assert j["status"] == "ok"
+    assert set(j["auto_mail"]) == {"enabled", "test_mode", "week", "week_state", "last_formal_sent_at",
+                                   "overdue_unsent", "alerts_undelivered"}
 
 
 def test_summary_after_import_via_api(client):
