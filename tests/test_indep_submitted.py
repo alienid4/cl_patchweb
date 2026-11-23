@@ -77,7 +77,7 @@ def _setup_mixed(client):
 def _js_calc(rows, H):
     """webext.js applyTree calc() 的 Python 複刻（含 submitPendingRow）。"""
     LEAD = 30
-    sets = {"sa": set(), "app": set(), "sub": set(), "not": set()}
+    sets = {"sa": set(), "app": set(), "sub": set(), "not": set(), "nodue": set()}
     for r in rows:
         ap = r["stage"] in ("例外管理中", "首次展延中")
         dd = (dt.date.fromisoformat(r["effective_due"]) - T).days if r["effective_due"] else None
@@ -93,13 +93,17 @@ def _js_calc(rows, H):
         #（含核准已過期、承辦已送續申請的列）；有效的已核准一律算已核准
         pend = r["progress"] in ("展延送審中", "例外送審中")
         sub = (not apv) and pend
+        # V2.108：沒有可用到期日（且不是已核准／送審中）→ 缺期限・待確認，算需申請，不算暫無需申請
+        nd = (not apv) and (not sub) and (not sa) and dd is None
         if apv:
             sets["app"].add(r["id"])
         if sub:
             sets["sub"].add(r["id"])
         elif sa:
             sets["sa"].add(r["id"])
-        if not (apv or sa or sub):
+        elif nd:
+            sets["nodue"].add(r["id"])
+        if not (apv or sa or sub or nd):
             sets["not"].add(r["id"])
     return sets
 
@@ -112,11 +116,19 @@ def test_indep_partition_all_horizons(client, horizon):
     sub = _ids_of(client, submitted="true", **hp)
     ap = _ids_of(client, applied="true", **hp)
     na = _ids_of(client, not_apply="true", **hp)
+    nd = _ids_of(client, no_due_bucket="true", **hp)   # 缺期限・待確認（V2.108）
     uni = _ids_of(client, apply_universe="true", **hp)
     allopen = _ids_of(client)
     assert not (sa & sub) and not (sa & ap) and not (sub & ap) and not (uni & na)
-    assert sa | sub | ap == uni
-    assert len(sa) + len(sub) + len(ap) + len(na) == len(allopen)
+    assert not (nd & (sa | sub | ap | na))
+    assert sa | sub | ap | nd == uni
+    assert len(sa) + len(sub) + len(ap) + len(nd) + len(na) == len(allopen)
+    # 無到期日的列絕不在「暫無需申請」；沒標送審中的無到期日列都在缺期限
+    for i, (bk, p) in meta.items():
+        if bk == "nodue":
+            assert i not in na
+            if p not in ("展延送審中", "例外送審中"):
+                assert i in nd
     # 不變式：沒標送審中的列絕不出現在送審中；已關閉的列不在任何集合
     for i in sub:
         assert meta[i][1] in ("展延送審中", "例外送審中")
@@ -128,6 +140,7 @@ def test_indep_partition_all_horizons(client, horizon):
         assert rep["submitted_count"] == len(sub)
         assert rep["applied_count"] == len(ap)
         assert rep["apply_universe"] == len(uni)
+        assert rep["no_due_count"] == len(nd)
         assert rep["unresolved"] == len(allopen)
         assert {x["id"] for x in rep["submitted_list"]} == sub
         assert {x["id"] for x in rep["need_apply_list"]} == sa
@@ -140,6 +153,7 @@ def test_indep_partition_all_horizons(client, horizon):
         assert js["sa"] == sa, ("sa", sorted(meta[i] for i in js["sa"] ^ sa))
         assert js["sub"] == sub, ("sub", sorted(meta[i] for i in js["sub"] ^ sub))
         assert js["app"] == ap, ("app", sorted(meta[i] for i in js["app"] ^ ap))
+        assert js["nodue"] == nd
         assert js["not"] == na
 
 
@@ -178,7 +192,8 @@ def test_indep_compare_two_imports(client):
     m = {x["key"]: x for x in c["metrics"]}
     rep = client.get("/api/report").json()
     for side in ("prev", "cur"):
-        assert m["apply_universe"][side] == m["need_apply"][side] + m["submitted"][side] + m["applied"][side]
+        assert m["apply_universe"][side] == (m["need_apply"][side] + m["submitted"][side] + m["applied"][side]
+                                             + m["nodue"][side])
         assert m["unresolved"][side] == m["apply_universe"][side] + m["not_apply"][side]
         assert m["need_apply"][side] == sum(m[k][side] for k in ("todo", "wip", "subext", "subexc", "rescan"))
     assert m["need_apply"]["cur"] == rep["need_apply_count"]
@@ -258,7 +273,8 @@ def test_indep_duplicate_key_rows(client, session):
     print("dup-key: case status", repr(c.status), [(r["stage"], r["submitted"]) for r in rows])
     # 兩列合計：一列送審中、一列已核准（不重複計）
     rep = client.get("/api/report").json()
-    assert rep["apply_universe"] == rep["need_apply_count"] + rep["submitted_count"] + rep["applied_count"]
+    assert rep["apply_universe"] == (rep["need_apply_count"] + rep["submitted_count"] + rep["applied_count"]
+                                     + rep["no_due_count"])
 
 
 def test_indep_stale_clock(client, session):

@@ -315,6 +315,7 @@ def api_findings(
     risk: str | None = None,
     apply_universe: bool = False,
     not_apply: bool = False,
+    no_due_bucket: bool = False,
     horizon: int | None = None,
     no_target: bool = False,
     flagged: bool = False,
@@ -330,7 +331,7 @@ def api_findings(
                       stage=stage, only_should_apply=should_apply, applied=applied,
                       apply_intent=apply_intent, progress=progress, submitted=submitted,
                       no_owner=no_owner, no_due=no_due,
-                      risk=risk, apply_universe=apply_universe, not_apply=not_apply, horizon=horizon,
+                      risk=risk, apply_universe=apply_universe, not_apply=not_apply, no_due_bucket=no_due_bucket, horizon=horizon,
                       no_target=no_target, flagged=flagged, reported=reported, note_no_progress=note_no_progress,
                       due_min=due_min, due_max=due_max, lead=lead)
 

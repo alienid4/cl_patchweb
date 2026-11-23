@@ -218,6 +218,7 @@ METRICS = [
     ("unresolved", "未結"), ("overdue", "已逾期"), ("soon", "近期到期（30 天內）"),
     ("high_only", "高風險未結（不含逾期、近期）"), ("apply_universe", "需申請"),
     ("need_apply", "應申請未申請"), ("applied", "已核准展延／例外"), ("submitted", "送審中（等核准）"),
+    ("nodue", "缺期限・待確認"),
     ("not_apply", "暫無需申請（期限內）"),
     ("todo", "　尚未修補"), ("wip", "　修補中"), ("subext", "　要申請展延"), ("subexc", "　要申請例外"), ("rescan", "　結案申請中"),
 ]
@@ -243,10 +244,12 @@ def _metric_sets(fs: list, asof: dt.date, prog: Optional[dict]) -> dict:
         # 需申請三類（2026-10-19）：跟週報／下鑽同一支 query.apply_bucket（已過期的例外／展延不算已核准）
         bk = query.apply_bucket(f, asof, prog or {})
         ap, sub, sa = bk == query.BUCKET_APP, bk == query.BUCKET_SUB, bk == query.BUCKET_NEED
-        if sa or ap or sub:
+        if bk is not None:   # 需申請＝四類（含缺期限・待確認，V2.108）
             out["apply_universe"].add(f.id)
         else:
             out["not_apply"].add(f.id)
+        if bk == query.BUCKET_NODUE:
+            out["nodue"].add(f.id)
         if ap:
             out["applied"].add(f.id)
         if sub:

@@ -95,16 +95,21 @@
 
   /* ---- 一列 → 一或多筆標準紀錄 ---- */
   function buildRecords(row, map, sheetName) {
-    var fix = U.parseDate(pick(row, map.fixDeadline));
-    var ext = U.parseDate(pick(row, map.firstExtension));
-    var exc = U.parseDate(pick(row, map.exceptionApproval));
-    var other = U.parseDate(pick(row, map.otherDue));
+    // 期限欄：文字格內有多個日期（如「DMZ 2026/9/27\nintranet 2027/2/27」）取最早那天（V2.108）
+    var fix = U.parseDateEarliest(pick(row, map.fixDeadline));
+    var ext = U.parseDateEarliest(pick(row, map.firstExtension));
+    var exc = U.parseDateEarliest(pick(row, map.exceptionApproval));
+    var other = U.parseDateEarliest(pick(row, map.otherDue));
     // 真正到期日（2026-10-03 志安釐清）：展延/例外的日期『有填』不代表已申請——
-    // 要「備註有對應申請紀錄」才算數（備註空＝沒申請）。否則一律用修補期限。
-    // 備註格式例：「例外管理(iForm_…)」「首次展延(iForm_…)」。
+    // 要「有對應申請紀錄」才算數（備註空且無單號＝沒申請）。否則一律用修補期限。
+    // 申請紀錄＝備註寫「例外管理(iForm_…)」「首次展延(iForm_…)」等，或（V2.108）
+    // 欄名含「例外」＋「單號」／「展延」＋「單號」的欄有填（如 10-外部威脅情資的「例外單號」「弱點修補展延單號」）。
+    // 與後端 logic.compute_effective_due 同規則。
     var remarkRaw = U.normStr(pick(row, map.remark));
-    var realDue = (exc && U.appliedExc(remarkRaw)) ? exc
-                : (ext && U.appliedExt(remarkRaw)) ? ext
+    var excApplied = U.appliedExc(remarkRaw) || U.ticketApplied(row, '例外');
+    var extApplied = U.appliedExt(remarkRaw) || U.ticketApplied(row, '展延');
+    var realDue = (exc && excApplied) ? exc
+                : (ext && extApplied) ? ext
                 : (fix || other || null);
     var daysLeft = U.daysFromToday(realDue);
 
@@ -137,6 +142,7 @@
       overdueDays: (closeBucket !== 'closed' && daysLeft !== null && daysLeft < 0) ? -daysLeft : 0,
       closeStatus: closeRaw, closeBucket: closeBucket, closeDate: closeDate,
       remark: remarkRaw,
+      excApplied: excApplied, extApplied: extApplied,   // [CL_WebVuln 加 V2.108] 供 analysis.js 階段判定用（同 realDue）
       raw: row,  // [CL_WebVuln 加] 整列原始欄位，供原封匯出＋伺服器快照重建；不影響任何渲染
     };
 

@@ -289,7 +289,8 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
     ago = fr.get("days_ago")
     pg = rep.get("progress") or {}
     need, sub, app_ = rep.get("need_apply_count", 0), rep.get("submitted_count", 0), rep.get("applied_count", 0)
-    universe = rep.get("apply_universe", need + sub + app_)
+    nodue = rep.get("no_due_count", 0)   # 缺期限・待確認（V2.108）
+    universe = rep.get("apply_universe", need + sub + app_ + nodue)
     lines = ["%s 弱點盤點狀態週報（%s）" % (dept, today.isoformat()), ""]
     lines.append("資料日期：%s" % ("%s 匯入（%s 天前）" % (imp, ago) if imp else "尚無匯入資料"))
     if ago is not None and ago > STALE_DATA_DAYS:
@@ -300,7 +301,8 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
         "· 未結：%d" % rep.get("unresolved", 0),
         "· 已逾期：%d（其中高風險 %d）" % (rep.get("overdue", 0), rep.get("high_risk_overdue", 0)),
         "· 近期到期（30 天內）：%d" % rep.get("soon", 0),
-        "· 需申請：%d ＝ 應申請未申請 %d ＋ 送審中（等核准）%d ＋ 已核准 %d" % (universe, need, sub, app_),
+        "· 需申請：%d ＝ 應申請未申請 %d ＋ 送審中（等核准）%d ＋ 已核准 %d ＋ 缺期限・待確認 %d" % (
+            universe, need, sub, app_, nodue),
         "· 暫無需申請：%d" % max(0, rep.get("unresolved", 0) - universe),
         "· 送審逾時（送審超過 %s 天仍未核准）：%d" % (rep.get("submit_stale_days", ""), rep.get("submitted_stale_count", 0)),
         "· 待追查：%d" % pg.get("flagged", 0),

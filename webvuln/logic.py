@@ -213,26 +213,56 @@ def _applied_ext(remark) -> bool:
     return ("展延" in s) and (_has_action(s) or ("已展延" in s))
 
 
+# 單號欄（V2.108，2026-11-23 真實 Excel 校準）：「10-外部威脅情資」不在備註寫 iForm，而是另有
+# 「例外單號」「弱點修補展延單號」欄。欄名同時含「例外」＋「單號」的欄有填＝已申請例外；
+# 含「展延」＋「單號」的欄有填＝已申請展延。前端 utils.js ticketApplied 同規則（兩邊要一致）。
+# 只填佔位字（-、無、N/A…）不算有填。
+_TICKET_BLANK = {"", "-", "－", "—", "無", "n/a", "na", "/", "none"}
+
+
+def _ticket_filled(raw, word: str) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    for k, v in raw.items():
+        ks = str(k or "")
+        if word in ks and "單號" in ks:
+            s = str(v if v is not None else "").strip()
+            if s.lower() not in _TICKET_BLANK:
+                return True
+    return False
+
+
+def applied_exc(remark, raw=None) -> bool:
+    """已申請例外：備註規則（_applied_exc）或「例外…單號」欄有填。"""
+    return _applied_exc(remark) or _ticket_filled(raw, "例外")
+
+
+def applied_ext(remark, raw=None) -> bool:
+    """已申請展延：備註規則（_applied_ext）或「展延…單號」欄有填。"""
+    return _applied_ext(remark) or _ticket_filled(raw, "展延")
+
+
 def compute_effective_due(exception_due, first_extension_due, remediation_due,
-                          remark=None) -> Optional[dt.date]:
+                          remark=None, raw=None) -> Optional[dt.date]:
     """真正到期日。**關鍵規則（2026-10-03 志安釐清）**：
-    展延/例外的日期『有填』不代表已申請——要「備註有對應申請紀錄」才算數（備註空＝沒申請）。
-      - 備註有「例外管理」且例外核准期限有填 → 用例外核准期限
-      - 否則 備註有「首次展延」且首次展延上限有填 → 用首次展延上限
+    展延/例外的日期『有填』不代表已申請——要「有對應申請紀錄」才算數（備註空且無單號＝沒申請）。
+    申請紀錄＝備註寫了（例外管理(iForm_…) 等），或原始列的單號欄有填（V2.108，raw＝原始整列）。
+      - 已申請例外 且例外核准期限有填 → 用例外核准期限
+      - 否則 已申請展延 且首次展延上限有填 → 用首次展延上限
       - 否則 → 一律用修補期限（原始）
     優先序 例外管理 > 首次展延 > 原始修補期限。"""
-    if exception_due and _applied_exc(remark):
+    if exception_due and applied_exc(remark, raw):
         return exception_due
-    if first_extension_due and _applied_ext(remark):
+    if first_extension_due and applied_ext(remark, raw):
         return first_extension_due
     return remediation_due
 
 
-def compute_stage(exception_due, first_extension_due, remediation_due=None, remark=None) -> str:
-    """處置階段，判法同 compute_effective_due（備註要有對應申請紀錄才算展延/例外）。"""
-    if exception_due and _applied_exc(remark):
+def compute_stage(exception_due, first_extension_due, remediation_due=None, remark=None, raw=None) -> str:
+    """處置階段，判法同 compute_effective_due（要有對應申請紀錄才算展延/例外）。"""
+    if exception_due and applied_exc(remark, raw):
         return STAGE_EXCEPTION
-    if first_extension_due and _applied_ext(remark):
+    if first_extension_due and applied_ext(remark, raw):
         return STAGE_EXTENSION
     return STAGE_ORIGINAL
 
