@@ -1072,12 +1072,20 @@ def _auto_mail_view(db: Session, user) -> dict:
                         "configured": bool((ecfg.get("smtp_host") or "").strip()),
                         "from_default": (ecfg.get("from_default") or "").strip()},
         "my_email": (getattr(user, "email", None) or "").strip(),
+        "alerts": automail.alert_banner(db, now, try_mail=False),   # 紅色橫幅（V2.109）
     }
 
 
 @app.get("/api/auto-mail")
 def api_auto_mail_get(db: Session = Depends(get_db), user: User = Depends(require_super)):
     return _auto_mail_view(db, user)
+
+
+@app.get("/api/auto-mail/alerts")
+def api_auto_mail_alerts(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    """Super Admin 登入後畫面頂端紅色橫幅：本週自動寄信沒完成、或告警信寄不出（V2.109）。
+    發現「排程沒跑」時順便補寄一次告警（每週只寄一次）。"""
+    return {"items": automail.alert_banner(db, dt.datetime.now(), try_mail=True)}
 
 
 @app.put("/api/auto-mail")
@@ -1088,9 +1096,9 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_settings",
-                       detail="enabled=%s weekday=%d %s～%s 催辦%d天 測試模式=%s 部門=%s" % (
+                       detail="enabled=%s weekday=%d %s～%s 催辦%d天 升級%d天 告警收件人%d 測試模式=%s 部門=%s" % (
                            cfg["enabled"], cfg["weekday"], cfg["time"], cfg["catchup_until"],
-                           cfg["dunning_days"], cfg["test_mode"],
+                           cfg["dunning_days"], cfg["escalate_days"], len(cfg["alert_recipients"]), cfg["test_mode"],
                            ",".join(d["department"] for d in cfg["departments"] if d["enabled"]) or "（無）"),
                        ip=_client_ip(request))
     return _auto_mail_view(db, user)

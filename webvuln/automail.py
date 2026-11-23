@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, mailer, query, security
-from .logic import SUBMIT_STALE
+from .logic import PROGRESS_RESCAN, SUBMIT_STALE
 from .models import AppSetting, MailLog, User
 
 log = logging.getLogger("webvuln.automail")
@@ -52,13 +52,15 @@ DEFAULTS: dict = {
     "catchup_until": "12:00",
     "dunning_days": 60,
     "paused_week": "",       # ISO 週，如 2026-W44 → 該週不寄
-    "departments": [],       # [{department, enabled, cc:[...], send_inventory, send_dunning}]
+    "departments": [],       # [{department, enabled, cc:[...], escalate_cc:[...], send_inventory, send_dunning}]
+    "escalate_days": 14,     # 升級副本門檻：N 天內到期且沒填／已過預計完成日 → 副本主管（已逾期一律升級）；V2.109
+    "alert_recipients": [],  # 告警收件人：排程寄送有失敗／略過／漏寄／中斷時寄一封告警（V2.109）
     "test_mode": False,      # 開＝排程寄送全部改寄 test_addresses
     "test_addresses": [],
     "enabled_at": None,      # 最近一次「開啟」的時間（判斷漏寄：開啟前的排程不算漏寄）
 }
 _EDITABLE = ("enabled", "weekday", "time", "catchup_until", "dunning_days", "paused_week",
-             "departments", "test_mode", "test_addresses")
+             "departments", "test_mode", "test_addresses", "escalate_days", "alert_recipients")
 
 _EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[^@\s,;<>\"']+\.[^@\s,;<>\"']+$")
 _HM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
@@ -130,6 +132,7 @@ def get_settings(db: Session) -> dict:
         cfg.update({k: saved[k] for k in saved if k in DEFAULTS})
     cfg["departments"] = list(cfg.get("departments") or [])
     cfg["test_addresses"] = split_emails(cfg.get("test_addresses"))
+    cfg["alert_recipients"] = split_emails(cfg.get("alert_recipients"))
     return cfg
 
 
@@ -150,6 +153,7 @@ def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
             "department": name,
             "enabled": _to_bool(d.get("enabled")),
             "cc": check_emails(split_emails(d.get("cc")), "%s 的 CC " % name),
+            "escalate_cc": check_emails(split_emails(d.get("escalate_cc")), "%s 的升級副本（主管）" % name),
             "send_inventory": _to_bool(d.get("send_inventory", True)),
             "send_dunning": _to_bool(d.get("send_dunning", True)),
         })
@@ -188,6 +192,13 @@ def save_settings(db: Session, patch: dict, now: Optional[dt.datetime] = None) -
         raise ValueError("暫停週格式需為 YYYY-Www（例 2026-W44）")
     cfg["paused_week"] = pw
     cfg["departments"] = _clean_departments(db, cfg.get("departments"), cur.get("departments"))
+    try:
+        cfg["escalate_days"] = int(cfg.get("escalate_days") if cfg.get("escalate_days") not in (None, "") else 14)
+    except (TypeError, ValueError):
+        raise ValueError("升級天數需為整數")
+    if not 0 <= cfg["escalate_days"] <= 365:
+        raise ValueError("升級天數需介於 0～365（0＝只有已逾期才升級）")
+    cfg["alert_recipients"] = check_emails(split_emails(cfg.get("alert_recipients")), "告警收件人")
     cfg["test_addresses"] = check_emails(split_emails(cfg.get("test_addresses")), "測試模式收件")
     if cfg["test_mode"] and not cfg["test_addresses"]:
         raise ValueError("測試模式需填至少一個測試收件信箱")
@@ -203,12 +214,14 @@ def get_state(db: Session) -> dict:
     if not isinstance(st, dict):
         st = {}
     return {"last_run": st.get("last_run"), "history": list(st.get("history") or []),
-            "missed": list(st.get("missed") or [])}
+            "missed": list(st.get("missed") or []), "alerts": list(st.get("alerts") or [])}
 
 
 def _push_state(db: Session, run: Optional[dict] = None, missed: Optional[dict] = None,
-                set_last: bool = True) -> None:
+                set_last: bool = True, alert: Optional[dict] = None) -> None:
     st = get_state(db)
+    if alert is not None:
+        st["alerts"] = ([alert] + st["alerts"])[:30]
     if run is not None:
         if set_last:
             st["last_run"] = run
@@ -360,7 +373,7 @@ def _dept_entries(cfg: dict, departments: Optional[list] = None, force: bool = F
         if d and (d.get("enabled") or force):
             out.append(dict(d, send_inventory=True, send_dunning=True) if force else d)
         elif force:
-            out.append({"department": name, "enabled": True, "cc": [], "send_inventory": True,
+            out.append({"department": name, "enabled": True, "cc": [], "escalate_cc": [], "send_inventory": True,
                         "send_dunning": True})
     return out
 
@@ -396,7 +409,67 @@ def _progress_text(r: dict) -> str:
     p = r.get("progress") or ""
     if not p:
         return "未回報"
-    return p + ("（%s）" % r["progress_state"] if r.get("progress_state") else "")
+    txt = p + ("（%s）" % r["progress_state"] if r.get("progress_state") else "")
+    if p == PROGRESS_RESCAN:   # 結案申請中：球還在我方（V2.109 使用者確認）
+        txt += "；%s" % RESCAN_HINT
+    return txt
+
+
+RESCAN_HINT = "已申請結案（等資安複掃）；若資安在到期日前未完成複掃，請先申請續展延／例外"
+
+
+# ── 催辦對象規則（V2.109「不掉球、提前通知」）──
+def waiting_on_security(r: dict) -> bool:
+    """「等資安處理（我方已送件）」：承辦已標展延送審中／例外送審中、資安還沒核准（apply_bucket＝送審中）。
+
+    使用者 2026-11-23：送審中＝我方已做完，只是資安還沒更新 Excel。所以：
+      · 負責人催辦信不列（即使已逾期），也不因此副本主管；
+      · 改列在部門窗口盤點週報「等資安處理（我方已送件）」段落，僅供參考（窗口不需處理）；
+      · 未結數字照算（跟資安 Excel 對得上）。
+    結案申請中（等複掃）目前仍催負責人；之後要一起排除，改這一支即可。"""
+    return bool(r.get("submitted"))
+
+
+def is_escalation(it: dict, today: dt.date, days: int) -> bool:
+    """升級項目（副本主管）：已逾期；或 days 天內到期（含今天）且沒填預計完成日、或預計完成日已過。
+    缺期限的列沒有到期日，不算升級（列在「期限待確認」段落請負責人向資安確認）。"""
+    od = it.get("overdue_days")
+    if od is None:
+        return False
+    if od > 0:
+        return True
+    if -od <= days:
+        td = it.get("target_date")
+        try:
+            return (not td) or dt.date.fromisoformat(td) < today
+        except ValueError:
+            return True
+    return False
+
+
+LIST_CAP = 30   # 盤點週報每段最多列幾筆（其餘請上系統看）
+
+
+def _inventory_attention(rep: dict) -> dict:
+    """盤點週報給窗口「要追的」三段：我方已逾期、缺期限・待確認、等資安處理（我方已送件）。
+    取 weekly_report 同一份清單，數字與系統畫面同口徑。"""
+    sub = rep.get("submitted_list") or []
+    sub_ids = {d.get("id") for d in sub}
+    own_overdue = [d for d in (rep.get("overdue_list") or []) if d.get("id") not in sub_ids]
+    nodue = rep.get("no_due_list") or []
+    sub_overdue = [d for d in sub if (d.get("overdue_days") or 0) > 0]
+    sub_stale = [d for d in sub if d.get("progress_state") == SUBMIT_STALE]
+    return {"own_overdue": own_overdue, "nodue": nodue, "waiting": sub,
+            "waiting_overdue": len(sub_overdue), "waiting_stale": len(sub_stale), "cap": LIST_CAP}
+
+
+def _dunning_subject(prefix: str, owner: str, days: int, n_due: int, n_nodue: int, today: dt.date) -> str:
+    parts = []
+    if n_due or not n_nodue:
+        parts.append("%d 天內到期未修補 %d 筆" % (days, n_due))
+    if n_nodue:
+        parts.append("期限待確認 %d 筆" % n_nodue)
+    return "%s%s 弱點 %s（%s）" % (prefix, owner, "、".join(parts), today.isoformat())
 
 
 def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
@@ -405,6 +478,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
     prefix = email_cfg.get("subject_prefix") or ""
     site_url = (email_cfg.get("site_url") or "").strip()
     days = int(cfg.get("dunning_days") or 60)
+    esc_days = int(cfg.get("escalate_days") if cfg.get("escalate_days") is not None else 14)
     jobs: list[dict] = []
     for ent in _dept_entries(cfg, departments, force):
         dept = ent["department"]
@@ -416,6 +490,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 rep["compare"] = changes.compare(db, department=dept, today=today)
             except Exception:  # noqa: BLE001
                 rep["compare"] = None
+            att = rep["attention"] = _inventory_attention(rep)
             to = _inventory_recipients(db, dept)
             mode, reason = "send", ""
             if not to:
@@ -429,6 +504,10 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
             univ = rep.get("apply_universe", need + sub + app_ + nodue)   # 備援加總含缺期限（GPT 檢核 #11）
             metrics = [
                 ["未結", rep.get("unresolved", 0)], ["已逾期", rep.get("overdue", 0)],
+                ["　我方已逾期（不含送審中）", len(att["own_overdue"])],
+                ["缺期限・待確認（請向資安確認到期日）", len(att["nodue"])],
+                ["等資安處理（我方已送件）", len(att["waiting"])],
+                ["　其中已逾期", att["waiting_overdue"]], ["　其中送審逾時", att["waiting_stale"]],
                 ["近期到期（30天）", rep.get("soon", 0)], ["需申請", univ],
                 ["　應申請未申請", need], ["　送審中（等核准）", sub], ["　已核准", app_],
                 ["　缺期限・待確認", nodue],
@@ -447,25 +526,47 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 "metrics": metrics, "items": [],
             })
         if ent.get("send_dunning"):
-            rows = query.find(db, department=dept, due_max=days, today=today)
+            # 我方待辦＝N 天內到期（含已逾期）＋缺期限・待確認；送審中（等資安處理）一律不催負責人
+            due_rows = query.find(db, department=dept, due_max=days, today=today)
+            nodue_rows = query.find(db, department=dept, no_due_bucket=True, today=today)
+            esc_cc = list(ent.get("escalate_cc") or [])
             by_owner: dict[str, list] = {}
-            for r in rows:
-                by_owner.setdefault((r.get("owner") or "").strip() or "（未指定）", []).append(r)
+            seen_ids = set()
+            for sec, rows in (("due", due_rows), ("nodue", nodue_rows)):
+                for r in rows:
+                    if waiting_on_security(r) or r.get("id") in seen_ids:
+                        continue
+                    seen_ids.add(r.get("id"))
+                    by_owner.setdefault((r.get("owner") or "").strip() or "（未指定）", []).append((sec, r))
             djobs = []
             for owner, rs in by_owner.items():
-                rs.sort(key=lambda r: (r.get("effective_due") or "9999", r.get("host") or ""))
-                items = [{"host": r.get("host"), "name": r.get("name"), "severity": r.get("severity"),
+                rs.sort(key=lambda x: (x[0] != "due", x[1].get("effective_due") or "9999", x[1].get("host") or ""))
+                items = []
+                for sec, r in rs:
+                    it = {"host": r.get("host"), "name": r.get("name"), "severity": r.get("severity"),
                           "effective_due": r.get("effective_due"), "overdue_days": r.get("overdue_days"),
-                          "due_text": _due_text(r, today), "progress_text": _progress_text(r)} for r in rs]
+                          "target_date": r.get("target_date"), "section": sec,
+                          "due_text": _due_text(r, today) if sec == "due" else "期限待確認",
+                          "progress_text": _progress_text(r)}
+                    it["escalate"] = sec == "due" and is_escalation(it, today, esc_days)
+                    items.append(it)
+                n_due = sum(1 for it in items if it["section"] == "due")
+                n_esc = sum(1 for it in items if it["escalate"])
                 to1, mode, reason = mailer._resolve_recipient(db, owner, dept, email_cfg)
                 to = [to1] if to1 else []
+                cc = [c for c in cc_cfg if c not in to]
+                esc_applied = [c for c in esc_cc if c not in to and c not in cc] if n_esc else []
+                cc += esc_applied
                 djobs.append({
                     "department": dept, "kind": KIND_DUN, "kind_label": KIND_LABEL[KIND_DUN],
-                    "label": owner, "to": to, "cc": [c for c in cc_cfg if c not in to],
+                    "label": owner, "to": to, "cc": cc,
                     "mode": mode, "reason": reason, "count": len(items),
-                    "subject": "%s%s 弱點 %d 天內到期未修補 %d 筆（%s）" % (prefix, owner, days, len(items), today.isoformat()),
+                    "due_count": n_due, "nodue_count": len(items) - n_due,
+                    "escalate_count": n_esc, "escalate_cc": esc_applied,
+                    "subject": _dunning_subject(prefix, owner, days, n_due, len(items) - n_due, today),
                     "body": mailer.dunning_body(owner, items, today, days, site_url,
-                                                reason if mode == "fallback" else ""),
+                                                reason if mode == "fallback" else "",
+                                                escalate_cc=esc_applied, escalate_days=esc_days),
                     "metrics": [], "items": items,
                 })
             djobs.sort(key=lambda j: (-j["count"], j["label"]))
@@ -594,6 +695,99 @@ def run_real(db: Session, now: dt.datetime, trigger: str, who: str,
     return {**s, "record": rec}
 
 
+# ── 寄送失敗告警（V2.109）──
+# 正式／排程寄送有失敗、略過（查無收件人）、漏寄、中斷、整批錯誤時，寄一封告警給「告警收件人」。
+# 每個 key（週＋事件）只寄一次；寄的結果記在 auto_mail_state.alerts 與逐封發信紀錄（MailLog mode=alert）。
+# SMTP 本身壞掉時告警信也寄不出 → 由畫面紅色橫幅（alert_banner）補位。
+ALERT_LABEL = "自動寄信告警"
+
+
+def _alert_done(db: Session, week: str, key: str) -> bool:
+    return any(a.get("week") == week and a.get("key") == key for a in get_state(db)["alerts"])
+
+
+def send_alert(db: Session, cfg: dict, week: str, key: str, subject: str, body: str,
+               now: dt.datetime) -> dict:
+    """寄一封告警（同 week＋key 只寄一次）。測試模式開著 → 只寄測試信箱（告警收件人寫在信件開頭）。
+    不丟例外（排程不能因為告警掛掉）。回寫進 state 的那筆紀錄；已寄過回 None。"""
+    try:
+        if _alert_done(db, week, key):
+            return None
+        email_cfg = appsettings.get_email_config(db)
+        real = list(cfg.get("alert_recipients") or [])
+        test = bool(cfg.get("test_mode"))
+        rec = {"week": week, "key": key, "at": now.isoformat(timespec="seconds"), "subject": subject,
+               "to": "", "status": "", "error": "", "test_mode": test}
+        if not real:
+            rec.update(status="no_recipient", error="未設定告警收件人")
+            _push_state(db, alert=rec)
+            return rec
+        to = list(cfg.get("test_addresses") or []) if test else real
+        subj = ("[測試]" if test else "") + (email_cfg.get("subject_prefix") or "") + subject
+        if test:
+            body = ("[測試] 正式寄送時：告警收件人 %s\n（測試模式：只寄到測試信箱）\n%s\n\n" % (
+                "、".join(real), "─" * 30)) + body
+        from_addr = (email_cfg.get("from_default") or "").strip()
+        host = (email_cfg.get("smtp_host") or "").strip()
+        err = ""
+        if not to:
+            err = "測試模式沒有測試收件信箱，告警未寄出"
+        elif not test and not email_cfg.get("enabled"):
+            err = "Email 設定未啟用寄信，告警未寄出"
+        elif not host or not from_addr:
+            err = "尚未設定 SMTP 主機或系統預設寄件人，告警未寄出"
+        else:
+            try:
+                srv = smtplib.SMTP(host, int(email_cfg.get("smtp_port") or 25), timeout=20)
+                try:
+                    if email_cfg.get("use_tls"):
+                        srv.starttls()
+                    msg = mailer._build_message(from_addr, ", ".join(to), [], subj, body)
+                    srv.sendmail(from_addr, to, msg.as_string())
+                finally:
+                    try:
+                        srv.quit()
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as e:  # noqa: BLE001
+                err = "告警信寄不出：%s" % str(e)[:200]
+        rec.update(to=", ".join(to), status="failed" if err else "ok", error=err)
+        try:
+            db.add(MailLog(sender=SCHED_USER + ("[測試模式]" if test else ""),
+                           owner=("%s｜%s" % (ALERT_LABEL, key))[:100], to=", ".join(to)[:300], cc="",
+                           mode="test" if test else "alert", status=rec["status"], count=0, error=err or None))
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+        _push_state(db, alert=rec)
+        return rec
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        log.exception("auto mail alert failed")
+        return None
+
+
+def _alert_for_run(db: Session, cfg: dict, week: str, now: dt.datetime, res: dict) -> None:
+    """一輪寄完（不是「整批寄不出、等重試」）若有失敗／略過／錯誤 → 告警。"""
+    bad = [d for d in (res.get("details") or []) if d.get("status") != "ok"]
+    if not bad and not res.get("error"):
+        return
+    rec = res.get("record") or {}
+    lines = ["每週自動寄信（%s，%s）有信沒寄到：" % (week, (rec.get("at") or now.isoformat())[:16].replace("T", " ")),
+             "寄出 %d　失敗 %d　略過 %d" % (rec.get("sent", 0), rec.get("failed", 0), rec.get("skipped", 0))]
+    if res.get("error"):
+        lines.append("整批錯誤：%s" % res["error"])
+    lines.append("")
+    for i, d in enumerate(bad, 1):
+        lines.append("%d. %s｜%s｜%s｜收件人 %s｜%s｜%s" % (
+            i, d.get("department") or "", KIND_LABEL.get(d.get("kind"), d.get("kind") or ""), d.get("label") or "",
+            d.get("to") or "（無）", "略過" if d.get("status") == "skip" else "失敗", d.get("error") or ""))
+    lines += ["", "請到系統「自動寄信排程 → 紀錄」與「逐封發信紀錄」查看；查無信箱的請補帳號信箱或部門窗口。",
+              "（本信由弱點彙總系統自動發送）"]
+    send_alert(db, cfg, week, "run:" + (rec.get("at") or now.isoformat(timespec="seconds")),
+               "【告警】弱點自動寄信 %s 有 %d 封沒寄到" % (week, len(bad) or 1), "\n".join(lines), now)
+
+
 def _record_missed(db: Session, cfg: dict, week: str, now: dt.datetime, reason: str, action: str) -> None:
     sched = _sched_dt(cfg, now)
     m = {"week": week, "scheduled": sched.isoformat(timespec="minutes"),
@@ -601,6 +795,62 @@ def _record_missed(db: Session, cfg: dict, week: str, now: dt.datetime, reason: 
     _push_state(db, missed=m)
     security.log_audit(db, username=SCHED_USER, action=action, target="week:" + week,
                        detail="排程 %s：%s" % (m["scheduled"], reason))
+    send_alert(db, cfg, week, action.replace("auto_mail_", ""), "【告警】弱點自動寄信 %s 本週沒有完成" % week,
+               "每週自動寄信（排程 %s）沒有完成：\n%s\n\n請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n"
+               "（本信由弱點彙總系統自動發送）" % (m["scheduled"].replace("T", " "), reason), now)
+
+
+# 本週算「完成」的狀態（sent＝正式寄出、test＝測試模式寄出）
+_DONE = ("sent", "test")
+_ALERT_STATUS = {None: "排程沒有執行（服務可能沒開，或排程執行緒停了）", "missed": "已過補寄截止，沒有寄出",
+                 "error": "寄送出錯，沒有寄出", "interrupted": "寄送中斷（可能只寄出一部分）",
+                 "retry": "整批寄不出（SMTP／設定問題）", "running": "寄送中卡住"}
+
+
+def alert_banner(db: Session, now: Optional[dt.datetime] = None, try_mail: bool = True) -> list[dict]:
+    """給 Super Admin 畫面的紅色橫幅（SMTP 壞掉時告警信也寄不出，這裡是最後一道）。
+    1) 本週（與上週從未處理過的）排程已過補寄截止仍沒完成；順便補寄一次告警（每週只寄一次）。
+    2) 本週有告警但告警信沒寄出（未設定告警收件人／寄不出）。"""
+    now = now or dt.datetime.now()
+    out: list[dict] = []
+    try:
+        cfg = get_settings(db)
+    except Exception:  # noqa: BLE001
+        return out
+    if not cfg.get("enabled"):
+        return out
+    week_now = iso_week(now.date())
+    for back in (0, 1):
+        base = now - dt.timedelta(days=7 * back)
+        sched = _sched_dt(cfg, base)
+        week = iso_week(sched.date())
+        if (cfg.get("paused_week") or "") == week or now <= _window_end(cfg, sched):
+            continue
+        ea = cfg.get("enabled_at")
+        try:
+            if ea and dt.datetime.fromisoformat(ea) >= sched:   # 排程時間（含）之後才開啟 → 不算
+                continue
+        except ValueError:
+            pass
+        st, at = _claim_parts(_claim_raw(db, week))
+        if st in _DONE or (back == 1 and st is not None):
+            continue   # 上週只看「完全沒處理過」的（其他狀態上週當下已告警過）
+        if st == "running" and at and now - at <= STALE_RUNNING:
+            continue
+        out.append({"level": "error", "week": week,
+                    "text": "%s 自動寄信沒有完成（排程 %s）：%s。請打開「自動寄信排程」確認並手動寄出。" % (
+                        week, sched.strftime("%m/%d %H:%M"), _ALERT_STATUS.get(st, st))})
+        if try_mail and st is None:
+            send_alert(db, cfg, week, "missed", "【告警】弱點自動寄信 %s 沒有寄出" % week,
+                       "每週自動寄信（排程 %s）沒有執行：%s\n\n請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n"
+                       "（本信由弱點彙總系統自動發送）" % (sched.strftime("%Y-%m-%d %H:%M"), _ALERT_STATUS[None]), now)
+    for a in get_state(db)["alerts"]:
+        if a.get("week") == week_now and a.get("status") in ("failed", "no_recipient"):
+            out.append({"level": "error", "week": week_now,
+                        "text": "告警信沒寄出（%s）：%s。請打開「自動寄信排程 → 紀錄」查看。" % (
+                            a.get("error") or a.get("status"), a.get("subject") or "")})
+            break
+    return out
 
 
 def _send_round(db: Session, cfg: dict, now: dt.datetime, week: str, reason: str) -> dict:
@@ -611,6 +861,8 @@ def _send_round(db: Session, cfg: dict, now: dt.datetime, week: str, reason: str
         res = run_real(db, now, "schedule", SCHED_USER, test_redirect=redirect)
         st = _outcome(res, test)
         _set_claim(db, week, st, now if st == "retry" else None)
+        if st != "retry":   # 整批寄不出會重試；到截止仍失敗時由 tick → _record_missed 告警
+            _alert_for_run(db, cfg, week, now, res)
     except Exception as e:  # noqa: BLE001 - 不讓排程掛掉；本週標 error，不自動重試（避免部分重寄）
         db.rollback()
         log.exception("auto mail run failed")
@@ -620,6 +872,9 @@ def _send_round(db: Session, cfg: dict, now: dt.datetime, week: str, reason: str
                "error": str(e)[:300], "summary": []}
         _push_state(db, run=rec)
         res = {"error": str(e)[:300], "record": rec}
+        send_alert(db, cfg, week, "error", "【告警】弱點自動寄信 %s 執行出錯，本週沒有寄出" % week,
+                   "每週自動寄信執行時出錯（本週標為錯誤，不會自動重寄）：\n%s\n\n"
+                   "請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n（本信由弱點彙總系統自動發送）" % str(e)[:300], now)
     r = res["record"]
     security.log_audit(db, username=SCHED_USER, action="auto_mail_run", target="week:" + week,
                        detail="%ssent=%d failed=%d skipped=%d %s" % (
@@ -693,6 +948,8 @@ def run_now(db: Session, now: dt.datetime, who: str, force: bool = False) -> dic
         raise
     st = _outcome(res, redirect is not None)
     _set_claim(db, week, st, now if st == "retry" else None)
+    if st != "retry":
+        _alert_for_run(db, cfg, week, now, res)
     return res
 
 
@@ -734,8 +991,10 @@ def preview(db: Session, now: dt.datetime, departments: Optional[list] = None) -
         "jobs": jobs,
         "totals": {"mails": len(send), "skipped": len(jobs) - len(send),
                    "inventory": sum(1 for j in send if j["kind"] == KIND_INV),
-                   "dunning": sum(1 for j in send if j["kind"] == KIND_DUN)},
+                   "dunning": sum(1 for j in send if j["kind"] == KIND_DUN),
+                   "escalated": sum(1 for j in send if j.get("escalate_cc"))},   # 會副本主管的催辦信封數
         "test_mode": bool(cfg.get("test_mode")), "test_addresses": cfg.get("test_addresses") or [],
+        "alert_recipients": cfg.get("alert_recipients") or [],
     }
 
 

@@ -430,8 +430,10 @@ def test_dunning_items_exact(session):
     _settings(session)
     dun = {j["label"]: j for j in _jobs(session) if j["kind"] == "dunning"}
     hosts = [i["host"] for i in dun["喬峰"]["items"]]
-    assert hosts == ["a1", "a5", "a2"]        # -100（逾期）、0（今天）、+60；+61／已結案／無到期日不入
-    assert dun["喬峰"]["count"] == 3
+    # -100（逾期）、0（今天）、+60；+61／已結案不入；無到期日（a6）放最後「期限待確認」段（V2.109）
+    assert hosts == ["a1", "a5", "a2", "a6"]
+    assert [i["section"] for i in dun["喬峰"]["items"]] == ["due", "due", "due", "nodue"]
+    assert dun["喬峰"]["count"] == 4 and dun["喬峰"]["due_count"] == 3 and dun["喬峰"]["nodue_count"] == 1
     # 無負責人 → 轉部門窗口，不遺漏
     assert "（未指定）" in dun and dun["（未指定）"]["to"] == ["boss@corp.test"]
     assert set(dun) == {"喬峰", "段譽", "（未指定）"}
@@ -443,8 +445,11 @@ def test_dunning_submitted_label(session):
     f = session.query(Finding).filter_by(host="a2").one()
     cases.set_overlay(session, f.id, {"progress": "展延送審中"})
     session.commit()
-    it = [i for j in _jobs(session) if j["label"] == "喬峰" for i in j["items"] if i["host"] == "a2"][0]
-    assert "送審" in it["progress_text"]
+    # V2.109：送審中＝球在資安，催辦信不列（改列在窗口盤點週報「等資安處理」）
+    jobs = _jobs(session)
+    assert not [i for j in jobs if j["label"] == "喬峰" for i in j["items"] if i["host"] == "a2"]
+    inv = [j for j in jobs if j["kind"] == "inventory"][0]
+    assert "等資安處理（我方已送件）" in inv["body"] and "a2" in inv["body"]
 
 
 def test_background_run_not_restricted_by_view_scope(session, smtp):

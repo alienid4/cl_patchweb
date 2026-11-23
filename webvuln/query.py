@@ -1389,6 +1389,9 @@ def weekly_report(session: Session, department: Optional[str] = None,
             key=lambda r: -(r["overdue_days"] or 0)),
         "submitted_list": sorted(
             submitted_rows, key=lambda r: (-(r["submit_days"] or 0), (r["overdue_days"] is None), -(r["overdue_days"] or 0))),
+        # 缺期限・待確認清單（V2.109：自動盤點週報要列給窗口，請負責人向資安確認到期日）
+        "no_due_list": sorted(
+            (_detail(f) for f in no_due_rows), key=lambda r: ((r["owner"] or ""), r["host"] or "")),
         "sec_confirmed_list": sorted(
             confirmed_rows, key=lambda r: (-(r["confirm_days"] or 0), r["owner"] or "")),
         "apply_intent_list": sorted(
