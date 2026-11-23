@@ -108,6 +108,8 @@
     var remarkRaw = U.normStr(pick(row, map.remark));
     var excApplied = U.appliedExc(remarkRaw) || U.ticketApplied(row, '例外');
     var extApplied = U.appliedExt(remarkRaw) || U.ticketApplied(row, '展延');
+    // 已申請例外、但例外核准期限欄空白（或沒有這欄）→ 從備註取例外到期日（如表9「申請例外於2026/12/31」）
+    if (!exc && excApplied) exc = U.remarkExcDate(remarkRaw);
     var realDue = (exc && excApplied) ? exc
                 : (ext && extApplied) ? ext
                 : (fix || other || null);

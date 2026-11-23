@@ -92,6 +92,24 @@
     return seen ? null : parseDate(v);
   }
 
+  /* [CL_WebVuln 加 V2.108] 備註裡的例外到期日：表沒有「例外核准期限」欄（如 9-Security Header），
+   * 備註寫「#25102249243例外申請於2026/6/30修補 / #26062617179 申請例外於2026/12/31修」。
+   * 把備註依換行／#／分號切段，只看含「例外」的段落，取裡面「最晚」的日期（最新一次核准的期限）。
+   * 只在「已申請例外、但例外核准期限欄空白」時使用。 */
+  function remarkExcDate(remark) {
+    var segs = String(remark || '').split(/[\n\r#;；]+/), best = null;
+    for (var i = 0; i < segs.length; i++) {
+      if (segs[i].indexOf('例外') < 0) continue;
+      var m; DATE_SCAN_RE.lastIndex = 0;
+      while ((m = DATE_SCAN_RE.exec(segs[i])) !== null) {
+        var y = +m[2]; if (y < 1911) y += 1911;
+        var d = mkDate(y, +m[4], +m[5]);
+        if (d && (!best || d.getTime() > best.getTime())) best = d;
+      }
+    }
+    return best;
+  }
+
   /* [CL_WebVuln 加 V2.108] 單號欄判定（與後端 logic._ticket_filled 同規則）：
    * 欄名同時含 word（「例外」或「展延」）與「單號」的欄有填＝已申請。
    * 例：10-外部威脅情資的「例外單號」「弱點修補展延單號」。只填佔位字（-、無、N/A…）不算。 */
@@ -222,6 +240,7 @@
     today: today,
     parseDate: parseDate,
     parseDateEarliest: parseDateEarliest,
+    remarkExcDate: remarkExcDate,
     ticketApplied: ticketApplied,
     daysBetween: daysBetween,
     daysFromToday: daysFromToday,

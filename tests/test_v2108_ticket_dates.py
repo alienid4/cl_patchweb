@@ -201,3 +201,18 @@ def test_front_records_match_backend(tmp_path):
         iso = lambda s: D.fromisoformat(s) if s else None
         be = logic.compute_effective_due(iso(r["exc"]), iso(r["ext"]), iso(r["fix"]), "", raw)
         assert be.isoformat() == r["realDue"], name
+
+
+def test_front_remark_exception_date_when_no_exc_column(tmp_path):
+    """表 9 沒有例外核准期限欄：備註「申請例外於2026/12/31」→ 例外到 2026-12-31，不可用修補期限文字裡的 2025/11/8 判逾期。"""
+    hs = ["網址", "發現", "風險", "部門", "負責人員", "修補期限", "首次展延期限", "預計完成日", "結案狀態", "備註"]
+    row = {"網址": "a.example", "發現": "CSP", "風險": "中*4", "部門": "專案開發部", "負責人員": "x",
+           "修補期限": "中：2025/11/8\n低：若不修補，需留下評估紀錄", "首次展延期限": {"date": [2025, 12, 8]},
+           "預計完成日": {"date": [2026, 12, 31]}, "結案狀態": "未結案\n(申請例外)",
+           "備註": "#25102249243例外申請於2026/6/30修補\n#26062617179 申請例外於2026/12/31修"}
+    no_exc = dict(row, 發現="無例外", 備註="")
+    out = _run_front(tmp_path, {"dates": [], "sheets": [{"name": "9-Security Header", "headers": hs, "rows": [row, no_exc]}]})
+    r = next(x for x in out["recs"] if x["name"] == "CSP")
+    assert (r["exc"], r["realDue"], r["stage"]) == ("2026-12-31", "2026-12-31", "exception")
+    n = next(x for x in out["recs"] if x["name"] == "無例外")
+    assert n["exc"] is None and n["realDue"] == "2025-11-08"
