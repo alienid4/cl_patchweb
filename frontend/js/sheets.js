@@ -207,7 +207,9 @@
       rawCount++;
       var obj = {};
       for (var c = 0; c < keys.length; c++) obj[keys[c]] = arr[c] === undefined ? '' : arr[c];
-      buildRecords(obj, map, name).forEach(function (r) { records.push(r); });
+      // [CL_WebVuln 加 V2.110] Excel 列號（匯入檢核報告用）：SheetJS 每列帶 __rowNum__（0 起算、跳過空白列也準）
+      var rowNo = (arr && arr.__rowNum__ != null) ? arr.__rowNum__ + 1 : i + 1;
+      buildRecords(obj, map, name).forEach(function (r) { r.rowNo = rowNo; records.push(r); });
     }
     return { name: name, headers: headers, rawCount: rawCount, records: records, profile: map, warnings: warnings };
   }
@@ -233,5 +235,72 @@
     return m ? parseInt(m[0], 10) : 9999;
   }
 
-  global.MultiSheet = { parseWorkbook: parseWorkbook, parseWorkbookWb: parseWorkbookWb, resolveProfile: resolveProfile, mapSeverity: mapSeverity, classifyClose: classifyClose };
+  /* [CL_WebVuln 加 V2.110] 規則版本：期限解析／單號／備註判定／結案分類這類會改變到期日、階段、結案的規則一改就要改，
+   * 且必須跟後端 logic.RULES_VERSION 同值（測試會檢查）。伺服器最新一批的版本不同時，管理者開頁會就地重算。 */
+  var RULES_VERSION = 'V2.108';
+
+  /* [CL_WebVuln 加 V2.110] 匯入檢核（只有前端知道的部分；後端另算缺期限、工作表／欄位消失、消失的項目）：
+   *   bad_dates：期限欄有寫東西、但一個日期都讀不出來（如「待確認」「2025/2/31」）
+   *   apply_no_date：備註／單號欄顯示已申請例外（或展延），卻找不到那個日期
+   *   parse_warnings：欄位辨識不到、重複表頭
+   * 只檢查「沒結案」的列（已結案的期限不影響任何數字）；計數字串展開的多筆只算一次（同一列）。 */
+  var DUE_FIELDS = [['fixDeadline', '修補期限'], ['firstExtension', '首次展延'], ['exceptionApproval', '例外核准期限'], ['otherDue', '預計完成日']];
+  var PLACEHOLDER = { '-': 1, '－': 1, '—': 1, '無': 1, 'n/a': 1, 'na': 1, '/': 1, 'none': 1 };
+  function checkImport(sheets) {
+    var bad = [], noDate = [], warns = [];
+    (sheets || []).forEach(function (s) {
+      (s.warnings || []).forEach(function (w) { warns.push({ sheet: s.name, text: w }); });
+      var prof = s.profile || {}, seen = {};
+      (s.records || []).forEach(function (r) {
+        if (r.closeBucket === 'closed') return;
+        var k = String(r.rowNo); if (seen[k]) return; seen[k] = 1;
+        var raw = r.raw || {};
+        var who = { sheet: s.name, row: r.rowNo, host: r.host || '', name: r.name || '', owner: r.owner || '' };
+        DUE_FIELDS.forEach(function (f) {
+          var col = prof[f[0]]; if (!col) return;
+          var v = raw[col];
+          if (v instanceof Date || typeof v === 'number') return;   // 日期格／Excel 序號：一定讀得到（壞的序號另有缺期限）
+          var str = U.normStr(v);
+          if (!str || Object.prototype.hasOwnProperty.call(PLACEHOLDER, str.toLowerCase())) return;
+          if (!U.parseDateEarliest(v)) bad.push(Object.assign({ field: f[1], column: col, raw: str.slice(0, 200) }, who));
+        });
+        var excOk = !!(r.exceptionApproval && r.excApplied);
+        // 例外、展延都申請了但兩個日期都找不到 → 兩筆都列（GPT 檢核 #6）
+        if (r.excApplied && !r.exceptionApproval) {
+          noDate.push(Object.assign({ kind: '例外', basis: U.ticketApplied(raw, '例外') ? '例外單號欄' : '備註',
+            remark: String(r.remark || '').slice(0, 200) }, who));
+        }
+        if (!excOk && r.extApplied && !r.firstExtension) {
+          noDate.push(Object.assign({ kind: '展延', basis: U.ticketApplied(raw, '展延') ? '展延單號欄' : '備註',
+            remark: String(r.remark || '').slice(0, 200) }, who));
+        }
+      });
+    });
+    return { bad_dates: bad, apply_no_date: noDate, parse_warnings: warns };
+  }
+
+  /* [CL_WebVuln 加 V2.110] 一致性自檢的逐筆指紋（裁判 2026-11-23）：筆數、加總都一樣、但到期日在兩列之間對調也要抓得到。
+   * 每筆未結：工作表(前 31 字)｜主機(原值)｜弱點｜負責人｜到期日(YYYY-MM-DD) → FNV-1a 32 位元（以 UTF-16 碼位計），
+   * 全部相加取 2^32 餘數（與順序無關，重複列各算一次）。後端 query.row_sig 同一套，兩邊要一致。 */
+  function fnv(str) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    return h >>> 0;
+  }
+  function isoD(d) {
+    return d ? d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') : '';
+  }
+  function rowSigOf(r) {
+    var owner = (r.owner && r.owner !== '(未指定)') ? r.owner : '';
+    var host = (r.hostRaw !== undefined ? r.hostRaw : r.host) || '';
+    return fnv([String(r.sheet || '').slice(0, 31), host, r.name || '', owner, isoD(r.realDue)].join('\u0001'));
+  }
+  function rowSig(records) {
+    var t = 0;
+    (records || []).forEach(function (r) { t = (t + rowSigOf(r)) % 4294967296; });
+    return t;
+  }
+
+  global.MultiSheet = { rowSig: rowSig, parseWorkbook: parseWorkbook, parseWorkbookWb: parseWorkbookWb, resolveProfile: resolveProfile, mapSeverity: mapSeverity, classifyClose: classifyClose,
+    checkImport: checkImport, RULES_VERSION: RULES_VERSION };
 })(window);

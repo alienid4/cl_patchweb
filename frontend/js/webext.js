@@ -44,6 +44,7 @@
       close_date: isoLocal(r.closeDate),
       remark: r.remark || null,
       raw: cleanRaw(r.raw) || null,
+      row_no: r.rowNo || null,   // V2.110 Excel 列號（只給匯入檢核報告用）
     };
   }
 
@@ -155,8 +156,195 @@
       } else {
         feedToApp(snapshotToFile(snap), true);   // 相容備援：舊 main.js 沒有新入口時走原路
       }
+      _meta = meta; _loadedDay = _todayKey();
+      _shownBatchId = (snap.batch_id != null) ? snap.batch_id : (meta ? meta.batch_id : null);   // 畫面上是哪一批
+      // V2.110（事故 c：右上角顯示舊檔 V20261111、DB 已是 V20261116）：單機版會把「這台上次手動上傳的檔」存在本機，
+      // 開頁先畫它、跨午夜也拿它重算——網頁版資料一律以伺服器為準，載完伺服器就把本機那份清掉，跨日改由下面重抓伺服器。
+      try { localStorage.removeItem('vulnDashboard.v2'); } catch (e) {}
       return true;
     } catch (e) { return false; }
+  }
+
+  // ── V2.110 伺服器資料為準：跨日或別人匯入了新批 → 重抓伺服器（取代單機版拿本機舊檔重算）──
+  var _meta = null, _loadedDay = null, _shownBatchId = null;
+  function _todayKey() { var d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
+  var _syncBusy = false;
+  async function syncWithServer() {
+    if (_syncBusy || !_meta) return;
+    _syncBusy = true;
+    try {
+      var m = null;
+      try { var r = await fetch('/api/snapshot-meta', { cache: 'no-store' }); if (r.ok) m = await r.json(); } catch (e) {}
+      var batchChanged = m && (m.batch_id !== _meta.batch_id || m.ov_sig !== _meta.ov_sig || m.imported_at !== _meta.imported_at);
+      if (batchChanged || _loadedDay !== _todayKey()) {
+        if (await loadFromServer()) {
+          if (batchChanged) UI.toast('伺服器資料已更新為「' + (m.source_file || '') + '」，畫面已重新載入', 'info');
+          postLoadChecks();
+        }
+      }
+    } finally { _syncBusy = false; }
+  }
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) syncWithServer(); });
+  window.addEventListener('focus', function () { syncWithServer(); });
+  setInterval(syncWithServer, 10 * 60 * 1000);
+
+  // ── V2.110 開頁後兩件事：①規則版本不同→管理者就地重算最新一批 ②伺服器數字 vs 瀏覽器即時解析 對不對得上 ──
+  var _checkBusy = false;
+  async function postLoadChecks() {
+    if (_checkBusy) return;
+    _checkBusy = true;
+    try {
+      var who = {};
+      try { who = await jget('/api/me'); } catch (e) {}
+      var m = _meta || {};
+      var frontRV = global.MultiSheet && global.MultiSheet.RULES_VERSION;
+      var notes = [];
+      if (m.batch_id != null && m.rules_version && m.batch_rules_version !== m.rules_version) {
+        if (frontRV !== m.rules_version) {
+          notes.push('這台瀏覽器的程式是舊版（規則 ' + (frontRV || '無') + '，伺服器 ' + m.rules_version + '），請按 Ctrl+F5 重新整理');
+        } else if (who.is_super) {
+          try {
+            var rr = await recomputeLatest(m.batch_id);
+            if (rr && !rr.already) {
+              UI.toast('已依新規則（' + rr.rules_version + '）重算目前資料：更新 ' + rr.updated + ' 筆（不新增批次）', 'success');
+              _lastCompare = null; refreshGov();
+            }
+            _meta.batch_rules_version = m.rules_version;
+          } catch (e) { notes.push('依新規則重算失敗：' + (e && e.message || e)); }
+        } else {
+          notes.push('系統規則已更新，目前資料還是舊規則算的；請通知管理者開一次本頁（會自動重算）');
+        }
+      }
+      await consistencyCheck(who, notes);
+    } finally { _checkBusy = false; }
+  }
+
+  async function recomputeLatest(batchId) {
+    var src = await jget('/api/recompute/source');
+    if (src.batch_id !== batchId) throw new Error('資料已換批，請重新整理');
+    var wb = XLSX.utils.book_new();
+    (src.sheets || []).forEach(function (s) {
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(s.rows, { header: s.columns }), String(s.name || 'sheet').slice(0, 31));
+    });
+    var items = {}, list = [];
+    global.MultiSheet.parseWorkbookWb(wb).forEach(function (s) {
+      s.records.forEach(function (r) {
+        var fid = r.raw && r.raw.__fid;
+        if (fid == null || fid === '' || items[fid]) return;   // 計數字串展開的多筆是同一筆 finding，取第一筆
+        var f = recToFinding(r);
+        items[fid] = 1;
+        list.push({ id: Number(fid), remediation_due: f.remediation_due, first_extension_due: f.first_extension_due,
+          exception_due: f.exception_due, close_status: f.close_status, remark: f.remark });
+      });
+    });
+    var rp = await fetch('/api/recompute', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ batch_id: batchId, rules_version: global.MultiSheet.RULES_VERSION, items: list }) });
+    var j = await rp.json().catch(function () { return {}; });
+    if (!rp.ok) throw new Error(typeof j.detail === 'string' ? j.detail : ('HTTP ' + rp.status));
+    return j;
+  }
+
+  // 一致性自檢（事故 b：週報逾期 2、畫面 1）：同一份快照，伺服器存的數字 vs 瀏覽器用目前規則即時解析的數字。
+  // 範圍：全部門、全部工作表；登入者只看得到自己（部門）的，就兩邊都照同一個範圍算。
+  function liveCounts(who) {
+    var st = global.App && global.App.getState && global.App.getState();
+    if (!st || !st.sheets) return null;
+    var scope = null;
+    if (who && who.authenticated && !who.is_super) {
+      scope = who.role === 'dept_admin' ? ['dept', (who.department || '').trim()] : ['owner', (who.display_name || '').trim()];
+    }
+    var c = { unresolved: 0, overdue: 0, soon: 0, due_days_sum: 0, row_sig: null };
+    var openRecs = [];
+    st.sheets.forEach(function (s) {
+      (s.records || []).forEach(function (r) {
+        if (r.closeBucket !== 'open') return;
+        if (scope) {
+          if (!scope[1]) return;
+          if (scope[0] === 'dept' && (r.unit || '') !== scope[1]) return;
+          if (scope[0] === 'owner' && ((r.owner === '(未指定)' ? '' : r.owner) || '').trim() !== scope[1]) return;
+        }
+        c.unresolved++;
+        openRecs.push(r);
+        if (r.daysLeft != null) c.due_days_sum += r.daysLeft;
+        if (r.daysLeft != null && r.daysLeft < 0) c.overdue++;
+        else if (r.daysLeft != null && r.daysLeft >= 0 && r.daysLeft <= 30) c.soon++;
+      });
+    });
+    if (global.MultiSheet && global.MultiSheet.rowSig) c.row_sig = global.MultiSheet.rowSig(openRecs);
+    return c;
+  }
+  async function consistencyCheck(who, notes) {
+    var rep = null;
+    try { rep = await jget('/api/report'); } catch (e) {}
+    // 抓不到伺服器數字：不是「沒問題」，是「未完成驗證」（中性提示，GPT 檢核 #4）
+    if (!rep) { showConsistencyBanner([], notes || [], who, 'unverified'); return; }
+    // 兩邊不是同一批（剛有人匯入、畫面還沒換）：顯示同步中，不比、不亮紅燈；稍後自動重抓
+    if (rep.batch_id == null || _shownBatchId == null || rep.batch_id !== _shownBatchId) {
+      showConsistencyBanner([], notes || [], who, 'syncing');
+      setTimeout(syncWithServer, 2000);
+      return;
+    }
+    var live = liveCounts(who);
+    var diffs = [];
+    if (live) {
+      [['unresolved', '未結'], ['overdue', '已逾期'], ['soon', '30 天內到期']].forEach(function (k) {
+        if (rep[k[0]] !== live[k[0]]) diffs.push({ key: k[0], label: k[1], server: rep[k[0]], live: live[k[0]] });
+      });
+      // 筆數都一樣、但到期日不一樣（A 變不逾期、B 變逾期剛好抵銷）：比各筆距到期天數加總
+      if (!diffs.length && rep.due_days_sum != null && rep.due_days_sum !== live.due_days_sum) {
+        diffs.push({ key: 'due_days_sum', label: '到期日（各筆距到期天數加總）', server: rep.due_days_sum, live: live.due_days_sum });
+      }
+      // 加總也一樣、但兩列的到期日對調：逐筆指紋（裁判 2026-11-23）
+      if (!diffs.length && rep.row_sig != null && live.row_sig != null && rep.row_sig !== live.row_sig) {
+        diffs.push({ key: 'row_sig', label: '逐筆到期日指紋', server: rep.row_sig, live: live.row_sig });
+      }
+    }
+    showConsistencyBanner(diffs, notes || [], who, live ? null : 'unverified');
+  }
+  function showConsistencyBanner(diffs, notes, who, state) {
+    var id = 'wx-consistency', old = document.getElementById(id);
+    if (old && old.parentNode) old.parentNode.removeChild(old);
+    if (!diffs.length && !notes.length && !state) return;
+    if (!diffs.length && !notes.length) {   // 中性提示：同步中／未完成驗證（灰色，不是紅燈）
+      var nb = U.el('div', { id: id, style: 'background:#eef1f4;color:#44515c;padding:6px 16px;font-size:13.5px;border-bottom:1px solid #d5dbe0' },
+        [U.el('span', { text: state === 'syncing' ? '⟳ 數字自檢：同步中（伺服器剛換了資料，畫面重新載入後再比）'
+          : '數字自檢：未完成驗證（暫時抓不到伺服器數字，稍後重新整理再看）' })]);
+      var h0 = document.querySelector('header') || document.body.firstElementChild;
+      if (h0 && h0.parentNode) h0.parentNode.insertBefore(nb, h0.nextSibling); else document.body.insertBefore(nb, document.body.firstChild);
+      return;
+    }
+    var isAdm = !!(who && (who.is_super || who.role === 'dept_admin'));
+    var bar = U.el('div', { id: id, style: 'background:#c0392b;color:#fff;padding:10px 16px;font-size:15px;font-weight:700;' +
+      'display:flex;gap:14px;align-items:center;flex-wrap:wrap;position:relative;z-index:50' });
+    var msg = diffs.length ? '⚠ 數字不一致，請通知管理者：' + diffs.map(function (d) {
+      return d.label + ' 伺服器 ' + d.server + '／畫面 ' + d.live; }).join('；') : '⚠ ' + notes[0];
+    bar.appendChild(U.el('span', { text: msg }));
+    if (isAdm) {
+      var det = U.el('button', { class: 'btn btn-sm', text: '看說明', style: 'background:#fff;color:#c0392b' });
+      det.addEventListener('click', function () {
+        var box = U.el('div', { style: 'text-align:left;line-height:1.7' });
+        box.appendChild(U.el('p', { text: '「伺服器」＝週報、自動寄信用的數字（匯入時算好存起來的）；「畫面」＝這台瀏覽器用目前程式即時解析同一份資料算的。兩邊應該一樣。' }));
+        if (diffs.length) {
+          var t = U.el('table', { class: 'tracking-table' });
+          t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '項目', '伺服器', '畫面', '差（指紋不適用）'].map(function (h) { return U.el('th', { text: h }); }))]));
+          var tb = U.el('tbody');
+          diffs.forEach(function (d, i) {
+            tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: d.label }), U.el('td', { text: String(d.server) }),
+              U.el('td', { text: String(d.live) }), U.el('td', { text: String(d.live - d.server) })]));
+          });
+          t.appendChild(tb); box.appendChild(t); makeSortable(t);
+        }
+        notes.forEach(function (n) { box.appendChild(U.el('p', { text: '・' + n })); });
+        box.appendChild(U.el('p', { class: 'empty-hint', text: '常見原因：規則升版後還沒重算（最高管理員開一次本頁會自動重算）、瀏覽器程式是舊版（Ctrl+F5）、或匯入的資料有讀不懂的格子（其他功能 → 匯入檢核報告）。範圍：全部門、全部工作表（只看得到自己的帳號就照自己的範圍）。' }));
+        UI.openModal('數字一致性自檢', box);
+      });
+      bar.appendChild(det);
+    }
+    var x = U.el('button', { class: 'btn btn-sm', text: '先關閉', style: 'background:transparent;color:#fff;border:1px solid #fff' });
+    x.addEventListener('click', function () { if (bar.parentNode) bar.parentNode.removeChild(bar); });
+    bar.appendChild(x);
+    var hdr = document.querySelector('header') || document.body.firstElementChild;
+    if (hdr && hdr.parentNode) hdr.parentNode.insertBefore(bar, hdr.nextSibling); else document.body.insertBefore(bar, document.body.firstChild);
   }
 
   /* 使用者上傳 → 解析成 findings → 存回伺服器（與原本渲染並行，不干擾） */
@@ -172,22 +360,176 @@
         sheet_columns[s.name] = s.headers;
         s.records.forEach(function (rec) { findings.push(recToFinding(rec)); });
       });
-      var rp = await fetch('/api/import', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_file: file.name, findings: findings, sheet_columns: sheet_columns }),
-      });
+      // V2.110 匯入檢核：前端才知道的（日期格讀不到、已申請卻沒日期、解析警告）一起送，後端併進檢核報告
+      var checks = null;
+      try { checks = global.MultiSheet.checkImport ? global.MultiSheet.checkImport(sheets) : null; } catch (e) { checks = null; }
+      var payload = { source_file: file.name, findings: findings, sheet_columns: sheet_columns,
+        rules_version: global.MultiSheet.RULES_VERSION || null, client_checks: checks };
+      var post = function () {
+        return fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      };
+      var rp = await post();
+      // 要明確確認的兩種狀況（舊檔覆蓋、上一批有的工作表這次不見）：確認綁定伺服器回的「目前最新一批」，
+      // 中間有人換批 → 伺服器再回 409 latest_changed，確認作廢（GPT 檢核 #1 #2）
+      for (var round = 0; rp.status === 409 && round < 3; round++) {
+        var cj = await rp.json().catch(function () { return {}; });
+        var d = (cj && cj.detail) || {};
+        if (d.code === 'latest_changed') {
+          await backToServer('你確認的期間目前資料剛被換過（有人匯入或刪批），這次沒有匯入，請重新匯入一次');
+          return;
+        }
+        if (d.code !== 'older_file' && d.code !== 'sheets_missing') break;
+        var yes = true;
+        if (d.older) {
+          yes = window.confirm('要用舊檔覆蓋嗎？\n\n這份：' + (d.older.new_file || file.name) + '（資料日期 ' + d.older.new_date + '）\n'
+            + '目前使用中：' + (d.older.latest_file || '') + '（資料日期 ' + d.older.latest_date + '）\n\n'
+            + '按「確定」＝用這份舊檔取代目前資料（之後可在「匯入批次管理」刪掉這批回復）；按「取消」＝不匯入。');
+          if (yes) payload.confirm_older = true;
+        }
+        if (yes && d.sheets_missing && d.sheets_missing.length) {
+          yes = window.confirm('上一批有的工作表這次不見了：\n\n' + d.sheets_missing.map(function (m, i) {
+            return (i + 1) + '. ' + m.sheet + '（上一批 ' + m.prev_rows + ' 筆，這次' + m.status + '）'; }).join('\n')
+            + '\n\n確定要匯入嗎？（匯入後這些表的弱點會從目前資料消失）');
+          if (yes) payload.confirm_missing_sheets = true;
+        }
+        if (!yes) { await backToServer('沒有匯入'); return; }
+        payload.expected_latest_batch_id = (d.latest_batch_id == null) ? null : d.latest_batch_id;
+        rp = await post();
+      }
       if (rp.ok && global.UI && global.UI.toast) {
         var b = await rp.json();
         showDataFile(file.name);   // 上傳新檔→右上角版本即時更新
         global.UI.toast('已存到伺服器（' + b.row_count + ' 筆）', 'success');
+        try { localStorage.removeItem('vulnDashboard.v2'); } catch (e) {}   // 以伺服器為準，不留本機副本（見 loadFromServer）
         // 匯入完把開著的週報／承辦頁重抓一次（2026-10-12：匯入後頁籤還掛著舊數字 106/53/69、分解表已是新的 227，新舊混在一起）
         _lastCompare = null;
         refreshGov();
+        // 畫面改用伺服器剛存好的這一批（含系統上改過的負責人等），之後自檢才是同一批對同一批
+        var reloaded = false;
+        try { reloaded = await loadFromServer(); } catch (e) { reloaded = false; }
+        if (b.report) openImportReport({ batch_id: b.batch_id, source_file: file.name, report: b.report }, true);
+        if (reloaded) postLoadChecks();
+        else showConsistencyBanner([], [], null, 'unverified');
       } else if ((rp.status === 401 || rp.status === 403) && global.UI && global.UI.toast) {
         // 關掉免登入後，要先登入(承辦/管理員)才能把資料存進伺服器
         global.UI.toast('本機已顯示，但未存到伺服器：請先登入（承辦／管理員）再匯入', 'error');
+        showDataFile('⚠ 本機檔（未存入伺服器）：' + file.name);
+      } else if (!rp.ok && global.UI && global.UI.toast) {
+        global.UI.toast('未存到伺服器（' + rp.status + '），畫面是本機檔：' + file.name, 'error');
+        showDataFile('⚠ 本機檔（未存入伺服器）：' + file.name);
       }
-    } catch (e) { /* 存伺服器失敗不影響本機渲染 */ }
+    } catch (e) {
+      // 網路失敗：畫面是本機檔、伺服器沒有存到 → 講清楚，並嘗試回到伺服器資料（GPT 檢核 #7）
+      await backToServer('未存到伺服器（網路錯誤）');
+    }
+  }
+  // 沒匯入成功 → 畫面回到伺服器資料；只有真的重載成功才說「已回復」，失敗就明講畫面仍是本機檔
+  async function backToServer(why) {
+    var ok = false;
+    try { ok = await loadFromServer(); } catch (e) { ok = false; }
+    if (ok) {
+      UI.toast(why + '；畫面已回到伺服器目前的資料（' + ((_meta && _meta.source_file) || '') + '）', 'info');
+      postLoadChecks();
+    } else {
+      UI.toast(why + '；而且伺服器資料重新載入失敗，畫面仍是本機檔，請重新整理頁面', 'error');
+      showDataFile('⚠ 本機檔（未存入伺服器）');
+    }
+  }
+
+  // ===== V2.110 匯入檢核報告（匯入後自動跳出；其他功能／匯入批次管理可重開）=====
+  // 頁籤：摘要（每個數字可點進明細）＋各類明細；表格可排序、每列有固定項次
+  function openImportReport(data, justImported) {
+    var rep = (data && data.report) || {};
+    var box = U.el('div', { style: 'text-align:left' });
+    var head = (justImported ? '剛匯入：' : '') + (data.source_file || rep.source_file || '') +
+      (rep.data_date ? '（資料日期 ' + rep.data_date + '）' : '') + '　批次 #' + (data.batch_id || rep.batch_id || '');
+    box.appendChild(U.el('div', { class: 'scope-info', style: 'margin:0 0 10px;text-align:left' }, [U.el('span', { text: head })]));
+    if (rep.error) { box.appendChild(U.el('p', { text: rep.error, style: 'color:#c0392b' })); UI.openModal('匯入檢核報告', box, { wide: true }); return; }
+    var c = rep.counts || {};
+    var sheetIssues = (rep.sheets_missing || []).length + (rep.columns_gone || []).length;
+    var tabs = [];
+    function tbl(host, cols, rows, prefix) {
+      if (!rows || !rows.length) { host.appendChild(U.el('p', { class: 'empty-hint', text: '沒有。' })); return; }
+      var t = U.el('table', { class: 'tracking-table' });
+      t.appendChild(U.el('thead', {}, [U.el('tr', {}, [U.el('th', { text: '項次' })].concat(cols.map(function (cl) { return U.el('th', { text: cl[1] }); })))]));
+      var tb = U.el('tbody');
+      rows.forEach(function (r, i) {
+        tb.appendChild(U.el('tr', {}, [U.el('td', { text: prefix + (i + 1) })].concat(cols.map(function (cl) {
+          var v = typeof cl[0] === 'function' ? cl[0](r) : r[cl[0]];
+          return U.el('td', { text: v == null ? '' : String(v), style: 'white-space:pre-wrap;max-width:420px' });
+        }))));
+      });
+      t.appendChild(tb);
+      var wrap = U.el('div', { style: 'overflow:auto;max-height:62vh' }, [t]);
+      host.appendChild(wrap); makeSortable(t);
+    }
+    function trunc(host, k) {
+      if (rep.truncated && rep.truncated[k]) host.appendChild(U.el('p', { class: 'empty-hint', text: '（筆數太多，只列前面一部分；上面的計數是全部）' }));
+    }
+    var whoCols = [['sheet', '工作表'], ['row', 'Excel 列'], ['host', '主機／資產'], ['name', '弱點'], ['owner', '負責人']];
+    var T = {
+      bad: { label: '日期讀不到（' + (c.bad_dates || 0) + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '期限欄有寫東西、但讀不出任何日期（例如「待確認」、2025/2/31）。這些列的到期日可能被當成沒有或用了別欄。只檢查未結案的列。' }));
+        tbl(h, whoCols.concat([['column', '欄位'], ['raw', '格子內容']]), rep.bad_dates, 'D'); trunc(h, 'bad_dates'); } },
+      nodue: { label: '缺期限（' + (c.no_due || 0) + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '未結案、但沒有任何可用的到期日：不會算逾期，也不會被催。請跟資安確認期限。' }));
+        tbl(h, whoCols.concat([['department', '部門'], ['raw', '期限格']]), rep.no_due, 'N'); trunc(h, 'no_due'); } },
+      apply: { label: '已申請但沒日期（' + (c.apply_no_date || 0) + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '備註或單號欄顯示已申請例外／展延，卻找不到那個日期 → 系統只能退回用較早的期限判斷。' }));
+        tbl(h, whoCols.concat([['kind', '申請'], ['basis', '依據'], ['remark', '備註']]), rep.apply_no_date, 'A'); trunc(h, 'apply_no_date'); } },
+      sheet: { label: '工作表／欄位（' + sheetIssues + '）', render: function (h) {
+        h.appendChild(U.el('h4', { text: '上一批有、這次不見或 0 筆的工作表' }));
+        tbl(h, [['sheet', '工作表'], ['prev_rows', '上一批筆數'], ['now_rows', '這次筆數'], ['status', '狀況']], rep.sheets_missing, 'S');
+        h.appendChild(U.el('h4', { text: '這次新出現的工作表' }));
+        tbl(h, [['sheet', '工作表'], ['now_rows', '這次筆數']], rep.sheets_new, 'W');
+        h.appendChild(U.el('h4', { text: '不見的欄位（資安改格式時最常出事）' }));
+        tbl(h, [['sheet', '工作表'], [function (r) { return (r.columns || []).join('、'); }, '不見的欄']], rep.columns_gone, 'C');
+        h.appendChild(U.el('h4', { text: '新出現的欄位' }));
+        tbl(h, [['sheet', '工作表'], [function (r) { return (r.columns || []).join('、'); }, '新欄']], rep.columns_new, 'E'); } },
+      gone: { label: '消失的項目（' + (c.disappeared || 0) + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '上一批還沒結案、這一批整筆不在了（不是變成已結案）。可能真的移除了，也可能是資安漏貼或改了識別欄，請確認。' }));
+        var bs = rep.disappeared_by_sheet || {};
+        var sumRows = Object.keys(bs).map(function (k) { return { sheet: k, n: bs[k] }; });
+        if (sumRows.length) tbl(h, [['sheet', '工作表'], ['n', '消失筆數']], sumRows, 'G');
+        tbl(h, [['sheet', '工作表'], ['host', '主機／資產'], ['name', '弱點'], ['owner', '負責人'], ['department', '部門'], ['effective_due', '上一批到期日'], ['stage', '上一批階段']], rep.disappeared, 'X');
+        trunc(h, 'disappeared'); } },
+      warn: { label: '解析警告（' + (c.parse_warnings || 0) + '）', render: function (h) {
+        tbl(h, [['sheet', '工作表'], ['text', '警告']], rep.parse_warnings, 'P'); } },
+    };
+    var order = ['bad', 'nodue', 'apply', 'sheet', 'gone', 'warn'];
+    tabs.push({ label: '摘要', render: function (h) {
+      var notes = [];
+      if (rep.older_file) notes.push('⚠ 這批是用「舊檔」覆蓋的（資料日期 ' + rep.older_file.new_date + '，比原本的 ' + rep.older_file.latest_date + ' 舊），已由匯入者確認。');
+      if (rep.sheets_missing_confirmed) notes.push('⚠ 上一批有的工作表這次不見或 0 筆，匯入者已確認仍要匯入（見「工作表／欄位」）。');
+      if (rep.same_content_as_prev) notes.push('這份內容跟上一批完全相同（可能重複匯入同一份檔），數字不會變。');
+      if (rep.client_checked === false) notes.push('匯入的瀏覽器是舊版程式，沒有做「日期讀不到／已申請沒日期」檢查（請 Ctrl+F5 後再匯入一次可補）。');
+      if (rep.rules_version && rep.server_rules_version && rep.rules_version !== rep.server_rules_version) notes.push('匯入時瀏覽器規則 ' + rep.rules_version + '、伺服器 ' + rep.server_rules_version + '，管理者開頁時會自動依新規則重算。');
+      (rep.recompute || []).forEach(function (x) { notes.push('已依新規則重算：' + (x.at || '').replace('T', ' ') + '　' + (x.from || '(未記錄)') + ' → ' + x.to + '，更新 ' + x.updated + ' 筆'); });
+      notes.forEach(function (n) { h.appendChild(U.el('p', { text: n, style: 'margin:4px 0;color:' + (n.charAt(0) === '⚠' ? '#c0392b' : '#333') })); });
+      var cs = U.el('div', { class: 'metric-cards', style: 'margin-top:8px' });
+      [['bad', c.bad_dates], ['nodue', c.no_due], ['apply', c.apply_no_date], ['sheet', sheetIssues], ['gone', c.disappeared], ['warn', c.parse_warnings]].forEach(function (p, i) {
+        var lab = T[p[0]].label.replace(/（\d+）$/, '');
+        cs.appendChild(card(String(p[1] || 0), (i + 1) + '. ' + lab, true, function () { selectTab(order.indexOf(p[0]) + 1); }));
+      });
+      h.appendChild(cs);
+      var total = (c.bad_dates || 0) + (c.no_due || 0) + (c.apply_no_date || 0) + sheetIssues + (c.disappeared || 0) + (c.parse_warnings || 0);
+      h.appendChild(U.el('p', { class: 'empty-hint', style: 'margin-top:10px', text: total
+        ? '以上不會擋匯入，資料已經存進去了；有數字的請點進去看是哪幾筆，必要時跟資安確認。'
+        : '沒有發現問題。共 ' + (rep.row_count || 0) + ' 筆。' }));
+    } });
+    order.forEach(function (k) { tabs.push(T[k]); });
+    var host = U.el('div');
+    box.appendChild(host);
+    var selectTab = function (i) { var bs = host.querySelectorAll('.subtab-btn'); if (bs[i]) bs[i].click(); };
+    renderTabs(host, tabs, null);
+    UI.openModal('匯入檢核報告', box, { wide: true, stack: !justImported });
+  }
+  async function openLatestImportReport(batchId) {
+    try {
+      var d = await jget('/api/import-report' + (batchId ? '?batch_id=' + batchId : ''));
+      if (!d.report) { UI.toast('這批沒有檢核報告（V2.110 以前匯入的）', 'info'); return; }
+      openImportReport(d, false);
+    } catch (e) { UI.toast('讀取匯入檢核報告失敗', 'error'); }
   }
 
   function wirePersist() {
@@ -3047,6 +3389,7 @@
     // ③ 資料管理（Super Admin）
     var cData = card('資料管理（Super Admin）');
     item(cData, '上傳新的彙總表', '重新選擇弱點彙總 Excel', trigger('reload-btn'));
+    item(cData, '匯入檢核報告', '最近一次匯入：日期讀不到／缺期限／工作表或欄位不見／消失的項目', function () { openLatestImportReport(null); });
     item(cData, '清除暫存資料', '清掉本機暫存', trigger('clear-btn'));
     item(cData, '功能開關', '前端功能的開關', trigger('features-btn'));
     item(cData, '承辦狀態備份／還原', '處理進度／預計完成日／備註 匯出成檔，或從檔案匯回', openCaseBackup);
@@ -3309,6 +3652,9 @@
         _lastCompare = cp;   // 列印週報時帶這份
         body.innerHTML = '';
         if (!cp.has_prev) { body.appendChild(U.el('p', { class: 'empty-hint', text: cp.reason || '無法比較' })); return; }
+        // 兩批判斷規則版本不同（就地重算後）：差額可能含規則變更的影響（GPT 檢核 #8）
+        if (cp.rules_note) body.appendChild(U.el('div', { text: '⚠ ' + cp.rules_note,
+          style: 'margin:0 0 8px;padding:6px 10px;background:#fff6e5;border:1px solid #f0c36d;border-radius:6px;color:#7a4a00;font-size:13.5px' }));
         // 選「跟哪一次比」
         var sel = U.el('select', { style: 'padding:3px 8px;border:1px solid #cdd5dd;border-radius:6px;font-size:13.5px' });
         (cp.batches || []).filter(function (b) { return !b.is_latest; }).forEach(function (b) {
@@ -3386,9 +3732,16 @@
       box.innerHTML = '';
       box.appendChild(U.el('p', { class: 'empty-hint', text: '匯錯檔可以刪掉那一批：連同它造成的變化紀錄一起刪；刪的是最新批，就回到前一批。刪之前伺服器會自動備份資料庫。承辦填的進度、備註不受影響。' }));
       var t = U.el('table', { class: 'tracking-table' });
-      t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['匯入時間', '檔名', '列數', '', ''].map(function (h) { return U.el('th', { text: h }); }))]));
+      t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '匯入時間', '檔名', '列數', '', '檢核', ''].map(function (h) { return U.el('th', { text: h }); }))]));
       var tb = U.el('tbody');
-      bs.forEach(function (b) {
+      bs.forEach(function (b, bi) {
+        // V2.110 匯入檢核報告：有報告的批次可點開
+        // 報告產生失敗／沒有報告都不能顯示成「無問題」（GPT 檢核 #5）
+        var rlab = !b.has_report ? '—' : b.report_error ? '檢核報告（產生失敗）'
+          : (b.report_issues === 0 ? '檢核報告（無問題）' : b.report_issues ? '檢核報告（' + b.report_issues + '）' : '檢核報告');
+        var rpt = U.el('button', { class: 'btn btn-sm', text: rlab, style: b.report_error ? 'color:#c0392b' : '' });
+        if (!b.has_report) rpt.disabled = true;
+        rpt.addEventListener('click', function () { openLatestImportReport(b.id); });
         var del = U.el('button', { class: 'btn btn-sm', text: '刪除這批', style: 'color:#c0392b' });
         if (bs.length < 2) del.disabled = true;
         del.addEventListener('click', async function () {
@@ -3400,11 +3753,11 @@
           UI.toast('已刪除；資料庫備份在 ' + (j.db_backup || '（無）'), 'success');
           UI.closeModal(); if (onDone) onDone();
         });
-        tb.appendChild(U.el('tr', {}, [U.el('td', { text: (b.imported_at || '').replace('T', ' ') }), U.el('td', { text: b.source_file || '' }),
+        tb.appendChild(U.el('tr', {}, [U.el('td', { text: 'B' + (bi + 1) }), U.el('td', { text: (b.imported_at || '').replace('T', ' ') }), U.el('td', { text: b.source_file || '' }),
           U.el('td', { text: String(b.row_count) }), U.el('td', { text: b.is_latest ? '目前使用中' : '', style: 'color:#1a7f4b;font-weight:700' }),
-          U.el('td', {}, [del])]));
+          U.el('td', {}, [rpt]), U.el('td', {}, [del])]));
       });
-      t.appendChild(tb); box.appendChild(t);
+      t.appendChild(tb); box.appendChild(t); makeSortable(t);
     }).catch(function () { box.textContent = '讀取失敗'; });
   }
 
@@ -4071,6 +4424,7 @@
     loadFromServer().then(function (ok) {   // 有伺服器資料就自動載入
       if (!ok && up) up.classList.remove('hidden');   // 沒資料→回到上傳畫面
       dropBoot();
+      if (ok) setTimeout(postLoadChecks, 300);   // V2.110：規則版本重算＋數字一致性自檢（不擋開頁）
     }).catch(function () { if (up) up.classList.remove('hidden'); dropBoot(); });
   }
 

@@ -280,7 +280,13 @@ def batches_info(session: Session) -> list[dict]:
     out = []
     for b in reversed(_batches(session)):
         out.append({"id": b.id, "imported_at": b.imported_at.isoformat(timespec="minutes") if b.imported_at else None,
-                    "source_file": b.source_file, "row_count": b.row_count, "is_latest": bool(b.is_latest)})
+                    "source_file": b.source_file, "row_count": b.row_count, "is_latest": bool(b.is_latest),
+                    # V2.110：規則版本＋匯入檢核報告的問題數（批次管理可點開報告）
+                    "rules_version": getattr(b, "rules_version", None),
+                    "report_issues": ((b.import_report or {}).get("issues") if isinstance(b.import_report, dict) else None),
+                    "has_report": isinstance(getattr(b, "import_report", None), dict),
+                    # 報告產生失敗（有 error）≠ 無問題：批次清單要標「產生失敗」
+                    "report_error": bool(isinstance(b.import_report, dict) and b.import_report.get("error"))})
     return out
 
 
@@ -401,6 +407,9 @@ def compare(session: Session, prev_id: Optional[int] = None, department: Optiona
         prev={"id": prev.id, "imported_at": prev.imported_at.isoformat(timespec="minutes") if prev.imported_at else None,
               "source_file": prev.source_file, "asof": ctx["prev_asof_dt"].isoformat(timespec="minutes") if ctx["prev_asof_dt"] else None},
         progress_recorded=ctx["p_prog"] is not None,
+        # 兩批的判斷規則版本不同（V2.110 就地重算後）：差額可能含規則變更的影響，畫面頂端要註明
+        rules_note=(f"本批已套用新判斷規則（版本 {cur.rules_version}），與上一批的差額可能包含規則變更的影響"
+                    if cur.rules_version and cur.rules_version != prev.rules_version else None),
         metrics=metrics, events=events,
         equation={"prev_open": pu, "cur_open": cu, "calc": calc, "ok": calc == cu,
                   "text": f"{pu} − 結案{len(ev['closed'])} − 資安已確認{len(ev['sec_confirmed'])} − 消失{len(ev['gone'])} − 移出{len(ev['moved_out'])} ＋ 新出現{len(ev['new'])} ＋ 移入{len(ev['moved_in'])} ＋ 重開{len(ev['reopened'])} ＝ {calc}"},

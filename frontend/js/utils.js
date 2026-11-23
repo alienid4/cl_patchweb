@@ -122,7 +122,7 @@
       if (k.indexOf(word) >= 0 && k.indexOf('單號') >= 0) {
         var v = row[ks[i]];
         var s = (v === null || v === undefined) ? '' : String(v).trim();
-        if (!TICKET_BLANK[s.toLowerCase()]) return true;
+        if (!Object.prototype.hasOwnProperty.call(TICKET_BLANK, s.toLowerCase())) return true;   // 不吃到 'constructor' 之類原型屬性
       }
     }
     return false;

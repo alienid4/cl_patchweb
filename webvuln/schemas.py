@@ -26,6 +26,7 @@ class FindingIn(BaseModel):
     close_date: Optional[str] = None
     remark: Optional[str] = None
     raw: Optional[dict] = None                   # 整列原始資料（原欄名→原值），供原封匯出
+    row_no: Optional[int] = None                 # Excel 列號（只給匯入檢核報告用，不入庫；V2.110）
 
 
 class ImportIn(BaseModel):
@@ -34,9 +35,35 @@ class ImportIn(BaseModel):
     findings: list[FindingIn] = []
     # 每張來源表的欄位順序：sheet_key -> [原欄名,...]（供原封匯出 1:1）
     sheet_columns: dict[str, list[str]] = {}
+    # V2.110 匯入檢核：前端解析時用的規則版本（sheets.js MultiSheet.RULES_VERSION；舊版前端不帶＝None）
+    rules_version: Optional[str] = None
+    # 前端才知道的檢核（日期格讀不到、已申請卻找不到日期、解析警告），見 sheets.js checkImport
+    client_checks: Optional[dict] = None
+    # 新檔資料日期比目前最新一批舊時，要使用者明確確認才覆蓋（否則 409）
+    confirm_older: bool = False
+    # 上一批有資料的編號工作表這次不見／0 筆，要明確確認才匯入（否則 409）
+    confirm_missing_sheets: bool = False
+    # 確認綁定狀態：使用者按確認時看到的「目前最新一批」id（來自 409 回應）；匯入那一刻不是它 → 再 409
+    expected_latest_batch_id: Optional[int] = None
 
 
 class ImportResult(BaseModel):
     batch_id: int
     row_count: int
     is_latest: bool
+    report: Optional[dict] = None                # 匯入檢核報告（同存在批次上）
+
+
+class RecomputeItem(BaseModel):
+    id: int
+    remediation_due: Optional[str] = None
+    first_extension_due: Optional[str] = None
+    exception_due: Optional[str] = None
+    close_status: Optional[str] = None
+    remark: Optional[str] = None
+
+
+class RecomputeIn(BaseModel):
+    batch_id: int
+    rules_version: str                           # 前端算的規則版本，必須等於伺服器的 RULES_VERSION
+    items: list[RecomputeItem] = []

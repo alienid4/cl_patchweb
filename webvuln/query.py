@@ -684,6 +684,8 @@ def _drop_heavy_columns(columns: list, rows: list) -> tuple[list, list, list]:
         k = _nk(c)
         if any(k == p or k.startswith(p) for p in _PROTECT_NK):
             continue
+        if "單號" in str(c):   # 例外單號／展延單號＝已申請的依據（V2.108），再長也要送，不然前端判定會跟後端不一樣
+            continue
         vals = [r.get(c) for r in rows if r.get(c) not in (None, "")]
         if vals and sum(len(str(v)) for v in vals) / len(vals) > HEAVY_AVG_CHARS:
             heavy.append(c)
@@ -852,7 +854,7 @@ def snapshot(session: Session, light: bool = False) -> dict:
         if light:
             cols, rows, dropped = _drop_heavy_columns(cols, rows)
         sheets.append({"name": k, "columns": cols, "rows": rows, "omitted": dropped})
-    return {"source_file": b.source_file,
+    return {"source_file": b.source_file, "batch_id": b.id,   # batch_id：一致性自檢比對同一批用（V2.110）
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "light": light, "sheets": sheets}
 
@@ -1122,6 +1124,27 @@ def close_stats(session: Session, department: Optional[str] = None,
     }
 
 
+def _fnv(s: str) -> int:
+    """FNV-1a 32 位元，以 UTF-16 碼位計（跟前端 sheets.js fnv 一樣）。"""
+    h = 0x811C9DC5
+    b = s.encode("utf-16-le")
+    for i in range(0, len(b), 2):
+        h ^= b[i] | (b[i + 1] << 8)
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def row_sig(rows) -> int:
+    """一致性自檢的逐筆指紋（V2.110，裁判 2026-11-23）：每筆 工作表(前31字)|主機|弱點|負責人|到期日 → FNV-1a，
+    全部相加取 2^32 餘數（與順序無關、重複列各算一次）。筆數、加總都一樣但兩列到期日對調時也會不同。"""
+    t = 0
+    for f in rows:
+        key = "\u0001".join([(f.sheet_key or "")[:31], f.host or "", f.name or "", f.owner or "",
+                             f.effective_due.isoformat() if f.effective_due else ""])
+        t = (t + _fnv(key)) % 4294967296
+    return t
+
+
 def weekly_report(session: Session, department: Optional[str] = None,
                   owner: Optional[str] = None, today: Optional[dt.date] = None) -> dict:
     """主管週報：一份快照回答『要申請的有幾支、申請了沒、預計何時完成、落後多少』。
@@ -1337,6 +1360,10 @@ def weekly_report(session: Session, department: Optional[str] = None,
         "high_risk": sum(1 for f in open_ if f.severity in HIGH_RISK),
         "high_risk_overdue": sum(1 for f in overdue if f.severity in HIGH_RISK),  # 主管最在意:高風險且逾期
         "soon": sum(1 for f in open_ if f.effective_due and 0 <= (f.effective_due - today).days <= SOON_DAYS),
+        # 一致性自檢用（V2.110）：未結各筆「距到期天數」加總。筆數剛好相同、但到期日不同（A 變不逾期、B 變逾期）也抓得到
+        "due_days_sum": sum((f.effective_due - today).days for f in open_ if f.effective_due),
+        "batch_id": _b.id if _b else None,   # 一致性自檢：同一批才比（V2.110）
+        "row_sig": row_sig(open_),           # 逐筆到期日指紋（兩列到期日對調也抓得到；前端 sheets.js rowSig 同算法）
         "high_risk_only": sum(1 for f in open_ if _is_high_only(f, today)),   # 與總覽「高風險未結」同口徑
         "change": change,                          # 本週變化(週對週):prev/now/delta/new/resolved
 
