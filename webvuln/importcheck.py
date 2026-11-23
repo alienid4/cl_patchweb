@@ -65,6 +65,28 @@ def older_conflict(session: Session, source_file: Optional[str]) -> Optional[dic
             "latest_imported_at": cur.imported_at.isoformat(timespec="minutes") if cur.imported_at else None}
 
 
+def missing_sheets_conflict(session: Session, findings, sheet_columns: Optional[dict]) -> Optional[list]:
+    """上一批（目前最新）有資料的編號工作表，這次整張不見或 0 筆 → 回清單；否則 None。
+    跟舊檔防呆一樣要使用者明確確認（GPT 檢核：整張表漏貼是最大的掉球風險）。"""
+    cur = _latest(session)
+    if cur is None:
+        return None
+    from sqlalchemy import func
+    prev_cnt = dict(session.execute(select(Finding.sheet_key, func.count(Finding.id))
+                                    .where(Finding.batch_id == cur.id).group_by(Finding.sheet_key)).all())
+    new_cnt = Counter(getattr(f, "sheet_key", None) for f in findings)
+    cols = set((sheet_columns or {}).keys())
+    out = [{"sheet": k, "prev_rows": n, "now_rows": 0,
+            "status": "這次 0 筆" if k in cols else "整張不見（可能改名）"}
+           for k, n in sorted(prev_cnt.items(), key=lambda x: x[0] or "")
+           if _numbered(k) and n > 0 and new_cnt.get(k, 0) == 0]
+    return out or None
+
+
+class LatestChanged(Exception):
+    """使用者確認時看到的「目前最新一批」已經不是最新（有人剛匯入／刪批）→ 確認作廢，要重來。"""
+
+
 def content_sig(findings) -> str:
     """整批內容指紋（工作表＋原始列，依序）：跟上一批一樣＝重匯同一份檔（只提醒，不擋）。"""
     h = hashlib.sha1()
@@ -94,7 +116,8 @@ def _numbered(k: Optional[str]) -> bool:
 
 def build_report(session: Session, batch: ImportBatch, prev: Optional[ImportBatch],
                  row_no: dict, sheet_columns: dict, client_checks: Optional[dict],
-                 rules_version: Optional[str], older: Optional[dict] = None) -> dict:
+                 rules_version: Optional[str], older: Optional[dict] = None,
+                 sheets_missing_confirmed: Optional[list] = None) -> dict:
     """匯入檢核報告。row_no＝{finding id: Excel 列號}（前端帶來的，沒有就 None）。"""
     cc = client_checks or {}
     new_fs = session.execute(select(Finding).where(Finding.batch_id == batch.id)
@@ -186,6 +209,7 @@ def build_report(session: Session, batch: ImportBatch, prev: Optional[ImportBatc
         "rules_version": rules_version, "server_rules_version": logic.RULES_VERSION,
         "client_checked": client_checks is not None,
         "older_file": older,                      # 有值＝用舊檔覆蓋、使用者已確認
+        "sheets_missing_confirmed": bool(sheets_missing_confirmed),   # 工作表不見、使用者已確認
         "content_sig": sig, "same_content_as_prev": same_content,
         "row_count": len(new_fs),
         "counts": counts,
@@ -252,9 +276,21 @@ def recompute_source(session: Session) -> dict:
 _FIELDS = ("remediation_due", "first_extension_due", "exception_due", "effective_due", "stage", "close_status")
 
 
-def recompute(session: Session, batch_id: int, client_rules: str, items: list) -> dict:
-    """用前端重算的日期就地更新最新一批（不新增批次）。冪等：批次已是目前規則版本就什麼都不做。
-    先做條件式 UPDATE 搶「標成新版本」：搶不到（別人剛做完）＝already；SQLite 寫入互斥，兩個人同時按也只會做一次。"""
+class RecomputeInvalid(ValueError):
+    """前端送來的重算清單跟最新一批對不起來（缺、多、重複、空）→ 400，帶各項計數。"""
+    def __init__(self, msg: str, counts: dict):
+        super().__init__(msg)
+        self.counts = counts
+
+
+def recompute(session: Session, batch_id: int, client_rules: str, items: list,
+              username: Optional[str] = None, ip: Optional[str] = None) -> dict:
+    """用前端重算的日期就地更新最新一批（不新增批次）。
+    - 已是目前規則版本 → already（什麼都不做）；批次不是最新 → LookupError（409）。
+    - items 必須剛好涵蓋這批全部 finding id（不缺、不多、不重複、不可空）→ 否則 RecomputeInvalid（400）。
+    - 條件式 UPDATE（id＋is_latest＋版本不同）搶「標成新版本」，搶不到再分辨是別人做完了還是換批了。
+    - finding 更新＋版本戳記＋稽核紀錄同一個交易、一次 commit。"""
+    from .models import AuditLog
     if client_rules != logic.RULES_VERSION:
         raise ValueError(f"瀏覽器的規則版本（{client_rules}）跟伺服器（{logic.RULES_VERSION}）不同，請按 Ctrl+F5 重新整理後再開")
     cur = _latest(session)
@@ -263,25 +299,32 @@ def recompute(session: Session, batch_id: int, client_rules: str, items: list) -
     old_rv = cur.rules_version
     if old_rv == logic.RULES_VERSION:
         return {"already": True, "batch_id": cur.id, "rules_version": old_rv, "updated": 0}
+    fs = session.execute(select(Finding).where(Finding.batch_id == cur.id)).scalars().all()
+    want = {f.id for f in fs}
+    got_ids = [it.id for it in items]
+    dup = [k for k, n in Counter(got_ids).items() if n > 1]
+    got = set(got_ids)
+    counts = {"expected": len(want), "got": len(got_ids), "missing": len(want - got),
+              "extra": len(got - want), "duplicate": len(dup)}
+    if not items or counts["missing"] or counts["extra"] or dup:
+        raise RecomputeInvalid("重算清單跟目前資料對不起來（缺／多／重複／空），沒有寫入任何東西", counts)
     res = session.execute(update(ImportBatch).where(
-        ImportBatch.id == cur.id,
+        ImportBatch.id == cur.id, ImportBatch.is_latest.is_(True),
         (ImportBatch.rules_version.is_(None)) | (ImportBatch.rules_version != logic.RULES_VERSION)
     ).values(rules_version=logic.RULES_VERSION))
     if res.rowcount == 0:
         session.rollback()
-        return {"already": True, "batch_id": cur.id, "rules_version": logic.RULES_VERSION, "updated": 0}
+        now = session.get(ImportBatch, batch_id)
+        if now is None or not now.is_latest:
+            raise LookupError("資料已換批（有人剛匯入或刪批），請重新整理")
+        return {"already": True, "batch_id": cur.id, "rules_version": now.rules_version, "updated": 0}
     by_id = {it.id: it for it in items}
     changed = Counter()
     samples = []
     n_upd = 0
-    missing = 0
     close_changed = False
-    fs = session.execute(select(Finding).where(Finding.batch_id == cur.id)).scalars().all()
     for f in fs:
-        it = by_id.get(f.id)
-        if it is None:
-            missing += 1
-            continue
+        it = by_id[f.id]
         remark = it.remark if it.remark is not None else f.remark
         rem = logic.parse_iso_date(it.remediation_due)
         fext = logic.parse_iso_date(it.first_extension_due)
@@ -305,15 +348,17 @@ def recompute(session: Session, batch_id: int, client_rules: str, items: list) -
         for k in diff:
             setattr(f, k, new[k])
     entry = {"at": dt.datetime.now().isoformat(timespec="seconds"), "from": old_rv, "to": logic.RULES_VERSION,
-             "updated": n_upd, "fields": dict(changed), "missing": missing}
+             "updated": n_upd, "fields": dict(changed)}
     rep = dict(cur.import_report) if isinstance(cur.import_report, dict) else {}
     rep["recompute"] = (list(rep.get("recompute") or []) + [entry])[-20:]
     cur.import_report = rep
-    session.commit()
-    if close_changed:   # 結案狀態變了 → 承辦疊加層的 source_closed 跟著對（負責人改寫再套一次）
+    session.add(AuditLog(username=username, action="recompute_rules", target=f"batch:{cur.id}", ip=ip,
+                         detail=f"規則 {old_rv or '(未記錄)'} → {logic.RULES_VERSION}；更新 {n_upd}/{len(fs)} 筆 {dict(changed)}"))
+    session.commit()   # finding＋版本戳記＋稽核：同一筆交易
+    if close_changed:   # 結案狀態變了 → 承辦疊加層的 source_closed 跟著對（衍生資料，另外重對）
         from . import cases
         cases.reconcile(session, cur)
         cases.apply_owner_overrides(session, cur)
         session.commit()
     return {"already": False, "batch_id": cur.id, "from": old_rv, "rules_version": logic.RULES_VERSION,
-            "updated": n_upd, "fields": dict(changed), "missing": missing, "total": len(fs), "samples": samples}
+            "updated": n_upd, "fields": dict(changed), "missing": 0, "total": len(fs), "samples": samples}

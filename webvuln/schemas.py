@@ -41,6 +41,10 @@ class ImportIn(BaseModel):
     client_checks: Optional[dict] = None
     # 新檔資料日期比目前最新一批舊時，要使用者明確確認才覆蓋（否則 409）
     confirm_older: bool = False
+    # 上一批有資料的編號工作表這次不見／0 筆，要明確確認才匯入（否則 409）
+    confirm_missing_sheets: bool = False
+    # 確認綁定狀態：使用者按確認時看到的「目前最新一批」id（來自 409 回應）；匯入那一刻不是它 → 再 409
+    expected_latest_batch_id: Optional[int] = None
 
 
 class ImportResult(BaseModel):

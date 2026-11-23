@@ -13,8 +13,15 @@ from .models import Finding, ImportBatch, SheetColumns
 from .schemas import ImportIn
 
 
-def create_batch(session: Session, data: ImportIn, older: dict | None = None) -> ImportBatch:
-    """older＝使用者已確認「用舊檔覆蓋」時的衝突內容（記進匯入檢核報告）。"""
+_UNBOUND = object()
+
+
+def create_batch(session: Session, data: ImportIn, older: dict | None = None,
+                 expected_latest=_UNBOUND, sheets_missing: list | None = None) -> ImportBatch:
+    """older＝使用者已確認「用舊檔覆蓋」時的衝突內容；sheets_missing＝已確認「工作表不見」的清單（都記進匯入檢核報告）。
+    expected_latest＝使用者確認當下看到的最新批 id（None＝當時沒有資料）：退位那一步原子地再驗一次，
+    不是同一批（有人剛匯入／刪批）→ 丟 importcheck.LatestChanged，什麼都不寫。"""
+    from .importcheck import LatestChanged
     # 變化紀錄：舊的最新版被換掉前，先把它當下的承辦進度拍下來（「上次展延送審幾筆」要用）
     from . import changes
     from .models import ImportBatch as _IB
@@ -22,8 +29,17 @@ def create_batch(session: Session, data: ImportIn, older: dict | None = None) ->
     import datetime as _dt
     old = session.execute(_sel(_IB).where(_IB.is_latest.is_(True)).order_by(_IB.id.desc())).scalars().first()
     old_asof = _dt.datetime.now()
+    if expected_latest is not _UNBOUND and (old.id if old else None) != expected_latest:
+        raise LatestChanged()
     if old is not None:
         changes.capture_progress(session, old)
+    if expected_latest is not _UNBOUND and expected_latest is not None:
+        # 條件式退位：確認的那一批此刻仍是最新才成立（同一個寫入交易內，別人插隊就 0 列）
+        res = session.execute(update(ImportBatch).where(ImportBatch.id == expected_latest,
+                                                        ImportBatch.is_latest.is_(True)).values(is_latest=False))
+        if res.rowcount != 1:
+            session.rollback()
+            raise LatestChanged()
     # 舊的最新版全部退位
     session.execute(update(ImportBatch).where(ImportBatch.is_latest.is_(True)).values(is_latest=False))
 
@@ -81,7 +97,7 @@ def create_batch(session: Session, data: ImportIn, older: dict | None = None) ->
     try:
         batch.import_report = importcheck.build_report(
             session, batch, old, {fo.id: rn for fo, rn in _rows}, data.sheet_columns, data.client_checks,
-            data.rules_version, older=older)
+            data.rules_version, older=older, sheets_missing_confirmed=sheets_missing)
     except Exception as e:  # noqa: BLE001
         session.rollback()
         batch.import_report = {"version": importcheck.REPORT_VERSION, "error": f"檢核報告產生失敗：{e!r}"}

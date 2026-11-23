@@ -157,6 +157,7 @@
         feedToApp(snapshotToFile(snap), true);   // 相容備援：舊 main.js 沒有新入口時走原路
       }
       _meta = meta; _loadedDay = _todayKey();
+      _shownBatchId = (snap.batch_id != null) ? snap.batch_id : (meta ? meta.batch_id : null);   // 畫面上是哪一批
       // V2.110（事故 c：右上角顯示舊檔 V20261111、DB 已是 V20261116）：單機版會把「這台上次手動上傳的檔」存在本機，
       // 開頁先畫它、跨午夜也拿它重算——網頁版資料一律以伺服器為準，載完伺服器就把本機那份清掉，跨日改由下面重抓伺服器。
       try { localStorage.removeItem('vulnDashboard.v2'); } catch (e) {}
@@ -165,7 +166,7 @@
   }
 
   // ── V2.110 伺服器資料為準：跨日或別人匯入了新批 → 重抓伺服器（取代單機版拿本機舊檔重算）──
-  var _meta = null, _loadedDay = null;
+  var _meta = null, _loadedDay = null, _shownBatchId = null;
   function _todayKey() { var d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); }
   var _syncBusy = false;
   async function syncWithServer() {
@@ -252,7 +253,8 @@
     if (who && who.authenticated && !who.is_super) {
       scope = who.role === 'dept_admin' ? ['dept', (who.department || '').trim()] : ['owner', (who.display_name || '').trim()];
     }
-    var c = { unresolved: 0, overdue: 0, soon: 0, due_days_sum: 0 };
+    var c = { unresolved: 0, overdue: 0, soon: 0, due_days_sum: 0, row_sig: null };
+    var openRecs = [];
     st.sheets.forEach(function (s) {
       (s.records || []).forEach(function (r) {
         if (r.closeBucket !== 'open') return;
@@ -262,33 +264,55 @@
           if (scope[0] === 'owner' && ((r.owner === '(未指定)' ? '' : r.owner) || '').trim() !== scope[1]) return;
         }
         c.unresolved++;
+        openRecs.push(r);
         if (r.daysLeft != null) c.due_days_sum += r.daysLeft;
         if (r.daysLeft != null && r.daysLeft < 0) c.overdue++;
         else if (r.daysLeft != null && r.daysLeft >= 0 && r.daysLeft <= 30) c.soon++;
       });
     });
+    if (global.MultiSheet && global.MultiSheet.rowSig) c.row_sig = global.MultiSheet.rowSig(openRecs);
     return c;
   }
   async function consistencyCheck(who, notes) {
     var rep = null;
     try { rep = await jget('/api/report'); } catch (e) {}
+    // 抓不到伺服器數字：不是「沒問題」，是「未完成驗證」（中性提示，GPT 檢核 #4）
+    if (!rep) { showConsistencyBanner([], notes || [], who, 'unverified'); return; }
+    // 兩邊不是同一批（剛有人匯入、畫面還沒換）：顯示同步中，不比、不亮紅燈；稍後自動重抓
+    if (rep.batch_id == null || _shownBatchId == null || rep.batch_id !== _shownBatchId) {
+      showConsistencyBanner([], notes || [], who, 'syncing');
+      setTimeout(syncWithServer, 2000);
+      return;
+    }
     var live = liveCounts(who);
     var diffs = [];
-    if (rep && live) {
+    if (live) {
       [['unresolved', '未結'], ['overdue', '已逾期'], ['soon', '30 天內到期']].forEach(function (k) {
         if (rep[k[0]] !== live[k[0]]) diffs.push({ key: k[0], label: k[1], server: rep[k[0]], live: live[k[0]] });
       });
-      // 筆數都一樣、但到期日不一樣（A 變不逾期、B 變逾期剛好抵銷）：比各筆距到期天數加總（舊伺服器沒這欄就不比）
+      // 筆數都一樣、但到期日不一樣（A 變不逾期、B 變逾期剛好抵銷）：比各筆距到期天數加總
       if (!diffs.length && rep.due_days_sum != null && rep.due_days_sum !== live.due_days_sum) {
         diffs.push({ key: 'due_days_sum', label: '到期日（各筆距到期天數加總）', server: rep.due_days_sum, live: live.due_days_sum });
       }
+      // 加總也一樣、但兩列的到期日對調：逐筆指紋（裁判 2026-11-23）
+      if (!diffs.length && rep.row_sig != null && live.row_sig != null && rep.row_sig !== live.row_sig) {
+        diffs.push({ key: 'row_sig', label: '逐筆到期日指紋', server: rep.row_sig, live: live.row_sig });
+      }
     }
-    showConsistencyBanner(diffs, notes || [], who);
+    showConsistencyBanner(diffs, notes || [], who, live ? null : 'unverified');
   }
-  function showConsistencyBanner(diffs, notes, who) {
+  function showConsistencyBanner(diffs, notes, who, state) {
     var id = 'wx-consistency', old = document.getElementById(id);
     if (old && old.parentNode) old.parentNode.removeChild(old);
-    if (!diffs.length && !notes.length) return;
+    if (!diffs.length && !notes.length && !state) return;
+    if (!diffs.length && !notes.length) {   // 中性提示：同步中／未完成驗證（灰色，不是紅燈）
+      var nb = U.el('div', { id: id, style: 'background:#eef1f4;color:#44515c;padding:6px 16px;font-size:13.5px;border-bottom:1px solid #d5dbe0' },
+        [U.el('span', { text: state === 'syncing' ? '⟳ 數字自檢：同步中（伺服器剛換了資料，畫面重新載入後再比）'
+          : '數字自檢：未完成驗證（暫時抓不到伺服器數字，稍後重新整理再看）' })]);
+      var h0 = document.querySelector('header') || document.body.firstElementChild;
+      if (h0 && h0.parentNode) h0.parentNode.insertBefore(nb, h0.nextSibling); else document.body.insertBefore(nb, document.body.firstChild);
+      return;
+    }
     var isAdm = !!(who && (who.is_super || who.role === 'dept_admin'));
     var bar = U.el('div', { id: id, style: 'background:#c0392b;color:#fff;padding:10px 16px;font-size:15px;font-weight:700;' +
       'display:flex;gap:14px;align-items:center;flex-wrap:wrap;position:relative;z-index:50' });
@@ -302,7 +326,7 @@
         box.appendChild(U.el('p', { text: '「伺服器」＝週報、自動寄信用的數字（匯入時算好存起來的）；「畫面」＝這台瀏覽器用目前程式即時解析同一份資料算的。兩邊應該一樣。' }));
         if (diffs.length) {
           var t = U.el('table', { class: 'tracking-table' });
-          t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '項目', '伺服器', '畫面', '差'].map(function (h) { return U.el('th', { text: h }); }))]));
+          t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '項目', '伺服器', '畫面', '差（指紋不適用）'].map(function (h) { return U.el('th', { text: h }); }))]));
           var tb = U.el('tbody');
           diffs.forEach(function (d, i) {
             tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: d.label }), U.el('td', { text: String(d.server) }),
@@ -345,22 +369,32 @@
         return fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       };
       var rp = await post();
-      if (rp.status === 409) {
-        // 舊檔防呆（事故 c）：檔名資料日期比目前使用中的舊 → 要明確確認才覆蓋
+      // 要明確確認的兩種狀況（舊檔覆蓋、上一批有的工作表這次不見）：確認綁定伺服器回的「目前最新一批」，
+      // 中間有人換批 → 伺服器再回 409 latest_changed，確認作廢（GPT 檢核 #1 #2）
+      for (var round = 0; rp.status === 409 && round < 3; round++) {
         var cj = await rp.json().catch(function () { return {}; });
         var d = (cj && cj.detail) || {};
-        if (d.code === 'older_file') {
-          var yes = window.confirm('要用舊檔覆蓋嗎？\n\n這份：' + (d.new_file || file.name) + '（資料日期 ' + d.new_date + '）\n'
-            + '目前使用中：' + (d.latest_file || '') + '（資料日期 ' + d.latest_date + '）\n\n'
-            + '按「確定」＝用這份舊檔取代目前資料（之後可在「匯入批次管理」刪掉這批回復）；按「取消」＝不匯入。');
-          if (!yes) {
-            UI.toast('沒有匯入；畫面已回到伺服器目前的資料（' + (d.latest_file || '') + '）', 'info');
-            if (await loadFromServer()) postLoadChecks();
-            return;
-          }
-          payload.confirm_older = true;
-          rp = await post();
+        if (d.code === 'latest_changed') {
+          await backToServer('你確認的期間目前資料剛被換過（有人匯入或刪批），這次沒有匯入，請重新匯入一次');
+          return;
         }
+        if (d.code !== 'older_file' && d.code !== 'sheets_missing') break;
+        var yes = true;
+        if (d.older) {
+          yes = window.confirm('要用舊檔覆蓋嗎？\n\n這份：' + (d.older.new_file || file.name) + '（資料日期 ' + d.older.new_date + '）\n'
+            + '目前使用中：' + (d.older.latest_file || '') + '（資料日期 ' + d.older.latest_date + '）\n\n'
+            + '按「確定」＝用這份舊檔取代目前資料（之後可在「匯入批次管理」刪掉這批回復）；按「取消」＝不匯入。');
+          if (yes) payload.confirm_older = true;
+        }
+        if (yes && d.sheets_missing && d.sheets_missing.length) {
+          yes = window.confirm('上一批有的工作表這次不見了：\n\n' + d.sheets_missing.map(function (m, i) {
+            return (i + 1) + '. ' + m.sheet + '（上一批 ' + m.prev_rows + ' 筆，這次' + m.status + '）'; }).join('\n')
+            + '\n\n確定要匯入嗎？（匯入後這些表的弱點會從目前資料消失）');
+          if (yes) payload.confirm_missing_sheets = true;
+        }
+        if (!yes) { await backToServer('沒有匯入'); return; }
+        payload.expected_latest_batch_id = (d.latest_batch_id == null) ? null : d.latest_batch_id;
+        rp = await post();
       }
       if (rp.ok && global.UI && global.UI.toast) {
         var b = await rp.json();
@@ -370,10 +404,12 @@
         // 匯入完把開著的週報／承辦頁重抓一次（2026-10-12：匯入後頁籤還掛著舊數字 106/53/69、分解表已是新的 227，新舊混在一起）
         _lastCompare = null;
         refreshGov();
+        // 畫面改用伺服器剛存好的這一批（含系統上改過的負責人等），之後自檢才是同一批對同一批
+        var reloaded = false;
+        try { reloaded = await loadFromServer(); } catch (e) { reloaded = false; }
         if (b.report) openImportReport({ batch_id: b.batch_id, source_file: file.name, report: b.report }, true);
-        // 重抓 meta（批次換了）→ 自檢數字
-        try { var mr2 = await fetch('/api/snapshot-meta', { cache: 'no-store' }); if (mr2.ok) { _meta = await mr2.json(); _loadedDay = _todayKey(); } } catch (e) {}
-        setTimeout(postLoadChecks, 1500);
+        if (reloaded) postLoadChecks();
+        else showConsistencyBanner([], [], null, 'unverified');
       } else if ((rp.status === 401 || rp.status === 403) && global.UI && global.UI.toast) {
         // 關掉免登入後，要先登入(承辦/管理員)才能把資料存進伺服器
         global.UI.toast('本機已顯示，但未存到伺服器：請先登入（承辦／管理員）再匯入', 'error');
@@ -382,7 +418,22 @@
         global.UI.toast('未存到伺服器（' + rp.status + '），畫面是本機檔：' + file.name, 'error');
         showDataFile('⚠ 本機檔（未存入伺服器）：' + file.name);
       }
-    } catch (e) { /* 存伺服器失敗不影響本機渲染 */ }
+    } catch (e) {
+      // 網路失敗：畫面是本機檔、伺服器沒有存到 → 講清楚，並嘗試回到伺服器資料（GPT 檢核 #7）
+      await backToServer('未存到伺服器（網路錯誤）');
+    }
+  }
+  // 沒匯入成功 → 畫面回到伺服器資料；只有真的重載成功才說「已回復」，失敗就明講畫面仍是本機檔
+  async function backToServer(why) {
+    var ok = false;
+    try { ok = await loadFromServer(); } catch (e) { ok = false; }
+    if (ok) {
+      UI.toast(why + '；畫面已回到伺服器目前的資料（' + ((_meta && _meta.source_file) || '') + '）', 'info');
+      postLoadChecks();
+    } else {
+      UI.toast(why + '；而且伺服器資料重新載入失敗，畫面仍是本機檔，請重新整理頁面', 'error');
+      showDataFile('⚠ 本機檔（未存入伺服器）');
+    }
   }
 
   // ===== V2.110 匯入檢核報告（匯入後自動跳出；其他功能／匯入批次管理可重開）=====
@@ -449,6 +500,7 @@
     tabs.push({ label: '摘要', render: function (h) {
       var notes = [];
       if (rep.older_file) notes.push('⚠ 這批是用「舊檔」覆蓋的（資料日期 ' + rep.older_file.new_date + '，比原本的 ' + rep.older_file.latest_date + ' 舊），已由匯入者確認。');
+      if (rep.sheets_missing_confirmed) notes.push('⚠ 上一批有的工作表這次不見或 0 筆，匯入者已確認仍要匯入（見「工作表／欄位」）。');
       if (rep.same_content_as_prev) notes.push('這份內容跟上一批完全相同（可能重複匯入同一份檔），數字不會變。');
       if (rep.client_checked === false) notes.push('匯入的瀏覽器是舊版程式，沒有做「日期讀不到／已申請沒日期」檢查（請 Ctrl+F5 後再匯入一次可補）。');
       if (rep.rules_version && rep.server_rules_version && rep.rules_version !== rep.server_rules_version) notes.push('匯入時瀏覽器規則 ' + rep.rules_version + '、伺服器 ' + rep.server_rules_version + '，管理者開頁時會自動依新規則重算。');
@@ -460,7 +512,7 @@
         cs.appendChild(card(String(p[1] || 0), (i + 1) + '. ' + lab, true, function () { selectTab(order.indexOf(p[0]) + 1); }));
       });
       h.appendChild(cs);
-      var total = (c.bad_dates || 0) + (c.no_due || 0) + (c.apply_no_date || 0) + sheetIssues + (c.disappeared || 0);
+      var total = (c.bad_dates || 0) + (c.no_due || 0) + (c.apply_no_date || 0) + sheetIssues + (c.disappeared || 0) + (c.parse_warnings || 0);
       h.appendChild(U.el('p', { class: 'empty-hint', style: 'margin-top:10px', text: total
         ? '以上不會擋匯入，資料已經存進去了；有數字的請點進去看是哪幾筆，必要時跟資安確認。'
         : '沒有發現問題。共 ' + (rep.row_count || 0) + ' 筆。' }));
@@ -3597,6 +3649,9 @@
         _lastCompare = cp;   // 列印週報時帶這份
         body.innerHTML = '';
         if (!cp.has_prev) { body.appendChild(U.el('p', { class: 'empty-hint', text: cp.reason || '無法比較' })); return; }
+        // 兩批判斷規則版本不同（就地重算後）：差額可能含規則變更的影響（GPT 檢核 #8）
+        if (cp.rules_note) body.appendChild(U.el('div', { text: '⚠ ' + cp.rules_note,
+          style: 'margin:0 0 8px;padding:6px 10px;background:#fff6e5;border:1px solid #f0c36d;border-radius:6px;color:#7a4a00;font-size:13.5px' }));
         // 選「跟哪一次比」
         var sel = U.el('select', { style: 'padding:3px 8px;border:1px solid #cdd5dd;border-radius:6px;font-size:13.5px' });
         (cp.batches || []).filter(function (b) { return !b.is_latest; }).forEach(function (b) {
@@ -3678,7 +3733,10 @@
       var tb = U.el('tbody');
       bs.forEach(function (b, bi) {
         // V2.110 匯入檢核報告：有報告的批次可點開
-        var rpt = U.el('button', { class: 'btn btn-sm', text: b.has_report ? ('檢核報告' + (b.report_issues ? '（' + b.report_issues + '）' : '（無問題）')) : '—' });
+        // 報告產生失敗／沒有報告都不能顯示成「無問題」（GPT 檢核 #5）
+        var rlab = !b.has_report ? '—' : b.report_error ? '檢核報告（產生失敗）'
+          : (b.report_issues === 0 ? '檢核報告（無問題）' : b.report_issues ? '檢核報告（' + b.report_issues + '）' : '檢核報告');
+        var rpt = U.el('button', { class: 'btn btn-sm', text: rlab, style: b.report_error ? 'color:#c0392b' : '' });
         if (!b.has_report) rpt.disabled = true;
         rpt.addEventListener('click', function () { openLatestImportReport(b.id); });
         var del = U.el('button', { class: 'btn btn-sm', text: '刪除這批', style: 'color:#c0392b' });

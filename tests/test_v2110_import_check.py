@@ -28,7 +28,7 @@ def d(n):
 
 
 def _f(sheet, pid, host, due=None, close="未結案", **kw):
-    raw = {"Plugin ID": pid, "Host": host, "修補期限": due or "", "結案狀態": close}
+    raw = {"Plugin ID": pid, "Host": host, "Name": "v" + str(pid), "負責人": "x", "修補期限": due or "", "結案狀態": close}
     raw.update(kw.pop("raw_extra", {}))
     return dict(sheet_key=sheet, plugin_id=pid, name="v" + str(pid), host=host, severity="High", department="A",
                 owner="x", remediation_due=due, close_status=close, raw=raw, **kw)
@@ -42,6 +42,17 @@ def _imp(client, name, findings, cols=None, **extra):
     body = {"source_file": name, "findings": findings, "sheet_columns": cols}
     body.update(extra)
     return client.post("/api/import", json=body)
+
+
+def _imp_confirmed(client, name, findings, cols=None, **extra):
+    """會被 409 擋（工作表不見／舊檔）的匯入：照前端流程帶確認＋409 回的最新批 id 再送一次。"""
+    r = _imp(client, name, findings, cols=cols, **extra)
+    if r.status_code != 409:
+        return r
+    det = r.json()["detail"]
+    return _imp(client, name, findings, cols=cols, confirm_older=bool(det.get("older")),
+                confirm_missing_sheets=bool(det.get("sheets_missing")),
+                expected_latest_batch_id=det["latest_batch_id"], **extra)
 
 
 # ── 1. 匯入檢核報告 ──
@@ -58,7 +69,7 @@ def test_report_contents(client):
     checks = {"bad_dates": [{"sheet": "1-系統", "row": 3, "field": "修補期限", "column": "修補期限", "raw": "待確認"}],
               "apply_no_date": [{"sheet": "1-系統", "row": 2, "kind": "例外", "basis": "例外單號欄", "remark": ""}],
               "parse_warnings": []}
-    r = _imp(client, "彙總V20261116.xlsx", b2, cols={"1-系統": ["Plugin ID", "Host", "修補期限", "結案狀態", "新欄"]},
+    r = _imp_confirmed(client, "彙總V20261116.xlsx", b2, cols={"1-系統": ["Plugin ID", "Host", "修補期限", "結案狀態", "新欄"]},
              client_checks=checks, rules_version=logic.RULES_VERSION)
     assert r.status_code == 200, r.text
     rep = r.json()["report"]
@@ -85,7 +96,7 @@ def test_report_contents(client):
 def test_disappeared_counts_whole_sheet_items(client):
     """整張表不見時，那張表上批未結的也列在消失的項目（計數照實）。"""
     _imp(client, "a.xlsx", [_f("1-系統", "1", "h1", d(3)), _f("2-IoT", "9", "i1", d(3)), _f("2-IoT", "8", "i2", d(3))])
-    rep = _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))]).json()["report"]
+    rep = _imp_confirmed(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))]).json()["report"]
     assert rep["counts"]["disappeared"] == 2 and rep["disappeared_by_sheet"] == {"2-IoT": 2}
     assert rep["sheets_missing"][0]["prev_rows"] == 2
 
@@ -96,7 +107,7 @@ def test_zero_rows_sheet_and_same_content(client):
     rep = _imp(client, "a.xlsx", fs).json()["report"]
     assert rep["same_content_as_prev"] is True and rep["counts"]["disappeared"] == 0
     # 2-IoT 欄位還在、但 0 筆
-    rep = _imp(client, "c.xlsx", fs[:1], cols={"1-系統": COLS1, "2-IoT": COLS1}).json()["report"]
+    rep = _imp_confirmed(client, "c.xlsx", fs[:1], cols={"1-系統": COLS1, "2-IoT": COLS1}).json()["report"]
     assert rep["sheets_missing"] == [{"sheet": "2-IoT", "prev_rows": 1, "now_rows": 0, "status": "這次 0 筆"}]
 
 
@@ -127,7 +138,11 @@ def test_older_file_guard(client, engine):
     # 同一天或較新、或檔名讀不出日期 → 不擋
     assert _imp(client, "彙總V20261116_重出.xlsx", [_f("1-系統", "1", "h1", d(3))]).status_code == 200
     # 明確確認 → 覆蓋，報告與稽核都記下
-    r = _imp(client, "彙總V20261111.xlsx", [_f("1-系統", "1", "h1", d(9))], confirm_older=True)
+    # 確認沒帶「當時看到的最新批」→ 不算數（確認要綁狀態）
+    assert _imp(client, "彙總V20261111.xlsx", [_f("1-系統", "1", "h1", d(9))], confirm_older=True).status_code == 409
+    latest = client.get("/api/snapshot-meta").json()["batch_id"]
+    r = _imp(client, "彙總V20261111.xlsx", [_f("1-系統", "1", "h1", d(9))], confirm_older=True,
+             expected_latest_batch_id=latest)
     assert r.status_code == 200, r.text
     assert r.json()["report"]["older_file"]["latest_date"] == "2026-11-16"
     assert client.get("/api/snapshot-meta").json()["data_date"] == "2026-11-11"
@@ -229,10 +244,13 @@ const iso = (d) => d ? d.getFullYear() + '-' + String(d.getMonth() + 1).padStart
 // sheets: [{name, columns, rows:[{col:val}]}]（跟 /api/snapshot、/api/recompute/source 同形）
 const wb = { SheetNames: [], Sheets: {} };
 input.sheets.forEach((s) => {
-  const m = [s.columns].concat(s.rows.map((r) => s.columns.map((h) => (r[h] === undefined || r[h] === null) ? '' : r[h])));
+  const cols = s.columns.slice();   // 同 json_to_sheet：列裡有、欄序沒列到的鍵補在後面
+  s.rows.forEach((r) => Object.keys(r).forEach((k) => { if (cols.indexOf(k) < 0) cols.push(k); }));
+  const m = [cols].concat(s.rows.map((r) => cols.map((h) => (r[h] === undefined || r[h] === null) ? '' : r[h])));
   wb.SheetNames.push(String(s.name).slice(0, 31)); wb.Sheets[String(s.name).slice(0, 31)] = m;
 });
 const parsed = ctx.MultiSheet.parseWorkbookWb(wb);
+const openRecs = [];
 const out = { rules: ctx.MultiSheet.RULES_VERSION, checks: ctx.MultiSheet.checkImport(parsed), recs: [],
               counts: { unresolved: 0, overdue: 0, soon: 0, due_days_sum: 0 } };
 parsed.forEach((res) => res.records.forEach((r) => {
@@ -241,11 +259,13 @@ parsed.forEach((res) => res.records.forEach((r) => {
                   fix: iso(r.fixDeadline || r.otherDue), ext: iso(r.firstExtension), exc: iso(r.exceptionApproval), realDue: iso(r.realDue) });
   if (r.closeBucket === 'open') {
     out.counts.unresolved++;
+    openRecs.push(r);
     if (r.daysLeft !== null) out.counts.due_days_sum += r.daysLeft;
     if (r.daysLeft !== null && r.daysLeft < 0) out.counts.overdue++;
     else if (r.daysLeft !== null && r.daysLeft <= 30) out.counts.soon++;
   }
 }));
+out.counts.row_sig = ctx.MultiSheet.rowSig(openRecs);
 process.stdout.write(JSON.stringify(out));
 """
 
@@ -290,7 +310,8 @@ def test_front_recompute_roundtrip_and_consistency(client, tmp_path, engine):
           _f("10-外部威脅情資", None, None, d(5), raw_extra={"資產名稱": "a3", "外部情資": "ok", "修補期限": d(5).replace("-", "/")})]
     for i, f in enumerate(fs):
         f["host"] = None
-        f["raw"].pop("Plugin ID"); f["raw"].pop("Host")
+        f["raw"].pop("Plugin ID"); f["raw"].pop("Host"); f["raw"].pop("Name")
+        f["name"] = f["raw"]["外部情資"]
     cols = {"10-外部威脅情資": ["外部情資", "資產名稱", "修補期限", "例外單號", "例外核准期限", "結案狀態"]}
     r = _imp(client, "V20261116.xlsx", fs, cols=cols)        # 舊版前端：第 1 筆讀不到期限、第 2 筆沒認單號
     bid = r.json()["batch_id"]
@@ -313,8 +334,153 @@ def test_front_recompute_roundtrip_and_consistency(client, tmp_path, engine):
     j = client.post("/api/recompute", json={"batch_id": bid, "rules_version": out["rules"], "items": items}).json()
     assert j["updated"] == 2 and j["missing"] == 0
     rep1 = client.get("/api/report").json()
-    assert {k: rep1[k] for k in ("unresolved", "overdue", "soon", "due_days_sum")} == live    # 重算後兩邊一致
+    assert {k: rep1[k] for k in ("unresolved", "overdue", "soon", "due_days_sum", "row_sig")} == live    # 重算後兩邊一致
     with sessionmaker(bind=engine)() as s:
         for x in out["recs"]:   # 後端存的到期日＝前端即時算的到期日（逐筆）
             f = s.get(Finding, x["fid"])
             assert (f.effective_due.isoformat() if f.effective_due else None) == x["realDue"], x
+
+
+# ── GPT 檢核／裁判追加（V2.110）──
+def test_missing_sheet_guard_409_and_confirm(client, engine):
+    _imp(client, "a.xlsx", [_f("1-系統", "1", "h1", d(3)), _f("2-IoT", "9", "i1", d(3))])
+    r = _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))])
+    assert r.status_code == 409
+    det = r.json()["detail"]
+    assert det["code"] == "sheets_missing" and det["older"] is None
+    assert det["sheets_missing"] == [{"sheet": "2-IoT", "prev_rows": 1, "now_rows": 0, "status": "整張不見（可能改名）"}]
+    assert len(client.get("/api/batches").json()) == 1
+    # 0 筆也擋
+    r0 = _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))], cols={"1-系統": COLS1, "2-IoT": COLS1})
+    assert r0.status_code == 409 and r0.json()["detail"]["sheets_missing"][0]["status"] == "這次 0 筆"
+    # 只確認舊檔、沒確認工作表 → 照樣擋
+    r1 = _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))], confirm_older=True,
+              expected_latest_batch_id=det["latest_batch_id"])
+    assert r1.status_code == 409 and r1.json()["detail"]["code"] == "sheets_missing"
+    r2 = _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))], confirm_missing_sheets=True,
+              expected_latest_batch_id=det["latest_batch_id"])
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["report"]["sheets_missing_confirmed"] is True
+    with sessionmaker(bind=engine)() as s:
+        a = s.execute(select(AuditLog).where(AuditLog.action == "import").order_by(AuditLog.id.desc())).scalars().first()
+        assert "工作表不見已確認" in a.detail
+
+
+def test_confirm_bound_to_latest_batch(client):
+    """使用者確認的是 #1，期間有人匯入了 #2 → 確認作廢，409 latest_changed，什麼都沒寫。"""
+    _imp(client, "V20261116.xlsx", [_f("1-系統", "1", "h1", d(3))])
+    det = _imp(client, "V20261111.xlsx", [_f("1-系統", "1", "h1", d(3))]).json()["detail"]
+    assert _imp(client, "V20261117.xlsx", [_f("1-系統", "1", "h1", d(3))]).status_code == 200   # 別人插隊
+    r = _imp(client, "V20261111.xlsx", [_f("1-系統", "1", "h1", d(3))], confirm_older=True,
+             expected_latest_batch_id=det["latest_batch_id"])
+    assert r.status_code == 409 and r.json()["detail"]["code"] in ("latest_changed", "older_file")
+    assert len(client.get("/api/batches").json()) == 2
+
+
+def test_create_batch_atomic_latest_check(session):
+    """匯入發佈那一步再驗一次：expected 不是目前最新 → LatestChanged，不寫入。"""
+    from webvuln import importer
+    from webvuln.schemas import FindingIn, ImportIn
+    data = ImportIn(source_file="a.xlsx", findings=[FindingIn(sheet_key="1-系統", plugin_id="1", host="h")])
+    b1 = importer.create_batch(session, data)
+    b2 = importer.create_batch(session, data)
+    with pytest.raises(importcheck.LatestChanged):
+        importer.create_batch(session, data, expected_latest=b1.id)
+    assert session.execute(select(func.count(ImportBatch.id))).scalar_one() == 2
+    assert session.get(ImportBatch, b2.id).is_latest is True
+    b3 = importer.create_batch(session, data, expected_latest=b2.id)
+    assert b3.is_latest and session.get(ImportBatch, b2.id).is_latest is False
+
+
+def test_recompute_strict_items(client, engine):
+    bid = _old_rules_batch(client)
+    ids = [r["__fid"] for r in client.get("/api/recompute/source").json()["sheets"][0]["rows"]]
+    one = lambda i: {"id": i, "remediation_due": "2026-01-01", "close_status": "未結案"}
+    post = lambda items: client.post("/api/recompute", json={"batch_id": bid, "rules_version": logic.RULES_VERSION, "items": items})
+    for items, key in (([], None), ([one(ids[0])], "missing"), ([one(i) for i in ids] + [one(99999)], "extra"),
+                       ([one(ids[0]), one(ids[0]), one(ids[1])], "duplicate")):
+        r = post(items)
+        assert r.status_code == 400, (items, r.text)
+        det = r.json()["detail"]
+        assert det["expected"] == 2
+        if key:
+            assert det[key] >= 1
+    with sessionmaker(bind=engine)() as s:   # 一筆都沒寫、版本沒蓋
+        assert s.get(ImportBatch, bid).rules_version is None
+        assert s.execute(select(func.count(AuditLog.id)).where(AuditLog.action == "recompute_rules")).scalar_one() == 0
+    # 換批之後才送：409（不是 already）
+    _imp(client, "V20261117.xlsx", [_f("10-外部威脅情資", "1", "z", d(3))], cols={"10-外部威脅情資": COLS1})
+    assert post([one(i) for i in ids]).status_code == 409
+
+
+def test_recompute_guard_requires_latest(session):
+    """條件式 UPDATE 也要求 is_latest：批次被別人換掉（不是最新）→ LookupError，不是 already。"""
+    from webvuln import importer
+    from webvuln.schemas import FindingIn, ImportIn, RecomputeItem
+    b = importer.create_batch(session, ImportIn(source_file="a.xlsx", findings=[FindingIn(sheet_key="1-系統", plugin_id="1", host="h")]))
+    fid = b.findings[0].id
+    importer.create_batch(session, ImportIn(source_file="b.xlsx", findings=[FindingIn(sheet_key="1-系統", plugin_id="1", host="h")]))
+    with pytest.raises(LookupError):
+        importcheck.recompute(session, b.id, logic.RULES_VERSION, [RecomputeItem(id=fid)])
+
+
+def test_compare_rules_note(client, engine):
+    _imp(client, "a.xlsx", [_f("1-系統", "1", "h1", d(3))])                                    # 舊版前端：無版本
+    _imp(client, "b.xlsx", [_f("1-系統", "1", "h1", d(3))], rules_version=logic.RULES_VERSION)
+    cp = client.get("/api/compare").json()
+    assert cp["rules_note"] and logic.RULES_VERSION in cp["rules_note"] and "規則變更" in cp["rules_note"]
+    _imp(client, "c.xlsx", [_f("1-系統", "1", "h1", d(3))], rules_version=logic.RULES_VERSION)
+    assert client.get("/api/compare").json()["rules_note"] is None                            # 同版本不提示
+
+
+def test_batch_list_report_error_not_no_issue(client, engine):
+    _imp(client, "a.xlsx", [_f("1-系統", "1", "h1", d(3))])
+    with sessionmaker(bind=engine)() as s:
+        b = s.execute(select(ImportBatch)).scalars().first()
+        b.import_report = {"version": 1, "error": "boom"}
+        s.commit()
+    row = client.get("/api/batches").json()[0]
+    assert row["has_report"] is True and row["report_error"] is True and row["report_issues"] is None
+
+
+def test_report_and_snapshot_carry_batch_id(client):
+    bid = _imp(client, "a.xlsx", [_f("1-系統", "1", "h1", d(3))]).json()["batch_id"]
+    assert client.get("/api/report").json()["batch_id"] == bid
+    assert json.loads(client.get("/api/snapshot").content)["batch_id"] == bid
+
+
+def test_row_sig_detects_swapped_due_dates(client, tmp_path, engine):
+    """裁判追加：兩列到期日對調（筆數、逾期、加總都不變）→ 逐筆指紋要對不上；修好後要一致。"""
+    cols = {"1-系統": COLS1}
+    fs = [_f("1-系統", "1", "h1", d(10)), _f("1-系統", "2", "h2", d(40))]
+    _imp(client, "a.xlsx", fs, cols=cols, rules_version=logic.RULES_VERSION)
+    def front():
+        snap = json.loads(client.get("/api/snapshot").content)
+        return _run_front(tmp_path, [{"name": s["name"], "columns": s["columns"], "rows": s["rows"]} for s in snap["sheets"]])["counts"]
+    rep, live = client.get("/api/report").json(), front()
+    assert rep["row_sig"] == live["row_sig"]                       # 正常時一致（前後端同算法）
+    # 伺服器存的到期日兩列對調（模擬判錯）：Excel 原值不變
+    with sessionmaker(bind=engine)() as s:
+        a, b = s.execute(select(Finding).order_by(Finding.id)).scalars().all()
+        a.effective_due, b.effective_due = b.effective_due, a.effective_due
+        s.commit()
+    rep2 = client.get("/api/report").json()
+    assert {k: rep2[k] for k in ("unresolved", "overdue", "soon", "due_days_sum")} == \
+           {k: live[k] for k in ("unresolved", "overdue", "soon", "due_days_sum")}   # 加總抓不到
+    assert rep2["row_sig"] != live["row_sig"]                      # 逐筆指紋抓得到
+
+
+def test_front_check_both_applied_and_placeholder(tmp_path):
+    cols = ["外部情資", "資產名稱", "負責人", "修補期限", "首次展延期限", "例外核准期限", "例外單號", "弱點修補展延單號", "結案狀態"]
+    rows = [{"外部情資": "兩個都沒日期", "資產名稱": "a1", "負責人": "x", "修補期限": "2026/1/5", "例外單號": "E1",
+             "弱點修補展延單號": "X1", "結案狀態": "未結案"},
+            {"外部情資": "原型屬性字", "資產名稱": "a2", "負責人": "x", "修補期限": "2026/1/5", "首次展延期限": "constructor",
+             "結案狀態": "未結案"},
+            {"外部情資": "單號是constructor", "資產名稱": "a3", "負責人": "x", "修補期限": "2026/1/5",
+             "例外單號": "constructor", "例外核准期限": "2030/1/1", "結案狀態": "未結案"}]
+    out = _run_front(tmp_path, [{"name": "10-外部威脅情資", "columns": cols, "rows": rows}])
+    kinds = sorted(x["kind"] for x in out["checks"]["apply_no_date"] if x["name"] == "兩個都沒日期")
+    assert kinds == ["例外", "展延"]
+    assert [b["name"] for b in out["checks"]["bad_dates"]] == ["原型屬性字"]          # 'constructor' 不是佔位字
+    r3 = next(x for x in out["recs"] if x["remark"] is None and x["exc"] == "2030-01-01")
+    assert r3["realDue"] == "2030-01-01"                                              # 單號 'constructor' 算有填

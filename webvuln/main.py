@@ -252,14 +252,39 @@ def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_d
     匯入＝覆蓋最新快照，屬寫入：需登入（承辦/管理員），免登入模式才放行；動作留稽核。
     V2.110：檔名資料日期（VYYYYMMDD）比目前最新一批舊 → 409，要 confirm_older=true 才覆蓋；
     回傳匯入檢核報告（不擋匯入，同存在批次上）。"""
+    # 要使用者明確確認的兩種狀況（V2.110）：舊檔覆蓋新資料、上一批有的工作表這次不見／0 筆
     older = importcheck.older_conflict(db, payload.source_file)
-    if older and not payload.confirm_older:
+    missing = importcheck.missing_sheets_conflict(db, payload.findings, payload.sheet_columns)
+    cur = query.latest_batch(db)
+    cur_id = cur.id if cur else None
+    unconfirmed = (older and not payload.confirm_older) or (missing and not payload.confirm_missing_sheets)
+    confirming = payload.confirm_older or payload.confirm_missing_sheets
+    if unconfirmed:
+        msgs = []
+        if older:
+            msgs.append(f"這份檔案的資料日期（{older['new_date']}）比目前使用中的（{older['latest_date']}，"
+                        f"{older['latest_file']}）舊")
+        if missing:
+            msgs.append("上一批有的工作表這次不見了：" + "、".join(f"{m['sheet']}（上次 {m['prev_rows']} 筆）" for m in missing))
         raise HTTPException(status_code=409, detail={
-            "code": "older_file",
-            "message": f"這份檔案的資料日期（{older['new_date']}）比目前使用中的（{older['latest_date']}，"
-                       f"{older['latest_file']}）舊，確定要用舊檔覆蓋嗎？",
-            **older})
-    batch = importer.create_batch(db, payload, older=older)
+            "code": "older_file" if older else "sheets_missing",
+            "message": "；".join(msgs) + "。確定要匯入嗎？",
+            "older": older, "sheets_missing": missing,
+            "latest_batch_id": cur_id,
+            **(older or {})})
+    if confirming and payload.expected_latest_batch_id != cur_id:
+        raise HTTPException(status_code=409, detail={
+            "code": "latest_changed", "latest_batch_id": cur_id,
+            "message": "你確認之後，目前資料剛被換過（有人匯入或刪批），請重新匯入一次再確認"})
+    try:
+        batch = importer.create_batch(
+            db, payload, older=older,
+            sheets_missing=missing,
+            **({"expected_latest": payload.expected_latest_batch_id} if confirming else {}))
+    except importcheck.LatestChanged:
+        raise HTTPException(status_code=409, detail={
+            "code": "latest_changed", "latest_batch_id": (query.latest_batch(db).id if query.latest_batch(db) else None),
+            "message": "你確認之後，目前資料剛被換過（有人匯入或刪批），請重新匯入一次再確認"})
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()   # 換了新批次 → 先算好開頁快照
     rep = batch.import_report or {}
@@ -267,6 +292,7 @@ def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_d
                        target=f"batch:{batch.id}",
                        detail=f"{payload.source_file or ''} {batch.row_count}筆"
                               + (f"；舊檔覆蓋已確認（{older['new_date']} < {older['latest_date']}）" if older else "")
+                              + (f"；工作表不見已確認（{'、'.join(m['sheet'] for m in missing)}）" if missing else "")
                               + (f"；檢核 {rep.get('counts')}" if rep.get("counts") else ""),
                        ip=_client_ip(request))
     return ImportResult(batch_id=batch.id, row_count=batch.row_count, is_latest=batch.is_latest, report=rep)
@@ -308,16 +334,14 @@ def api_recompute(body: RecomputeIn, request: Request, db: Session = Depends(get
                   user: User = Depends(require_super)):
     """規則升版後，就地更新最新一批的衍生欄位（不新增批次；冪等，已是目前版本就不動）。"""
     try:
-        r = importcheck.recompute(db, body.batch_id, body.rules_version, body.items)
+        r = importcheck.recompute(db, body.batch_id, body.rules_version, body.items,
+                                  username=user.username, ip=_client_ip(request))   # 稽核在同一交易內寫
+    except importcheck.RecomputeInvalid as e:
+        raise HTTPException(status_code=400, detail={"message": str(e), **e.counts})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except LookupError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    if not r.get("already"):
-        security.log_audit(db, username=user.username, action="recompute_rules", target=f"batch:{r['batch_id']}",
-                           detail=f"規則 {r.get('from') or '(未記錄)'} → {r['rules_version']}；更新 {r['updated']}/{r['total']} 筆 "
-                                  f"{r.get('fields')}" + (f"；缺 {r['missing']} 筆沒重算" if r.get("missing") else ""),
-                           ip=_client_ip(request))
     return r
 
 
