@@ -18,7 +18,7 @@ from collections import defaultdict
 
 from .config import SLA_POLICY_DAYS, lead_days
 from .logic import (CLOSE_DONE, CLOSE_OPEN, SEVERITIES, STAGE_EXCEPTION,
-                    STAGE_EXTENSION, STAGE_ORIGINAL, _applied_exc, _applied_ext, overdue_days)
+                    STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days)
 from .models import Finding, ImportBatch, SheetColumns
 
 BANDS = ("已逾期", "30天內", "31–90天", "91–180天", "180天以上", "無到期日")
@@ -229,8 +229,10 @@ def is_submitted(f: Finding, smap: dict) -> bool:
     return f.close_status == CLOSE_OPEN and smap.get("|".join(vuln_key(f)), "") in PROGRESS_SUBMITTED
 
 
-# 需申請三類（互斥）＋暫無需申請：週報、下鑽、與上次比較、首頁摘要、排行、分解樹(前端 applyTree 同一套)都用這一支。
-BUCKET_NEED, BUCKET_SUB, BUCKET_APP = "need", "sub", "app"
+# 需申請四類（互斥）＋暫無需申請：週報、下鑽、與上次比較、首頁摘要、排行、分解樹(前端 applyTree 同一套)都用這一支。
+# 缺期限・待確認（V2.108）：未結、但完全沒有可用的到期日（Excel 日期欄空白或寫成看不懂的文字）。
+# 以前會掉進「暫無需申請（期限內）」被當成不急，現在單獨一類、算在需申請裡，要人去確認期限。
+BUCKET_NEED, BUCKET_SUB, BUCKET_APP, BUCKET_NODUE = "need", "sub", "app", "nodue"
 
 
 def approval_expired(f: Finding, T: dt.date) -> bool:
@@ -245,6 +247,7 @@ def apply_bucket(f: Finding, today: dt.date, smap: dict, T: Optional[dt.date] = 
       sub  送審中（等核准）：承辦標了展延送審中／例外送審中，且不是有效的已核准
            （含原本的核准已過期、承辦已送續申請的列）
       need 應申請未申請：原始期限且到 T 已過行動線，或例外／展延到 T 已過期；且沒標送審中
+      nodue 缺期限・待確認：沒有任何可用到期日、且沒標送審中（V2.108）
       None 暫無需申請（或已結案）
     不改到期日、不改階段；送審中只是承辦疊加層的標記。資安已確認結案的列＝已結案，不在任何一類（2026-10-28）。"""
     if not effectively_open(f, smap):
@@ -257,6 +260,8 @@ def apply_bucket(f: Finding, today: dt.date, smap: dict, T: Optional[dt.date] = 
         return BUCKET_SUB
     if ap:
         return BUCKET_NEED                       # 例外／展延到那天已過期
+    if f.effective_due is None:
+        return BUCKET_NODUE                      # 沒有可用到期日 → 不能當「期限內」，要確認
     al = action_line(f, today)
     if f.stage == STAGE_ORIGINAL and al is not None and al <= T:
         return BUCKET_NEED
@@ -404,6 +409,7 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
          progress: Optional[str] = None, submitted: bool = False,
          no_owner: bool = False, no_due: bool = False,
          risk: Optional[str] = None, apply_universe: bool = False, not_apply: bool = False,
+         no_due_bucket: bool = False,
          no_target: bool = False, flagged: bool = False, reported: bool = False,
          note_no_progress: bool = False,
          due_min: Optional[int] = None, due_max: Optional[int] = None, lead: int = 0,
@@ -413,7 +419,8 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
     only_should_apply/no_owner/no_due 為缺口/行動線清單；applied=已申請處置中(例外/展延，官方)；
     apply_intent=管理人標「要申請展延/例外」(尚未在 Excel 反映)；
     submitted=承辦標「展延送審中／例外送審中」且資安還沒核准(送審中・等核准，2026-10-19)。
-    需申請三類互斥：應申請未申請(_need)／送審中(_sub)／已核准(_apv)，其餘＝暫無需申請。"""
+    需申請四類互斥：應申請未申請(_need)／送審中(_sub)／已核准(_apv)／缺期限・待確認(no_due_bucket)，
+    其餘＝暫無需申請。"""
     today = today or dt.date.today()
     fs = _latest_findings(session, department)
     # horizon＝週報分解表的拉霸（2026-10-07 使用者更正）：時間推進 N 天，看「那一天」的狀態。
@@ -466,6 +473,8 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
         fs = [f for f in fs if _need(f)]
     if submitted:           # 送審中（等核准）
         fs = [f for f in fs if _sub(f)]
+    if no_due_bucket:       # 缺期限・待確認（需申請的第四類，V2.108）
+        fs = [f for f in fs if _bk(f) == BUCKET_NODUE]
     if no_owner:
         fs = [f for f in fs if not (f.owner or "").strip()]
     if no_due:
@@ -476,9 +485,9 @@ def find(session: Session, department: Optional[str] = None, status: str = CLOSE
     elif risk == "high_only":   # 高風險未結（不含已逾期、近期到期），與總覽三卡互斥同口徑
         fs = [f for f in fs if _is_high_only(f, today)]
     _in_universe = lambda f: _bk(f) is not None
-    if apply_universe:   # 需申請母體 = 應申請未申請 + 送審中 + 已核准
+    if apply_universe:   # 需申請母體 = 應申請未申請 + 送審中 + 已核准 + 缺期限・待確認
         fs = [f for f in fs if _in_universe(f)]
-    if not_apply:        # 還不急 = 未結但不在申請母體(原始階段、未過行動線)
+    if not_apply:        # 還不急 = 未結但不在申請母體(原始階段、有到期日、未過行動線)
         fs = [f for f in fs if not _in_universe(f)]
     if no_target:        # 母體內「未回報預計完成日」(要催)
         from .models import Case as _Ct
@@ -563,7 +572,7 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
             "first_extension_due": f.first_extension_due.isoformat() if f.first_extension_due else None,  # Excel 首次展延上限(原值)
             "exception_due": f.exception_due.isoformat() if f.exception_due else None,  # Excel 例外核准期限(原值)
             # 日期有填但備註沒有對應申請紀錄＝不算數（compute_effective_due 的規則）；畫面用來把那格標灰
-            "ext_applied": _applied_ext(f.remark), "exc_applied": _applied_exc(f.remark),
+            "ext_applied": applied_ext(f.remark, f.raw), "exc_applied": applied_exc(f.remark, f.raw),
             "overdue_days": overdue_days(f.effective_due, today),
             "action_line": action_line(f, today).isoformat() if action_line(f, today) else None,
             "should_apply": _bucket == BUCKET_NEED,   # 應申請未申請（同 ?should_apply=true；不含送審中、含已過期的例外／展延）
@@ -1223,6 +1232,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
     applied = [f for f in open_ if _bkt[f.id] == BUCKET_APP]
     submitted = [f for f in open_ if _bkt[f.id] == BUCKET_SUB]
     need_apply = [f for f in open_ if _bkt[f.id] == BUCKET_NEED]
+    no_due_rows = [f for f in open_ if _bkt[f.id] == BUCKET_NODUE]   # 缺期限・待確認（V2.108）
     overdue = [f for f in open_ if _is_overdue(f, today)]
     on_track = [f for f in open_ if not _is_overdue(f, today)]
 
@@ -1272,8 +1282,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
              "d90" if d <= 90 else "d120" if d <= 120 else "d180" if d <= 180 else "d360" if d <= 360 else "d360plus")
         due_fine[k] += 1
 
-    # 需申請母體＝應申請未申請 + 送審中（等核准） + 已核准(都曾需要申請決策)
-    universe = need_apply + submitted + applied
+    # 需申請母體＝應申請未申請 + 送審中（等核准） + 已核准(都曾需要申請決策) + 缺期限・待確認(V2.108)
+    universe = need_apply + submitted + applied + no_due_rows
     with_target = [f for f in universe if _target(f)]
     no_target = [f for f in universe if not _target(f)]
     target_overdue = [f for f in with_target if _target(f) < today]
@@ -1340,7 +1350,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
         "sec_confirmed_count": len(sec_conf),
         "sec_confirmed_stale_count": confirmed_stale,
         "confirm_stale_days": _cd,
-        "apply_universe": len(universe),          # 需申請母體＝應申請未申請＋送審中＋已核准
+        "no_due_count": len(no_due_rows),         # 缺期限・待確認：未結但沒有可用到期日（V2.108）
+        "apply_universe": len(universe),          # 需申請母體＝應申請未申請＋送審中＋已核准＋缺期限
         "stages": stages,                         # 處置落點：原始/首次展延/例外管理各計數與到期區間
         "severity": sev_dist,                     # 嚴重度分佈(未結案)：供圓餅
         "due_buckets": due_buckets,

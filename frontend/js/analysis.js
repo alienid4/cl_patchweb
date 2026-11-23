@@ -341,9 +341,12 @@
   function finalizeRecord(r) {
     // 處置階段（2026-10-03 志安釐清）：展延/例外要「備註有對應申請紀錄」才算；
     // 備註空＝沒申請 → 退回原始修補期限。與 realDue(sheets.js)同規則，數字才一致。
+    // V2.108：單號欄（例外單號／弱點修補展延單號）有填也算已申請——用 buildRecords 算好的旗標，沒有才退回備註規則
     var _rm = r.remark || '';
-    var stage = (r.exceptionApproval && U.appliedExc(_rm)) ? 'exception'
-              : (r.firstExtension && U.appliedExt(_rm))    ? 'extension'
+    var _exA = (r.excApplied !== undefined) ? r.excApplied : U.appliedExc(_rm);
+    var _etA = (r.extApplied !== undefined) ? r.extApplied : U.appliedExt(_rm);
+    var stage = (r.exceptionApproval && _exA) ? 'exception'
+              : (r.firstExtension && _etA)    ? 'extension'
               : r.fixDeadline                              ? 'original' : 'none';
     r.stage = stage;
     r.safeException = (stage === 'exception' && r.daysLeft !== null && r.daysLeft >= 0);

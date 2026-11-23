@@ -70,6 +70,42 @@
     return isNaN(d2.getTime()) ? null : stripTime(d2);
   }
 
+  /* [CL_WebVuln 加 V2.108] 期限欄專用：格子是「文字」且裡面有一個以上 yyyy/m/d（或 yyyy-m-d）時，
+   * 取最早的那一天（保守：寧可早到期也不晚到期）。例：「DMZ 2026/9/27\nintranet 2027/2/27」→ 2026/9/27、
+   * 「DMZ 2026/10/27」→ 2026/10/27。Date／Excel 序號／找不到日期的文字 → 照原本 parseDate。
+   * 民國年規則同 parseDate（<1911 視為民國）。不合法日期（2025/2/31）略過不採。 */
+  var DATE_SCAN_RE = /(^|[^\d])(\d{3,4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?!\d)/g;
+  function parseDateEarliest(v) {
+    if (typeof v !== 'string') return parseDate(v);
+    var s = v, m, best = null;
+    DATE_SCAN_RE.lastIndex = 0;
+    while ((m = DATE_SCAN_RE.exec(s)) !== null) {
+      var y = +m[2];
+      if (y < 1911) y += 1911;
+      var d = mkDate(y, +m[3], +m[4]);
+      if (d && (!best || d.getTime() < best.getTime())) best = d;
+    }
+    return best || parseDate(v);
+  }
+
+  /* [CL_WebVuln 加 V2.108] 單號欄判定（與後端 logic._ticket_filled 同規則）：
+   * 欄名同時含 word（「例外」或「展延」）與「單號」的欄有填＝已申請。
+   * 例：10-外部威脅情資的「例外單號」「弱點修補展延單號」。只填佔位字（-、無、N/A…）不算。 */
+  var TICKET_BLANK = { '': 1, '-': 1, '－': 1, '—': 1, '無': 1, 'n/a': 1, 'na': 1, '/': 1, 'none': 1 };
+  function ticketApplied(row, word) {
+    if (!row || typeof row !== 'object') return false;
+    var ks = Object.keys(row);
+    for (var i = 0; i < ks.length; i++) {
+      var k = String(ks[i] || '');
+      if (k.indexOf(word) >= 0 && k.indexOf('單號') >= 0) {
+        var v = row[ks[i]];
+        var s = (v === null || v === undefined) ? '' : String(v).trim();
+        if (!TICKET_BLANK[s.toLowerCase()]) return true;
+      }
+    }
+    return false;
+  }
+
   /* 兩日期相差天數 (b - a)，以毫秒換算避免夏令時誤差 */
   function daysBetween(a, b) {
     if (!a || !b) return null;
@@ -181,6 +217,8 @@
     stripTime: stripTime,
     today: today,
     parseDate: parseDate,
+    parseDateEarliest: parseDateEarliest,
+    ticketApplied: ticketApplied,
     daysBetween: daysBetween,
     daysFromToday: daysFromToday,
     fmtDate: fmtDate,

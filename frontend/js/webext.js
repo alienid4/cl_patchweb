@@ -573,7 +573,7 @@
     var _pp = params || {};
     // 這幾類下鑽依定義就是「到期日還遠」（已申請處置中＝展延/例外期限通常在數月後、暫無需申請、高風險未結不含近期），
     // 疊預設 30 天會整批藏掉（2026-10-07：已申請處置中 69 支點進去 0 筆）→ 不疊預設
-    var _farByDef = _pp.applied || _pp.not_apply || _pp.risk === 'high_only' || _pp._src || _pp.horizon != null;   // 比較清單、拉霸範圍也不疊預設
+    var _farByDef = _pp.applied || _pp.not_apply || _pp.no_due_bucket || _pp.risk === 'high_only' || _pp._src || _pp.horizon != null;   // 比較清單、拉霸範圍也不疊預設
     if (_pp.due_min == null && _pp.due_max == null && !_pp.band && !_farByDef) { dueOn = { overdue: true, 14: true, 30: true }; }
     var dueBar = U.el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:5px' },
       [U.el('span', { text: '到期（可複選）：', style: 'color:#6b7a73;font-size:14px' })]);
@@ -3275,7 +3275,7 @@
   // items=[{label,value,danger,drill}]；danger→紅、drill→可點(綠、hover)。
   // ── 與上次匯入比較（2026-10-07）：主管看數字；每個數字可點，開的是同一個下鑽視窗（多一欄「變了什麼」）──
   // 差額顏色：變好綠、變差紅。哪個方向算好看指標性質（未結/逾期變少＝好；核准/送審變多＝好）。
-  var CMP_GOOD_DOWN = { unresolved: 1, overdue: 1, soon: 1, high_only: 1, apply_universe: 1, need_apply: 1, todo: 1 };
+  var CMP_GOOD_DOWN = { unresolved: 1, overdue: 1, soon: 1, high_only: 1, apply_universe: 1, need_apply: 1, nodue: 1, todo: 1 };
   var CMP_GOOD_UP = { applied: 1, wip: 1, subext: 1, subexc: 1, rescan: 1 };
   var _cmpPrev = null;   // 使用者選的「跟哪一次比」（null＝前一批）
   var _lastCompare = null;
@@ -3430,6 +3430,9 @@
     // 送審中（等核准）（2026-10-19）：承辦已送資安、Excel 還沒更新；不是已核准，到期日不變
     node('sub', '送審中（等核准）', 'n-sub', 'sub', '承辦已送出展延／例外申請，資安還沒核准（Excel 未更新）；到期日不變、仍算未結');
     var subNote = U.el('div', { class: 'wx-node-note' }); NODES.sub.appendChild(subNote);
+    // 缺期限・待確認（V2.108）：未結但沒有任何可用到期日（Excel 日期欄空白或寫成看不懂的文字），
+    // 不能當「期限內」不管，算在需申請裡、要人去確認期限（同後端 query.apply_bucket 的 nodue）
+    node('nodue', '缺期限・待確認', 'n-nodue', 'nodue', '未結但沒有可用的到期日（Excel 日期欄空白或看不懂），請確認期限');
     // 應申請未申請底下註明「其中例外／展延已到期」：時間推過例外期限，就失去例外管理
     var saNote = U.el('div', { class: 'wx-node-note' }); NODES.sa.appendChild(saNote);
     // 應申請未申請的承辦進度細分（送審中的列已不在應申請未申請，所以沒有 pend 這格）
@@ -3465,7 +3468,7 @@
       if (!rows) return;
       var today = new Date(); today.setHours(0, 0, 0, 0);
       var LEAD = 30;   // 申請提前期：到期前 30 天就該申請（同後端 lead_days 預設）
-      var c = { root: 0, need: 0, not: 0, sa: 0, app: 0, exp: 0, sub: 0, stale: 0 };
+      var c = { root: 0, need: 0, not: 0, sa: 0, app: 0, exp: 0, sub: 0, stale: 0, nodue: 0 };
       var saRows = [];
       rows.forEach(function (r) {
         c.root++;
@@ -3480,9 +3483,12 @@
         // （含核准已過期、承辦已送續申請的列；同後端 query.apply_bucket，2026-10-19）。
         // 所以應申請未申請(saRows)裡不會有送審中的列，底下五個葉子相加＝應申請未申請。
         var sub = !apv && isSubmitProg(r);
+        // 缺期限・待確認：沒有可用到期日、又不是已核准／送審中（例外／展延一定有日期，所以只會是原始階段）
+        var nd = !apv && !sub && !sa && dd == null;
         if (sub) { c.sub++; if (r.progress_state === '送審逾時') c.stale++; }
         else if (sa) { c.sa++; saRows.push(r); if (ap) c.exp++; }
-        if (apv || sa || sub) c.need++; else c.not++;
+        else if (nd) c.nodue++;
+        if (apv || sa || sub || nd) c.need++; else c.not++;
       });
       var st = dispoStats(saRows);
       var day = new Date(today.getTime() + H * 86400000);
@@ -3495,13 +3501,14 @@
       set('sa', c.sa, function () { openFindings('應申請未申請' + lb, Object.assign({ should_apply: 'true' }, hp)); });
       set('app', c.app, function () { openFindings('已核准展延／例外' + lb, Object.assign({ applied: 'true' }, hp)); });
       set('sub', c.sub, function () { openFindings('送審中（等核准）' + lb, Object.assign({ submitted: 'true' }, hp)); });
+      set('nodue', c.nodue, function () { openFindings('缺期限・待確認' + lb, Object.assign({ no_due_bucket: 'true' }, hp)); });
       subNote.textContent = c.stale ? '其中送審逾時 ' + c.stale : '';
       saNote.textContent = c.exp ? '其中例外／展延已到期 ' + c.exp : '';
       KS.forEach(function (k) {
         set(k, st[k], function () { openFindings('應申請未申請・' + STAT_DEFS[k].label + lb, Object.assign({ should_apply: 'true', _stat: k }, hp)); });
       });
       NODES.not.title = '到 ' + ds + ' 還沒進入申請時機（到期前 30 天）';
-      NODES.need.title = '到 ' + ds + ' 需要處理：已過申請時機、送審中（等核准）、或例外／展延（含已到期的）';
+      NODES.need.title = '到 ' + ds + ' 需要處理：已過申請時機、送審中（等核准）、例外／展延（含已到期的）、或缺期限待確認';
     }
     function upd() {
       H = parseInt(rng.value, 10); hzVal.textContent = String(H);
@@ -3520,8 +3527,8 @@
     st.textContent =
       '.wx-tree-wrap{margin:6px 0 16px}' +
       '.wx-tree-cap{font-weight:700;color:#0f5f35;font-size:15px;margin:0 0 8px;padding-left:8px;border-left:4px solid #1a7f4b}' +
-      '.wx-tree{display:grid;gap:8px;grid-template-columns:repeat(5,minmax(84px,1fr)) minmax(130px,1.2fr) minmax(130px,1.2fr) minmax(130px,1.2fr);' +
-      'grid-template-areas:"root root root root root root root root" "need need need need need need need not" "sa sa sa sa sa sub app not" "p0 p1 p2 p3 p4 sub app not"}' +
+      '.wx-tree{display:grid;gap:8px;grid-template-columns:repeat(5,minmax(84px,1fr)) minmax(120px,1.1fr) minmax(120px,1.1fr) minmax(120px,1.1fr) minmax(130px,1.2fr);' +
+      'grid-template-areas:"root root root root root root root root root" "need need need need need need need need not" "sa sa sa sa sa sub app nodue not" "p0 p1 p2 p3 p4 sub app nodue not"}' +
       '.wx-node{border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;' +
       'border:1px solid transparent;transition:transform .12s,box-shadow .12s}' +
       '.wx-node.clk{cursor:pointer}.wx-node.clk:hover{transform:translateY(-2px);box-shadow:0 6px 14px -6px rgba(0,0,0,.35)}' +
@@ -3532,6 +3539,7 @@
       '.n-sa{background:#fdecea;border-color:#f3c3bd;color:#a3342d}' +
       '.n-app{background:#e6f2fb;border-color:#bcd9ef;color:#1d5f8f}' +
       '.n-sub{background:#fff4e0;border-color:#f0c27b;color:#9a5b00}' +   // 送審中（等核准）：琥珀色，跟已核准(藍)分開
+      '.n-nodue{background:#f3eefa;border-color:#cdbde3;color:#5b3f86}' +   // 缺期限・待確認（V2.108）：紫，跟其他類分開
       '.n-leaf{background:#fff;border-color:#e3d9ec;color:#4a3d57}.n-leaf .wx-node-n{font-size:22px}' +
       '.n-leaf.n-todo{background:#fff5f4;border-color:#f3c3bd;color:#c0392b}' +
       '.n-leaf.zero{opacity:.55}' +
@@ -3549,7 +3557,7 @@
       '.wx-hz-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}' +
       '.wx-hz-chip{border:1px solid #cfdcd5;background:#fff;color:#2a3430;border-radius:999px;padding:3px 12px;font-size:13px;cursor:pointer}' +
       '.wx-hz-chip:hover{border-color:#1a7f4b;color:#0f5f35}.wx-hz-chip.on{background:#c45a1c;border-color:#c45a1c;color:#fff;font-weight:700}' +
-      '@media (max-width:1200px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root root" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "not not not not not"}}';
+      '@media (max-width:1200px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root root" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "nodue nodue nodue nodue nodue" "not not not not not"}}';
     document.head.appendChild(st);
   }
 
@@ -3830,7 +3838,7 @@
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
       + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
-      + kv('已核准展延／例外', s.applied_count) + '</div>'
+      + kv('已核准展延／例外', s.applied_count) + kv('缺期限・待確認', s.no_due_count || 0) + '</div>'
       + '<div class="block"><b>預計完成彙總</b><br>'
       + kv('已回報預計日', s.target.with_target) + kv('未回報', s.target.no_target)
       + kv('已過預計日', s.target.target_overdue) + kv('預計30天內完成', s.target.target_soon) + '</div>'
@@ -3886,7 +3894,7 @@
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
       + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
-      + kv('已核准展延／例外', s.applied_count) + '</div>'
+      + kv('已核准展延／例外', s.applied_count) + kv('缺期限・待確認', s.no_due_count || 0) + '</div>'
       + '<h3>近一季未結趨勢（每次匯入）</h3>'
       + (trendRows ? ('<table><thead><tr><th>日期</th><th>未結</th><th>其中逾期</th></tr></thead><tbody>' + trendRows + '</tbody></table>') : '<p class="muted">尚無足夠歷史。</p>')
       + '<h3>本期新結案' + (close ? '（' + esc(close.new_closed) + '）' : '') + '</h3>'

@@ -150,12 +150,15 @@ def test_global_consistency_all_endpoints(client):
     assert summ["closed"] == 1 + 4
     assert len(_hosts(client, status="已結案")) + len(_hosts(client, status="資安已確認")) == summ["closed"]
     assert sum(x["closed"] for x in rk_o) == summ["closed"]
-    # 需申請三類＋暫無需申請＝系統未結，各 horizon
+    # 需申請四類（含缺期限・待確認，V2.108）＋暫無需申請＝系統未結，各 horizon
     for hp in ({}, {"horizon": 0}, {"horizon": 30}, {"horizon": 365}):
-        parts = [set(_hosts(client, **{k: "true"}, **hp)) for k in ("should_apply", "submitted", "applied", "not_apply")]
+        parts = [set(_hosts(client, **{k: "true"}, **hp))
+                 for k in ("should_apply", "submitted", "applied", "no_due_bucket", "not_apply")]
         assert sum(map(len, parts)) == U, hp
+        assert len(set().union(*parts)) == U, hp
         assert not (set().union(*parts) & set(CONFIRMED)), hp
-    assert rep["apply_universe"] == rep["need_apply_count"] + rep["submitted_count"] + rep["applied_count"]
+    assert rep["apply_universe"] == (rep["need_apply_count"] + rep["submitted_count"] + rep["applied_count"]
+                                     + rep["no_due_count"])
     assert rep["need_apply_count"] == summ["should_apply"] == len(_hosts(client, should_apply="true"))
     assert rep["submitted_count"] == len(_hosts(client, submitted="true")) == 1
     # 任何未結清單都不含確認列
