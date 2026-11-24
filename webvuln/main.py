@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import ad, adimport, appsettings, deptmap, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import ad, adimport, appsettings, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
 from .models import AuditLog, Finding, MailLog, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
@@ -620,6 +620,7 @@ class OverlayIn(BaseModel):
     confirm_by: str | None = None
     confirm_date: str | None = None
     confirm_basis: str | None = None
+    owner_pick: str | None = None   # 從名錄挑的那一筆（員編或 g:<群組 id>；同名多人時必填，V2.113）
     set_owner: bool = False     # 是否要改負責人
     set_department: bool = False  # 是否要改部門
     set_note: bool = False      # 是否要改追蹤備註
@@ -636,8 +637,16 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
         raise HTTPException(status_code=404, detail="弱點不存在")
     _require_scope(user, _f, db)   # super 全部／dept_admin 限自己部門／user 限自己的
     fields = {}
-    if body.set_owner:
+    chk = None
+    if body.set_owner:   # 名錄啟用後：負責人須從名錄選（不變／清除放行；V2.113）
+        chk = directory.check_owner(db, body.owner, _f.owner, body.owner_pick)
+        if not chk["ok"]:
+            raise HTTPException(status_code=400, detail=chk["error"])
         fields["owner"] = body.owner
+    if body.set_department:
+        err = directory.check_department(db, body.department, _f.department)
+        if err:
+            raise HTTPException(status_code=400, detail=err)
     if body.set_department:
         fields["department"] = body.department
     if body.set_note:
@@ -656,6 +665,8 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
     security.log_audit(db, username=user.username, action="set_overlay",
                        target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if k in fields or k.startswith("confirm_")}),
                        ip=_client_ip(request))
+    if chk and chk.get("person") is not None:
+        r["owner_link"] = directory.link_account(db, chk["person"], getattr(user, "username", None))
     return r
 
 
@@ -675,6 +686,7 @@ class BulkOverlayIn(BaseModel):
     confirm_by: str | None = None
     confirm_date: str | None = None
     confirm_basis: str | None = None
+    owner_pick: str | None = None
     set_owner: bool = False
     set_department: bool = False
     set_note: bool = False
@@ -705,6 +717,9 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         raise HTTPException(status_code=400, detail="未選取任何弱點")
     if len(body.ids) > 1000:
         raise HTTPException(status_code=400, detail="一次最多 1000 筆")
+    # 名錄驗證（V2.113）：值不合格時，只有「跟該筆現值相同」的那幾筆可以過
+    chk = directory.check_owner(db, body.owner, None, body.owner_pick) if body.set_owner else None
+    derr = directory.check_department(db, body.department, None) if body.set_department else None
     applied, skipped, failed = 0, [], []
     for fid in body.ids:
         f = db.get(Finding, fid)
@@ -712,6 +727,10 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             failed.append({"id": fid, "error": "不存在"}); continue
         if not _scope_ok(user, f, db):
             skipped.append({"id": fid, "host": f.host, "error": "無權限"}); continue
+        if chk is not None and not chk["ok"] and not directory.check_owner(db, body.owner, f.owner, body.owner_pick)["ok"]:
+            failed.append({"id": fid, "error": chk["error"]}); continue
+        if derr and directory.check_department(db, body.department, f.department):
+            failed.append({"id": fid, "error": derr}); continue
         try:
             r1 = cases.set_overlay(db, fid, fields)
             applied += 1
@@ -725,7 +744,9 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
                        target=f"count:{applied}", detail="fields=%s skipped=%d failed=%d" % (
                            list(fields.keys()), len(skipped), len(failed)),
                        ip=_client_ip(request))
-    return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids)}
+    link = directory.link_account(db, chk["person"], getattr(user, "username", None)) if (
+        chk and chk.get("person") is not None and applied) else ""
+    return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids), "owner_link": link}
 
 
 @app.post("/api/attachments/bulk")
@@ -1240,6 +1261,69 @@ def api_ad_import_confirm(body: AdPickIn, request: Request, db: Session = Depend
                        detail="employee_id=%s batch=%s %s" % (body.employee_id, body.batch_id, res["action"]),
                        ip=_client_ip(request))
     return res
+
+
+# ── 員工名錄／群組信箱（V2.113）──
+def _is_super(user) -> bool:
+    return config.canon_role(getattr(user, "role", "") or "") == config.ROLE_SUPER
+
+
+@app.get("/api/directory/status")
+def api_directory_status(db: Session = Depends(get_db), user: User = Depends(require_view)):
+    return directory.status(db)
+
+
+@app.get("/api/directory/search")
+def api_directory_search(q: str = "", db: Session = Depends(get_db), user: User = Depends(require_view)):
+    """負責人挑選：最多 20 筆；只有啟用的人與群組；非最高管理員員編只露末 4 碼、不給信箱。"""
+    return {"items": directory.search(db, q[:100], _is_super(user))}
+
+
+@app.get("/api/directory/departments")
+def api_directory_departments(db: Session = Depends(get_db), user: User = Depends(require_view)):
+    return {"items": directory.departments(db), "active": directory.active(db)}
+
+
+@app.get("/api/directory")
+def api_directory_list(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    return {"items": directory.listing(db)}
+
+
+class GroupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int | None = None
+    name: _S256
+    email: _S256
+    department: _S256 | None = None
+    enabled: bool = True
+
+
+@app.post("/api/directory/groups")
+def api_directory_group_save(body: GroupIn, request: Request, db: Session = Depends(get_db),
+                             user: User = Depends(require_super)):
+    try:
+        g = directory.save_group(db, body.id, body.name, body.email, body.department, body.enabled, dt.datetime.now())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    security.log_audit(db, username=getattr(user, "username", None), action="directory_group_save",
+                       target="group:%s" % g.chinese_name, detail="email=%s dept=%s enabled=%s" % (g.email, g.department, g.enabled),
+                       ip=_client_ip(request))
+    return {"id": g.id, "name": g.chinese_name, "email": g.email, "department": g.department, "enabled": g.enabled}
+
+
+@app.delete("/api/directory/groups/{gid}")
+def api_directory_group_delete(gid: int, request: Request, db: Session = Depends(get_db),
+                               user: User = Depends(require_super)):
+    from .models import DirectoryEntry
+    g = db.get(DirectoryEntry, gid)
+    if g is None or g.kind != directory.KIND_GROUP:
+        raise HTTPException(status_code=404, detail="群組不存在")
+    name = g.chinese_name
+    db.delete(g)
+    db.commit()
+    security.log_audit(db, username=getattr(user, "username", None), action="directory_group_delete",
+                       target="group:%s" % name, ip=_client_ip(request))
+    return {"deleted": True}
 
 
 # ── #8 每週部門週報：本人開關 + 排程手動試跑 ──

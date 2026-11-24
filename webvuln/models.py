@@ -86,6 +86,25 @@ class User(Base):
     department_source: Mapped[str | None] = mapped_column(String(20))
 
 
+class DirectoryEntry(Base):
+    """員工名錄＋群組信箱（V2.113，見 directory.py）。person 由 AD 名單匯入刷新；group 由管理者維護。不存電話／分機。"""
+    __tablename__ = "directory_person"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10), default="person", index=True)     # person／group
+    employee_id: Mapped[str | None] = mapped_column(String(50), unique=True, index=True)   # group 為空
+    chinese_name: Mapped[str] = mapped_column(String(100), index=True)   # names.owner_key；group＝群組名
+    display_name: Mapped[str | None] = mapped_column(String(200))
+    ad_department: Mapped[str | None] = mapped_column(String(256))       # AD 原始部門
+    department: Mapped[str | None] = mapped_column(String(200))          # 對應到的 Excel 部門（deptmap）
+    email: Mapped[str | None] = mapped_column(String(200))
+    manager_name: Mapped[str | None] = mapped_column(String(100))
+    manager_email: Mapped[str | None] = mapped_column(String(200))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    source: Mapped[str | None] = mapped_column(String(20))               # ad_import／manual
+    updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime, default=dt.datetime.now)
+
+
 class UserSession(Base):
     """伺服器端 session（cookie 帶隨機 token 對到這裡）。"""
     __tablename__ = "user_session"

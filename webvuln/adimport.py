@@ -41,6 +41,9 @@ FIELDS = ("employeeID", "SamAccountName", "DisplayName", "mail", "department", "
 REQUIRED = ("employeeID", "DisplayName", "mail", "Enabled")
 SRC_IMPORT = "ad_import"
 SRC_MANUAL = "manual"
+# 名錄完整性保護：這次檔案缺席的人超過 max(5, 目前啟用人數×30%) → 可能是部分名單，不標停用
+DIR_DISABLE_MIN = 5
+DIR_DISABLE_RATIO = 0.3
 _MAIL_RE = re.compile(r"^[A-Za-z0-9._%+'\-]+@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)+$")
 _CN_RE = re.compile(r"(?:^|,)\s*CN=((?:\\.|[^,\\])*)", re.IGNORECASE)
 
@@ -489,6 +492,17 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
                                                "before": dept_before[u.id] or "", "after": u.department or ""})
     rep["managers"] = [{"name": m["name"], "employee_id": m["employee_id"], "manager_name": m["manager_name"],
                         "manager_email": m["manager_email"], "status": m["manager_status"]} for m in rep["matched"]]
+    # 員工名錄（V2.113）：檔案裡有員編＋中文名的人全部刷新（含停用）；名單疑似不完整時不標停用
+    from . import directory
+    from .models import DirectoryEntry
+    in_file = {p["employee_id"] for p in idx["all"] if p.get("employee_id") and p.get("status") != ST_ERROR}
+    enabled_now = [e for e in db.execute(select(DirectoryEntry).where(DirectoryEntry.kind == directory.KIND_PERSON,
+                                                                     DirectoryEntry.enabled.is_(True))).scalars().all()]
+    n_absent = sum(1 for e in enabled_now if e.employee_id not in in_file)
+    allow = n_absent <= max(DIR_DISABLE_MIN, int(len(enabled_now) * DIR_DISABLE_RATIO))
+    rep["directory"] = directory.refresh_from_import(db, idx, known, blocked, now, allow_disable=allow)
+    if rep["directory"]["disable_skipped"]:
+        rep.setdefault("warnings", []).append("名錄裡有 %d 人這次檔案沒有（超過上限），可能是部分名單：這次不標停用" % n_absent)
     rep["token"] = tok
     if not apply:
         db.rollback()

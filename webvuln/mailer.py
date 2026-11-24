@@ -83,20 +83,37 @@ def _dept_admin_email(db: Session, department: Optional[str]) -> Optional[str]:
     return None
 
 
-def resolve_recipient_ex(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
-    """回 (to, mode, reason, ident)。ident＝resolve_owner 的結果；只有 mode=send 時 ident 才是收件人本人。"""
+def resolve_recipients(db: Session, owner: str, dept: Optional[str], cfg: dict) -> dict:
+    """負責人 → 收件人（V2.113）。回 {to:[...], mode, reason, rule, ident, notes}。
+    順序：①負責人本人（名錄／帳號）②負責人名＝群組名 → 群組信箱 ③設定的部門窗口（名錄的人）
+          ④部門窗口角色帳號（舊）⑤系統預設 ⑥略過。rule＝哪一條給的收件人（預覽顯示用）。"""
+    from . import directory
     ident = resolve_owner(db, owner)
     if ident["status"] == "ok":
-        return ident["email"], "send", "", ident
+        return {"to": [ident["email"]], "mode": "send", "reason": "", "rule": "本人", "ident": ident, "notes": []}
     conflict = ident["status"] == "conflict"
-    da = _dept_admin_email(db, dept)
-    if da:
-        return da, "fallback", (ident["reason"] if conflict else "查無負責人信箱，轉部門窗口"), ident
+    if not conflict:
+        g = directory.group_by_name(db, owner)
+        if g is not None and (g.email or "").strip():
+            return {"to": [g.email.strip()], "mode": "send", "reason": "", "rule": "群組信箱（%s）" % g.chinese_name,
+                    "ident": ident, "notes": []}
+    why = ident["reason"] if conflict else "查無負責人信箱"
+    wins, rule, notes = directory.dept_windows(db, dept)
+    if wins:
+        return {"to": wins, "mode": "fallback", "reason": "%s，轉部門窗口" % why.replace("，轉部門窗口", ""),
+                "rule": rule, "ident": ident, "notes": notes}
     gf = (cfg.get("global_fallback") or "").strip()
     if gf:
-        return gf, "fallback", ("%s；部門無窗口信箱，轉系統預設" % ident["reason"] if conflict
-                                else "查無負責人與窗口信箱，轉系統預設"), ident
-    return None, "skip", (ident["reason"] if conflict else "查無信箱"), ident
+        return {"to": [gf], "mode": "fallback", "reason": "%s；部門無窗口信箱，轉系統預設" % why.replace("，轉部門窗口", "")
+                if conflict else "查無負責人與窗口信箱，轉系統預設", "rule": "系統預設", "ident": ident, "notes": notes}
+    return {"to": [], "mode": "skip", "reason": ident["reason"] if conflict else "查無信箱", "rule": "寄不出",
+            "ident": ident, "notes": notes}
+
+
+def resolve_recipient_ex(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
+    """回 (to, mode, reason, ident)。to＝第一個收件人（相容舊呼叫）；多位窗口請用 resolve_recipients。"""
+    r = resolve_recipients(db, owner, dept, cfg)
+    return (r["to"][0] if r["to"] else None), r["mode"], r["reason"], r["ident"]
 
 
 def _resolve_recipient(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
