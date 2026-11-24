@@ -14,7 +14,7 @@ from webvuln.schemas import FindingIn, ImportIn
 MON = dt.datetime(2026, 10, 26, 8, 0)
 TODAY = MON.date()
 DEPT = "資訊架構部"
-MGR_DN = "CN=鄭建弘,OU=cs6000000,OU=Cathaysec,DC=cathaysec,DC=com,DC=tw"
+MGR_DN = "CN=趙主管,OU=ou1,OU=Corp,DC=corp,DC=test"
 COLS = list(adimport.FIELDS)
 
 
@@ -25,19 +25,19 @@ def _row(emp, name, mail, dept="資訊處資訊架構部", mgr=MGR_DN, enabled="
 
 def _base_rows():
     return [
-        _row("1001", "簡美雪 MIYUKI", "miyuki@corp.test"),
-        _row("1002", "林馥儀　EVELYN", "evelyn@corp.test"),          # 全形空白
-        _row("1003", "黃昱森", "yusen@corp.test"),
+        _row("1001", "陳小美 AMY", "miyuki@corp.test"),
+        _row("1002", "李小華　EVA", "evelyn@corp.test"),          # 全形空白
+        _row("1003", "王大同", "yusen@corp.test"),
         _row("1004", "王小明 MING", "ming1@corp.test", dept="網路部"),   # 同名 1
         _row("1005", "王小明", "ming2@corp.test", dept="系統部"),         # 同名 2
-        _row("2000", "鄭建弘 JOHN", "boss@corp.test", mgr=""),           # 主管
+        _row("2000", "趙主管 JOHN", "boss@corp.test", mgr=""),           # 主管
         _row("", "svc_backup", ""),                                    # 服務帳號
         _row("1006", "李停用", "gone@corp.test", enabled="FALSE"),       # 停用
         _row("1007", "張無信", ""),                                     # 在職沒信箱
     ]
 
 
-def _load(session, owners=("簡美雪", "林馥儀", "黃昱森", "王小明", "張無信", "DBA"), dept=DEPT):
+def _load(session, owners=("陳小美", "李小華", "王大同", "王小明", "張無信", "DBA"), dept=DEPT):
     fs = [FindingIn(sheet_key="s", close_status="未結案", department=dept, host="h%d" % i, plugin_id="p%d" % i,
                     severity="High", owner=o, remediation_due=(TODAY - dt.timedelta(days=5)).isoformat())
           for i, o in enumerate(owners)]
@@ -62,9 +62,9 @@ def _post(client, rows, apply=False, token=None, columns=COLS):
 
 # ── 名字正規化（共用）──
 @pytest.mark.parametrize("raw,want", [
-    ("簡美雪 MIYUKI", "簡美雪"), ("林馥儀 EVELYN", "林馥儀"), ("黃昱森", "黃昱森"), ("  黃昱森  ", "黃昱森"),
-    ("林馥儀　EVELYN", "林馥儀"), ("簡美雪MIYUKI", "簡美雪"), ("　陳大文　", "陳大文"), ("黃 紹育", "黃紹育"),
-    ("黃　紹育 ABC", "黃紹育"), ("svc_backup", ""), ("", ""), (None, ""), ("EVELYN 林馥儀", ""),
+    ("陳小美 AMY", "陳小美"), ("李小華 EVA", "李小華"), ("王大同", "王大同"), ("  王大同  ", "王大同"),
+    ("李小華　EVA", "李小華"), ("陳小美AMY", "陳小美"), ("　陳大文　", "陳大文"), ("周 志明", "周志明"),
+    ("周　志明 ABC", "周志明"), ("svc_backup", ""), ("", ""), (None, ""), ("EVA 李小華", ""),
 ])
 def test_norm_name(raw, want):
     assert names.norm_name(raw) == want
@@ -76,7 +76,7 @@ def test_owner_key_non_cjk():
 
 
 def test_manager_cn_and_enabled_strict():
-    assert adimport.manager_cn(MGR_DN) == "鄭建弘"
+    assert adimport.manager_cn(MGR_DN) == "趙主管"
     assert adimport.manager_cn(r"CN=Lin\, Amy,OU=x") == "Lin, Amy"
     assert adimport.parse_enabled("FALSE") is False and adimport.parse_enabled("true") is True
     assert adimport.parse_enabled(True) is True
@@ -114,19 +114,19 @@ def test_dry_run_writes_nothing_then_apply(session):
     _load(session)
     pv = adimport.run_import(session, _base_rows(), "ad.csv", "admin", apply=False, now=MON)
     assert pv["token"] and not pv["applied"] and len(pv["matched"]) == 3
-    assert any(c["name"] == "簡美雪" and c["after_to"] == "miyuki@corp.test" for c in pv["recipient_changes"])
+    assert any(c["name"] == "陳小美" and c["after_to"] == "miyuki@corp.test" for c in pv["recipient_changes"])
     assert session.query(User).count() == 0 and adimport.last_report(session) is None
     with pytest.raises(adimport.ImportError_):
         adimport.run_import(session, _base_rows(), "ad.csv", "admin", apply=True, token="bad")
     rep = adimport.run_import(session, _base_rows(), "ad.csv", "admin", apply=True, token=pv["token"], now=MON)
     assert rep["batch_id"] == 1 and "token" not in rep
-    assert _users(session)["簡美雪"].email == "miyuki@corp.test"
+    assert _users(session)["陳小美"].email == "miyuki@corp.test"
 
 
 def test_apply_rejected_if_state_changed(session):
     _load(session)
     pv = adimport.run_import(session, _base_rows(), "ad.csv", "admin", apply=False, now=MON)
-    session.add(User(username="x", display_name="黃昱森", email="y@corp.test", role=config.ROLE_USER, is_active=True))
+    session.add(User(username="x", display_name="王大同", email="y@corp.test", role=config.ROLE_USER, is_active=True))
     session.commit()
     with pytest.raises(adimport.ImportError_, match="STALE"):
         adimport.run_import(session, _base_rows(), "ad.csv", "admin", apply=True, token=pv["token"])
@@ -140,52 +140,52 @@ def test_apply_rejected_if_state_changed(session):
 def test_import_unique_ambiguous_notfound_nomail(session):
     _load(session)
     rep = _apply(session, _base_rows())
-    assert {r["name"] for r in rep["matched"]} == {"簡美雪", "林馥儀", "黃昱森"}
-    u = _users(session)["簡美雪"]
-    assert u.username == "mail:簡美雪" and u.password_hash is None and u.employee_id == "1001"
-    assert u.manager_name == "鄭建弘" and u.manager_email == "boss@corp.test" and u.email_source == "ad_import"
+    assert {r["name"] for r in rep["matched"]} == {"陳小美", "李小華", "王大同"}
+    u = _users(session)["陳小美"]
+    assert u.username == "mail:陳小美" and u.password_hash is None and u.employee_id == "1001"
+    assert u.manager_name == "趙主管" and u.manager_email == "boss@corp.test" and u.email_source == "ad_import"
     assert [a["name"] for a in rep["ambiguous"]] == ["王小明"] and "王小明" not in _users(session)
     assert {n["name"] for n in rep["notfound"]} == {"DBA"}
     assert [n["name"] for n in rep["nomail"]] == ["張無信"]
-    assert security.authenticate(session, "mail:簡美雪", "x") is None
+    assert security.authenticate(session, "mail:陳小美", "x") is None
 
 
 def test_same_name_counted_over_all_rows_including_disabled(session):
-    _load(session, owners=("黃昱森",))
-    rows = _base_rows() + [_row("1099", "黃昱森", "", enabled="FALSE")]   # 離職的同名者
+    _load(session, owners=("王大同",))
+    rows = _base_rows() + [_row("1099", "王大同", "", enabled="FALSE")]   # 離職的同名者
     rep = _apply(session, rows)
-    assert [a["name"] for a in rep["ambiguous"]] == ["黃昱森"]
+    assert [a["name"] for a in rep["ambiguous"]] == ["王大同"]
     cands = rep["ambiguous"][0]["candidates"]
     assert {c["employee_id"]: c["pickable"] for c in cands} == {"1003": True, "1099": False}
-    rows2 = _base_rows() + [_row("", "黃昱森 SVC", "")]                   # 沒員編的同名列也算
-    _load(session, owners=("黃昱森",))
-    assert [a["name"] for a in _apply(session, rows2)["ambiguous"]] == ["黃昱森"]
+    rows2 = _base_rows() + [_row("", "王大同 SVC", "")]                   # 沒員編的同名列也算
+    _load(session, owners=("王大同",))
+    assert [a["name"] for a in _apply(session, rows2)["ambiguous"]] == ["王大同"]
 
 
 def test_department_mismatch_held(session):
-    _load(session, owners=("黃昱森",), dept="財務部")
+    _load(session, owners=("王大同",), dept="財務部")
     rep = _apply(session, _base_rows())
     assert rep["ambiguous"] and "部門不符" in rep["ambiguous"][0]["reason"]
-    assert "黃昱森" not in _users(session)
+    assert "王大同" not in _users(session)
     # 已綁員編的帳號（之前確認過）不再擋
-    session.add(User(username="u3", display_name="黃昱森", employee_id="1003", role=config.ROLE_USER, is_active=True))
+    session.add(User(username="u3", display_name="王大同", employee_id="1003", role=config.ROLE_USER, is_active=True))
     session.commit()
     rep = _apply(session, _base_rows())
-    assert {m["name"] for m in rep["matched"]} == {"黃昱森"}
+    assert {m["name"] for m in rep["matched"]} == {"王大同"}
 
 
 def test_identity_conflict_not_overwritten_and_falls_back(session):
-    _load(session, owners=("黃昱森",))
-    session.add_all([User(username="u_old", display_name="黃昱森", email="old@corp.test", employee_id="0777",
+    _load(session, owners=("王大同",))
+    session.add_all([User(username="u_old", display_name="王大同", email="old@corp.test", employee_id="0777",
                           email_source="ad_import", role=config.ROLE_USER, is_active=True),
                      User(username="win", display_name="窗口", email="win@corp.test", department=DEPT,
                           role=config.ROLE_DEPT_ADMIN, is_active=True)])
     session.commit()
     rep = _apply(session, _base_rows())
-    assert [c["name"] for c in rep["conflicts"]] == ["黃昱森"]
-    u = _users(session)["黃昱森"]
+    assert [c["name"] for c in rep["conflicts"]] == ["王大同"]
+    u = _users(session)["王大同"]
     assert u.email == "old@corp.test" and u.employee_id == "0777" and u.ad_conflict
-    to, mode, reason = mailer._resolve_recipient(session, "黃昱森", DEPT, {})
+    to, mode, reason = mailer._resolve_recipient(session, "王大同", DEPT, {})
     assert to == "win@corp.test" and mode == "fallback" and "身分衝突" in reason
 
 
@@ -210,10 +210,10 @@ def test_confirm_pick_binds_emp_with_who_when(client, session):
 
 
 def test_disabled_pick_rejected(session):
-    _load(session, owners=("黃昱森",))
-    rep = _apply(session, _base_rows() + [_row("1099", "黃昱森", "x@corp.test", enabled="FALSE")])
+    _load(session, owners=("王大同",))
+    rep = _apply(session, _base_rows() + [_row("1099", "王大同", "x@corp.test", enabled="FALSE")])
     with pytest.raises(adimport.ImportError_):
-        adimport.confirm_pick(session, "黃昱森", "1099", rep["batch_id"], "admin")
+        adimport.confirm_pick(session, "王大同", "1099", rep["batch_id"], "admin")
 
 
 def test_same_name_auto_account_not_treated_as_pick(session):
@@ -228,20 +228,20 @@ def test_same_name_auto_account_not_treated_as_pick(session):
 
 
 def test_manual_and_legacy_email_never_overwritten_or_cleared(session):
-    _load(session, owners=("黃昱森", "簡美雪"))
-    session.add_all([User(username="u_m", display_name="黃昱森", email="hand@corp.test", email_source="manual",
+    _load(session, owners=("王大同", "陳小美"))
+    session.add_all([User(username="u_m", display_name="王大同", email="hand@corp.test", email_source="manual",
                           role=config.ROLE_USER, is_active=True),
-                     User(username="u_l", display_name="簡美雪", email="legacy@corp.test", role=config.ROLE_USER, is_active=True)])
+                     User(username="u_l", display_name="陳小美", email="legacy@corp.test", role=config.ROLE_USER, is_active=True)])
     session.commit()
     _apply(session, _base_rows())
     us = _users(session)
-    assert us["黃昱森"].email == "hand@corp.test" and us["簡美雪"].email == "legacy@corp.test"
+    assert us["王大同"].email == "hand@corp.test" and us["陳小美"].email == "legacy@corp.test"
     rows = _base_rows()
     rows[2]["Enabled"] = "FALSE"
     rows[0]["Enabled"] = "FALSE"
     rep = _apply(session, rows)
     us = _users(session)
-    assert us["黃昱森"].email == "hand@corp.test" and us["簡美雪"].email == "legacy@corp.test"
+    assert us["王大同"].email == "hand@corp.test" and us["陳小美"].email == "legacy@corp.test"
     assert all(not d["cleared"] for d in rep["departed"])
 
 
@@ -258,25 +258,25 @@ def test_clear_only_when_verified_disabled(session):
     _apply(session, _base_rows())
     rows = _base_rows()
     rows[0]["mail"] = "miyuki.new@corp.test"            # 信箱變了 → 更新
-    rows[1]["Enabled"] = "FALSE"                         # 林馥儀停用 → 清
-    rows = [r for r in rows if r["employeeID"] != "1003"]  # 黃昱森缺席 → 只回報
+    rows[1]["Enabled"] = "FALSE"                         # 李小華停用 → 清
+    rows = [r for r in rows if r["employeeID"] != "1003"]  # 王大同缺席 → 只回報
     rep = _apply(session, rows)
     us = _users(session)
-    assert us["簡美雪"].email == "miyuki.new@corp.test"
-    assert us["林馥儀"].email is None and "AD 已停用" in us["林馥儀"].email_note and us["林馥儀"].manager_email is None
-    assert us["黃昱森"].email == "yusen@corp.test"
+    assert us["陳小美"].email == "miyuki.new@corp.test"
+    assert us["李小華"].email is None and "AD 已停用" in us["李小華"].email_note and us["李小華"].manager_email is None
+    assert us["王大同"].email == "yusen@corp.test"
     assert [a["employee_id"] for a in rep["absent"]] == ["1003"]
-    assert {d["name"] for d in rep["departed"] if d["cleared"]} == {"林馥儀"}
+    assert {d["name"] for d in rep["departed"] if d["cleared"]} == {"李小華"}
     # 在職但沒信箱 → 只回報不清
     rows2 = _base_rows()
     rows2[0]["mail"] = ""
     rep = _apply(session, rows2)
-    assert _users(session)["簡美雪"].email == "miyuki.new@corp.test"
+    assert _users(session)["陳小美"].email == "miyuki.new@corp.test"
     assert any(n.get("employee_id") == "1001" for n in rep["nomail"])
 
 
 def test_manager_mapping_rules(session):
-    _load(session, owners=("簡美雪", "林馥儀", "黃昱森"))
+    _load(session, owners=("陳小美", "李小華", "王大同"))
     rows = _base_rows() + [_row("3001", "周主管", "", mgr=""), _row("3002", "吳主管", "w@corp.test", mgr="", enabled="FALSE"),
                            _row("3003", "陳主管", "c1@corp.test", mgr=""), _row("3004", "陳主管", "", mgr="", enabled="FALSE")]
     rows[1]["manager"] = "CN=周主管,OU=x"    # 主管沒信箱
@@ -284,18 +284,18 @@ def test_manager_mapping_rules(session):
     rows.append(_row("1010", "測試甲", "t@corp.test", mgr="CN=陳主管,OU=x"))   # 主管同名（含停用列）
     rep = _apply(session, rows)
     mg = {m["name"]: m for m in rep["managers"]}
-    assert mg["簡美雪"]["manager_email"] == "boss@corp.test"
-    assert mg["林馥儀"]["manager_email"] == "" and "沒有信箱" in mg["林馥儀"]["status"]
-    assert mg["黃昱森"]["manager_email"] == "" and "停用" in mg["黃昱森"]["status"]
+    assert mg["陳小美"]["manager_email"] == "boss@corp.test"
+    assert mg["李小華"]["manager_email"] == "" and "沒有信箱" in mg["李小華"]["status"]
+    assert mg["王大同"]["manager_email"] == "" and "停用" in mg["王大同"]["status"]
     idx = adimport.build_index(rows)
     assert "同名" in adimport.resolve_manager(idx, idx["by_emp"]["1010"])["status"]
     # 主管是自己 → 排除本人
-    idx = adimport.build_index([_row("2000", "鄭建弘", "boss@corp.test", mgr=MGR_DN)])
+    idx = adimport.build_index([_row("2000", "趙主管", "boss@corp.test", mgr=MGR_DN)])
     assert adimport.resolve_manager(idx, idx["by_emp"]["2000"])["status"] == "名單裡查無主管"
 
 
 def test_history_keeps_last_10(session):
-    _load(session, owners=("黃昱森",))
+    _load(session, owners=("王大同",))
     for i in range(12):
         _apply(session, _base_rows(), file_name="ad%d.csv" % i)
     h = adimport.history(session)
@@ -404,7 +404,7 @@ def _dun(session):
 
 
 def _setup_owners(session, overdue=True):
-    owners = ("簡美雪", "張無信")
+    owners = ("陳小美", "張無信")
     due = (TODAY - dt.timedelta(days=5)) if overdue else (TODAY + dt.timedelta(days=45))
     fs = [FindingIn(sheet_key="s", close_status="未結案", department=DEPT, host="h%d" % i, plugin_id="p%d" % i,
                     severity="High", owner=o, remediation_due=due.isoformat()) for i, o in enumerate(owners)]
@@ -420,8 +420,8 @@ def test_escalation_matrix(session, smtp, esc_on, overdue, test_mode):
     _setup_owners(session, overdue=overdue)
     _mail_setup(session, esc=esc_on, test_mode=test_mode)
     d = _dun(session)
-    ad, nm = d["簡美雪"], d["張無信"]          # 有 AD 主管／沒 AD 主管（To 轉窗口 → 用部門設定）
-    assert ad["ad_manager"] == {"name": "鄭建弘", "email": "boss@corp.test"} and nm["ad_manager"] is None
+    ad, nm = d["陳小美"], d["張無信"]          # 有 AD 主管／沒 AD 主管（To 轉窗口 → 用部門設定）
+    assert ad["ad_manager"] == {"name": "趙主管", "email": "boss@corp.test"} and nm["ad_manager"] is None
     assert nm["final_to_reason"].startswith("測試模式") if test_mode else nm["final_to_reason"].startswith("轉窗口")
     if not overdue:
         assert "無升級項目" in ad["final_cc_reason"] and ad["escalate_cc"] == []
@@ -452,11 +452,11 @@ def test_escalation_matrix(session, smtp, esc_on, overdue, test_mode):
 def test_fallback_to_window_never_uses_ad_manager(session, smtp):
     """To 轉窗口（身分衝突）時，不能從名字推 AD 主管當 CC。"""
     _setup_owners(session)
-    u = session.query(User).filter_by(display_name="簡美雪").one()
+    u = session.query(User).filter_by(display_name="陳小美").one()
     u.ad_conflict = "測試"
     session.commit()
     _mail_setup(session, esc=True)
-    d = _dun(session)["簡美雪"]
+    d = _dun(session)["陳小美"]
     assert d["mode"] == "fallback" and d["ad_manager"] is None and "boss@corp.test" not in d["cc"]
     assert d["escalate_cc"] == ["chief@corp.test"]
 
@@ -466,4 +466,4 @@ def test_no_ad_manager_and_no_dept_setting(session):
     _mail_setup(session, esc=True, dept_esc="")
     d = _dun(session)
     assert d["張無信"]["escalate_missing"] and d["張無信"]["final_cc_reason"] == "應升級但無主管可副本"
-    assert d["簡美雪"]["escalate_cc"] == ["boss@corp.test"]
+    assert d["陳小美"]["escalate_cc"] == ["boss@corp.test"]

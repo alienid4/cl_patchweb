@@ -58,7 +58,7 @@ def chinese_name(display_name: Any) -> str:
 
 
 def manager_cn(dn: Any) -> str:
-    """manager DN 的 CN 值（'CN=鄭建弘,OU=…' → 鄭建弘；處理 \\, 跳脫）。"""
+    """manager DN 的 CN 值（'CN=趙主管,OU=…' → 趙主管；處理 \\, 跳脫）。"""
     m = _CN_RE.search("" if dn is None else str(dn))
     if not m:
         return ""

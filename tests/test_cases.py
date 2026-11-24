@@ -167,7 +167,7 @@ def test_purge_orphans(session):
 def test_department_override_survives_reimport(session):
     f = FindingIn
     importer.create_batch(session, ImportIn(findings=[
-        f(host="h5", plugin_id="p5", sheet_key="s", owner="林楚諺", department="網路組", close_status="未結案"),
+        f(host="h5", plugin_id="p5", sheet_key="s", owner="張三豐", department="網路組", close_status="未結案"),
     ]))
     fid = session.query(Finding).one().id
     # 改部門(此負責人其實屬資訊架構部)
@@ -177,7 +177,7 @@ def test_department_override_survives_reimport(session):
     assert rows[0]["department"] == "資訊架構部"
     # 重匯(Excel 仍寫網路組) → 覆蓋套回，不被洗掉
     importer.create_batch(session, ImportIn(findings=[
-        f(host="h5", plugin_id="p5", sheet_key="s", owner="林楚諺", department="網路組", close_status="未結案"),
+        f(host="h5", plugin_id="p5", sheet_key="s", owner="張三豐", department="網路組", close_status="未結案"),
     ]))
     rows2 = query.find(session, status="未結案")
     assert rows2[0]["department"] == "資訊架構部"

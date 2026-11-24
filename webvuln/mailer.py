@@ -31,7 +31,7 @@ from .models import Finding, MailLog, User
 def resolve_owner(db: Session, owner: Optional[str]) -> dict:
     """負責人 → 唯一的收件身分（V2.111；To 和主管 CC 都從這一筆來，不各查各的）。
 
-    以 names.owner_key 比對啟用帳號的顯示名（「簡美雪 MIYUKI」＝「簡美雪」）。
+    以 names.owner_key 比對啟用帳號的顯示名（「陳小美 AMY」＝「陳小美」）。
     回 {status: ok/none/conflict, user, email, manager_name, manager_email, reason}：
       · 有人工指定（ad_bound_by）的帳號 → 只用它
       · 有身分衝突標記 → conflict（不直寄，轉窗口）
