@@ -13,7 +13,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -865,6 +867,7 @@ def api_list_users(db: Session = Depends(get_db), user: User = Depends(require_s
              "employee_id": u.employee_id, "ad_department": u.ad_department,
              "manager_name": u.manager_name, "manager_email": u.manager_email,
              "email_source": u.email_source, "email_note": u.email_note,
+             "ad_conflict": u.ad_conflict, "ad_bound_by": u.ad_bound_by,
              "email_checked_at": u.email_checked_at.isoformat(timespec="seconds") if u.email_checked_at else None}
             for u in rows]
 
@@ -1128,56 +1131,92 @@ def api_fetch_ad_mails(body: FetchMailsIn, request: Request, db: Session = Depen
 
 
 # ── 匯入 AD 名單（V2.111）：負責人從沒登入也收得到催辦信 ──
+_S256 = Annotated[str, StringConstraints(max_length=256)]
+
+
 class AdRowIn(BaseModel):
-    """只收這 7 欄；電話／分機等其他欄位直接丟掉（pydantic 預設忽略多餘欄位）。"""
-    employeeID: str | int | float | None = None
-    SamAccountName: str | int | float | None = None
-    DisplayName: str | None = None
-    mail: str | None = None
-    department: str | None = None
-    manager: str | None = None
-    Enabled: str | bool | int | None = None
+    """只收這 7 欄（＋列號）；其他欄位（電話／分機…）一律拒收。每欄最長 256 字。"""
+    model_config = ConfigDict(extra="forbid")
+    row_no: int | None = None
+    employeeID: _S256 | int | float | None          # 數字＝xlsx 數字格式（開頭 0 可能已掉）→ 列錯誤，不猜
+    DisplayName: _S256 | None
+    mail: _S256 | None
+    Enabled: _S256 | bool | None
+    SamAccountName: _S256 | None = None
+    department: _S256 | None = None
+    manager: _S256 | None = None
 
 
 class AdImportIn(BaseModel):
-    file_name: str | None = None
+    model_config = ConfigDict(extra="forbid")
+    file_name: _S256 | None = None
+    sheet: _S256 | None = None
+    columns: list[_S256]                 # 檔案標題列（檢查必要欄位）
     rows: list[AdRowIn]
+    apply: bool = False                  # False＝預覽（不寫入）；True＝套用（要帶預覽的 token）
+    token: _S256 | None = None
 
 
 @app.post("/api/users/ad-import")
-def api_ad_import(body: AdImportIn, request: Request, db: Session = Depends(get_db),
-                  user: User = Depends(require_super)):
+async def api_ad_import(request: Request, db: Session = Depends(get_db), user: User = Depends(require_super)):
+    clen = request.headers.get("content-length")
+    if clen and clen.isdigit() and int(clen) > config.UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="名單過大（上限 %d MB）" % (config.UPLOAD_MAX_BYTES // (1024 * 1024)))
+    raw = await request.body()
+    if len(raw) > config.UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="名單過大（上限 %d MB）" % (config.UPLOAD_MAX_BYTES // (1024 * 1024)))
+    try:
+        body = AdImportIn.model_validate_json(raw)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail="名單格式不符：%s" % "；".join(
+            "%s %s" % (".".join(str(x) for x in er.get("loc", ())), er.get("msg", "")) for er in e.errors()[:5]))
+    cols = [c.strip() for c in body.columns]
+    if len(set(c.lower() for c in cols)) != len(cols):
+        raise HTTPException(status_code=400, detail="標題列有重複欄位")
+    miss = [c for c in adimport.REQUIRED if c.lower() not in {x.lower() for x in cols}]
+    if miss:
+        raise HTTPException(status_code=400, detail="缺少必要欄位：" + "、".join(miss))
     if not body.rows:
         raise HTTPException(status_code=400, detail="名單是空的")
-    if len(body.rows) > 200000:
-        raise HTTPException(status_code=400, detail="名單超過 20 萬列，請確認檔案")
     rows = [r.model_dump() for r in body.rows]
-    rep = adimport.run_import(db, rows, body.file_name, getattr(user, "username", None))
-    security.log_audit(db, username=getattr(user, "username", None), action="ad_import",
-                       detail=adimport.summary_text(rep), ip=_client_ip(request))
+    who = getattr(user, "username", None)
+    try:
+        rep = adimport.run_import(db, rows, body.file_name, who, apply=body.apply, token=body.token, sheet=body.sheet)
+    except adimport.ImportError_ as e:
+        if str(e) == "STALE":
+            raise HTTPException(status_code=409, detail="預覽之後名單或帳號資料有變動，請重新預覽再套用")
+        raise HTTPException(status_code=400, detail=str(e))
+    if body.apply:
+        security.log_audit(db, username=who, action="ad_import", detail=adimport.summary_text(rep), ip=_client_ip(request))
     return rep
 
 
 @app.get("/api/users/ad-import/last")
 def api_ad_import_last(db: Session = Depends(get_db), user: User = Depends(require_super)):
-    return {"report": adimport.last_report(db)}
+    h = adimport.history(db)
+    return {"report": h[-1] if h else None,
+            "history": [{"batch_id": r.get("batch_id"), "at": r.get("at"), "by": r.get("by"), "file": r.get("file"),
+                         "rows_hash": r.get("rows_hash")} for r in h]}
 
 
 class AdPickIn(BaseModel):
-    name: str
-    employee_id: str
+    model_config = ConfigDict(extra="forbid")
+    name: _S256
+    employee_id: _S256
+    batch_id: int | None = None
 
 
 @app.post("/api/users/ad-import/confirm")
 def api_ad_import_confirm(body: AdPickIn, request: Request, db: Session = Depends(get_db),
                           user: User = Depends(require_super)):
-    """同名待確認：管理者指定是哪一位（之後再匯入會沿用這個指定）。"""
+    """同名待確認／部門不符／身分衝突：管理者指定是哪一位員編（記誰、何時；之後再匯入只認這個員編）。"""
+    who = getattr(user, "username", None)
     try:
-        res = adimport.confirm_pick(db, body.name, body.employee_id, getattr(user, "username", None))
-    except ValueError as e:
+        res = adimport.confirm_pick(db, body.name, body.employee_id, body.batch_id, who)
+    except adimport.ImportError_ as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="ad_import_pick",
-                       target="owner:%s" % body.name[:80], detail="employee_id=%s %s" % (body.employee_id, res["action"]),
+    security.log_audit(db, username=who, action="ad_import_pick", target="owner:%s" % body.name[:80],
+                       detail="employee_id=%s batch=%s %s" % (body.employee_id, body.batch_id, res["action"]),
                        ip=_client_ip(request))
     return res
 

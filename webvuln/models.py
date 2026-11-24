@@ -78,6 +78,10 @@ class User(Base):
     email_source: Mapped[str | None] = mapped_column(String(20))
     email_checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 最近一次跟 AD 名單核對的時間
     email_note: Mapped[str | None] = mapped_column(String(300))      # 信箱被清掉的原因（例：AD 已停用）
+    # 身分衝突（帳號已綁的員編 ≠ AD 唯一同名者）：有值＝這個名字的催辦信先轉部門窗口，直到管理者確認
+    ad_conflict: Mapped[str | None] = mapped_column(String(300))
+    ad_bound_by: Mapped[str | None] = mapped_column(String(100))     # 管理者人工指定「這個負責人＝這位員編」的人
+    ad_bound_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
 
 
 class UserSession(Base):

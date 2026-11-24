@@ -51,7 +51,8 @@ _ENSURE_COLUMNS = {
                  ("employee_id", "VARCHAR(50)"), ("ad_department", "VARCHAR(200)"),
                  ("manager_name", "VARCHAR(100)"), ("manager_email", "VARCHAR(200)"),
                  ("email_source", "VARCHAR(20)"), ("email_checked_at", "DATETIME"),
-                 ("email_note", "VARCHAR(300)")],
+                 ("email_note", "VARCHAR(300)"), ("ad_conflict", "VARCHAR(300)"),
+                 ("ad_bound_by", "VARCHAR(100)"), ("ad_bound_at", "DATETIME")],
     # row_key：每一列的穩定識別碼（2026-10-05，見 rowkey.py）
     "finding": [("row_key", "VARCHAR(500)")],
     # rules_version／import_report：規則版本與匯入檢核報告（V2.110，見 importcheck.py）

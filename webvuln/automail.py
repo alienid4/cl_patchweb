@@ -628,11 +628,13 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     continue
                 n_due = sum(1 for it in items if it["section"] == SEC_DUE)
                 n_esc = sum(1 for it in items if it["escalate"])
-                to1, mode, reason = mailer._resolve_recipient(db, owner, dept, email_cfg)
+                to1, mode, reason, ident = mailer.resolve_recipient_ex(db, owner, dept, email_cfg)
                 to = [to1] if to1 else []
                 cc = [c for c in cc_cfg if c not in to]
-                # 升級副本對象（V2.111）：負責人自己的 AD 主管優先；沒有才用部門設定的升級副本
-                mgr_name, mgr_mail = mailer.user_manager(db, owner) if owner != "（未指定）" else (None, None)
+                # 升級副本對象（V2.111）：負責人自己的 AD 主管優先；沒有才用部門設定的升級副本。
+                # 主管只取「收件人本人那一筆帳號」上的（To 轉窗口時不用名字去猜主管）
+                mgr_name, mgr_mail = ((ident["manager_name"], ident["manager_email"])
+                                      if mode == "send" and owner != "（未指定）" else (None, None))
                 owner_esc = [mgr_mail] if mgr_mail else esc_cc
                 esc_src = "ad" if mgr_mail else "dept"
                 esc_would = [c for c in owner_esc if c not in to and c not in cc] if n_esc else []   # 開關打開時會副本的主管
@@ -647,6 +649,17 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     esc_missing = "應升級但未設定主管"
                 elif n_esc and (mode == "skip" or not to):
                     esc_missing = "應升級但此信寄不出（%s）" % (reason or "查無信箱")
+                # 最後 To／CC＋原因（預覽用，V2.111）
+                to_why = ("寄不出（%s）" % (reason or "查無信箱")) if (mode == "skip" or not to) else (
+                    "本人" if mode == "send" else "轉窗口（%s）" % reason)
+                if not n_esc:
+                    cc_why = "無升級項目"
+                elif not owner_esc:
+                    cc_why = "應升級但無主管可副本"
+                elif not esc_on:
+                    cc_why = "開關關閉僅預覽（%s：%s）" % ("AD 主管" if esc_src == "ad" else "部門設定", "、".join(owner_esc))
+                else:
+                    cc_why = "AD 主管" if esc_src == "ad" else "部門設定"
                 body_args = (owner, items, today, days, site_url, reason if mode == "fallback" else "")
                 djobs.append({
                     "department": dept, "kind": KIND_DUN, "kind_label": KIND_LABEL[KIND_DUN],
@@ -657,6 +670,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     "escalate_would_cc": esc_would, "escalate_note": esc_note,
                     "ad_manager": ({"name": mgr_name or "", "email": mgr_mail} if mgr_mail else None),
                     "escalate_source": esc_src,
+                    "final_to": list(to), "final_cc": list(cc), "final_to_reason": to_why, "final_cc_reason": cc_why,
                     "subject": _dunning_subject(prefix, owner, days, n_due, len(items) - n_due, today),
                     "body": mailer.dunning_body(*body_args, escalate_cc=esc_applied, escalate_days=esc_days),
                     # 測試寄送走「主管副本已開」的版本（收件人一律改寄測試信箱），讓使用者開之前先驗證
@@ -1290,6 +1304,10 @@ def preview(db: Session, now: dt.datetime, departments: Optional[list] = None) -
         for j in jobs:
             j["actual_to"] = list(cfg.get("test_addresses") or []) if id(j) in send_ids else []
             j["actual_cc"] = []
+            if j["kind"] == KIND_DUN:   # 測試模式：最後 To＝測試信箱、CC 一律不寄
+                j["final_to"], j["final_cc"] = list(j["actual_to"]), []
+                j["final_to_reason"] = "測試模式改寄測試信箱（正式：%s）" % j.get("final_to_reason", "")
+                j["final_cc_reason"] = "測試模式不寄 CC（正式：%s）" % j.get("final_cc_reason", "")
     return {
         "jobs": jobs,
         "totals": {"mails": len(send), "skipped": len(jobs) - len(send),

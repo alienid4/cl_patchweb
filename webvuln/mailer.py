@@ -21,38 +21,52 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import config, query
+from . import config, names, query
 from .logic import CLOSE_OPEN, SUBMIT_STALE, overdue_days
 from .query import display_host
 from .models import Finding, MailLog, User
 
 
 # ── 收件人解析 ──
+def resolve_owner(db: Session, owner: Optional[str]) -> dict:
+    """負責人 → 唯一的收件身分（V2.111；To 和主管 CC 都從這一筆來，不各查各的）。
+
+    以 names.owner_key 比對啟用帳號的顯示名（「簡美雪 MIYUKI」＝「簡美雪」）。
+    回 {status: ok/none/conflict, user, email, manager_name, manager_email, reason}：
+      · 有人工指定（ad_bound_by）的帳號 → 只用它
+      · 有身分衝突標記 → conflict（不直寄，轉窗口）
+      · 同名多個帳號、信箱不同 → conflict（不猜）
+    """
+    out = {"status": "none", "user": None, "email": None, "manager_name": None, "manager_email": None, "reason": ""}
+    key = names.owner_key(owner)
+    if not key:
+        return out
+    us = [u for u in db.execute(select(User).where(User.is_active.is_(True))).scalars().all()
+          if names.owner_key(u.display_name) == key]
+    bound = [u for u in us if u.ad_bound_by and not u.ad_conflict]
+    if bound:
+        us = bound
+    elif any(u.ad_conflict for u in us):
+        c = next(u for u in us if u.ad_conflict)
+        out.update(status="conflict", reason="AD 身分衝突待確認（%s），轉部門窗口" % c.ad_conflict)
+        return out
+    withmail = [u for u in us if (u.email or "").strip()]
+    if not withmail:
+        return out
+    mails = {u.email.strip().lower() for u in withmail}
+    if len(mails) > 1:
+        out.update(status="conflict", reason="同名帳號 %d 個、信箱不同（待確認），轉部門窗口" % len(withmail))
+        return out
+    u = next((x for x in withmail if (x.manager_email or "").strip()), withmail[0])
+    out.update(status="ok", user=u, email=u.email.strip(),
+               manager_name=(u.manager_name or "").strip() or None,
+               manager_email=(u.manager_email or "").strip() or None)
+    return out
+
+
 def _user_email(db: Session, display_name: Optional[str]) -> Optional[str]:
-    """以負責人顯示名找啟用帳號的信箱（登入時由 AD mail 存入）。"""
-    name = (display_name or "").strip()
-    if not name:
-        return None
-    u = db.execute(
-        select(User).where(User.display_name == name, User.is_active.is_(True))
-    ).scalars().first()
-    return (u.email or "").strip() or None if u else None
-
-
-def user_manager(db: Session, display_name: Optional[str]) -> tuple:
-    """負責人的 AD 主管 (名字, 信箱)（匯入 AD 名單時存的，V2.111）；沒有回 (None, None)。
-    只認啟用帳號；AD 已停用／查無而被清掉信箱的帳號，主管欄也一併清掉（見 adimport._clear）。"""
-    name = (display_name or "").strip()
-    if not name:
-        return None, None
-    rows = db.execute(
-        select(User).where(User.display_name == name, User.is_active.is_(True))
-    ).scalars().all()
-    for u in rows:
-        em = (u.manager_email or "").strip()
-        if em:
-            return (u.manager_name or "").strip() or None, em
-    return None, None
+    """以負責人顯示名找收件信箱（見 resolve_owner）。"""
+    return resolve_owner(db, display_name)["email"]
 
 
 def _dept_admin_email(db: Session, department: Optional[str]) -> Optional[str]:
@@ -69,18 +83,25 @@ def _dept_admin_email(db: Session, department: Optional[str]) -> Optional[str]:
     return None
 
 
-def _resolve_recipient(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
-    """回 (to, mode, reason)。mode: send（負責人本人）/ fallback（轉窗口或系統預設）/ skip。"""
-    em = _user_email(db, owner)
-    if em:
-        return em, "send", ""
+def resolve_recipient_ex(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
+    """回 (to, mode, reason, ident)。ident＝resolve_owner 的結果；只有 mode=send 時 ident 才是收件人本人。"""
+    ident = resolve_owner(db, owner)
+    if ident["status"] == "ok":
+        return ident["email"], "send", "", ident
+    conflict = ident["status"] == "conflict"
     da = _dept_admin_email(db, dept)
     if da:
-        return da, "fallback", "查無負責人信箱，轉部門窗口"
+        return da, "fallback", (ident["reason"] if conflict else "查無負責人信箱，轉部門窗口"), ident
     gf = (cfg.get("global_fallback") or "").strip()
     if gf:
-        return gf, "fallback", "查無負責人與窗口信箱，轉系統預設"
-    return None, "skip", "查無信箱"
+        return gf, "fallback", ("%s；部門無窗口信箱，轉系統預設" % ident["reason"] if conflict
+                                else "查無負責人與窗口信箱，轉系統預設"), ident
+    return None, "skip", (ident["reason"] if conflict else "查無信箱"), ident
+
+
+def _resolve_recipient(db: Session, owner: str, dept: Optional[str], cfg: dict) -> tuple:
+    """回 (to, mode, reason)。mode: send（負責人本人）/ fallback（轉窗口或系統預設）/ skip。"""
+    return resolve_recipient_ex(db, owner, dept, cfg)[:3]
 
 
 # ── 清單 ──
