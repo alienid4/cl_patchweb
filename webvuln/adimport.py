@@ -30,7 +30,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import appsettings, config, mailer, names
+from . import appsettings, config, deptmap, mailer, names
 from .logic import CLOSE_DONE
 from .models import Finding, User
 from .query import latest_batch
@@ -218,13 +218,39 @@ def dept_plausible(ad_dept: str, depts: set) -> bool:
     return any(a == d or a in d or d in a for d in depts)
 
 
+def dept_ok(ad_dept: str, depts: set, known: list) -> bool:
+    """部門不符檢查：AD 部門能對應到 Excel 短名 → 用對應結果比；對不到才退回舊的互相包含比對。"""
+    if not depts:
+        return True
+    mapped, _ = deptmap.map_ad_department(ad_dept, known)
+    if mapped:
+        return deptmap.norm_dept(mapped) in {deptmap.norm_dept(d) for d in depts}
+    return dept_plausible(ad_dept, depts)
+
+
+def dept_mapping_report(idx: dict, known: list) -> list:
+    """「部門對應」頁：檔案裡每個原始 AD 部門 → 對應結果（含筆數）。"""
+    agg: dict[str, dict] = {}
+    for p in idx["all"]:
+        raw = (p.get("department") or "").strip()
+        if not raw:
+            continue
+        ent = agg.get(raw)
+        if ent is None:
+            d = deptmap.map_detail(raw, known)
+            ent = agg[raw] = {"raw": raw, "mapped": d["mapped"] or "", "reason": d["reason"],
+                              "candidates": d["candidates"], "count": 0}
+        ent["count"] += 1
+    return sorted(agg.values(), key=lambda e: (bool(e["mapped"]), -e["count"], e["raw"]))
+
+
 def _keep_email(u: User) -> bool:
     """手填、或來源不明的舊信箱（AD 登入帶入／舊版補的）→ 視同手填，不覆蓋、不清。"""
     return bool((u.email or "").strip()) and u.email_source != SRC_IMPORT
 
 
 def _apply(db: Session, key: str, cand: dict, now: dt.datetime, user: Optional[User] = None,
-           bound_by: Optional[str] = None) -> tuple[User, str]:
+           bound_by: Optional[str] = None, known: Optional[list] = None) -> tuple[User, str]:
     u = user
     action = ""
     if u is None:
@@ -252,7 +278,7 @@ def _apply(db: Session, key: str, cand: dict, now: dt.datetime, user: Optional[U
     u.email_note = None
     u.ad_conflict = None
     u.employee_id = cand["employee_id"]
-    u.ad_department = cand.get("department") or None
+    deptmap.apply_department(u, cand.get("department"), known if known is not None else deptmap.known_departments(db))
     u.manager_name = cand.get("manager_name") or None
     u.manager_email = cand.get("manager_email") or None
     u.email_checked_at = now
@@ -318,11 +344,13 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     owners = _owners(db)
     before = {k: _recipient_view(db, k) for k, _ in owners}
     depts = _owner_depts(db)
+    known = deptmap.known_departments(db)
     rep: dict = {"at": now.isoformat(timespec="seconds"), "file": (file_name or "")[:200], "sheet": (sheet or "")[:100],
                  "by": who or "", "rows_hash": rh, "rows": len(rows or []), "counts": idx["counts"], "owners": len(owners),
                  "matched": [], "ambiguous": [], "conflicts": [], "notfound": [], "absent": [], "nomail": [],
                  "departed": [], "refreshed": [], "managers": [], "errors": idx["errors"][:2000],
-                 "recipient_changes": [], "confirmations": [], "applied": bool(apply)}
+                 "recipient_changes": [], "confirmations": [], "applied": bool(apply),
+                 "dept_map": dept_mapping_report(idx, known)}
     handled: set[int] = set()
     for u in db.execute(select(User)).scalars().all():   # 衝突每次重算
         u.ad_conflict = None
@@ -336,7 +364,7 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
             p = idx["by_emp"].get(b.employee_id)
             if p is not None and p["status"] == ST_OK:
                 cv = _cand(idx, p)
-                _, action = _apply(db, key, cv, now, user=b)
+                _, action = _apply(db, key, cv, now, user=b, known=known)
                 handled.add(b.id)
                 rep["matched"].append(_row(key, cv, action, "人工指定（%s）" % b.ad_bound_by))
             continue   # 停用／缺席由下面的帳號迴圈處理
@@ -376,12 +404,14 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
                                          "accounts": [{"username": u.username, "employee_id": "", "email": u.email or ""} for u in free],
                                          "candidates": [cv]})
                 continue
-            if not dept_plausible(p["department"], depts.get(key, set())):
-                rep["ambiguous"].append({"name": key, "reason": "部門不符（AD：%s；弱點：%s）" % (
-                    p["department"] or "空白", "、".join(sorted(depts.get(key, set())))), "candidates": [cv]})
+            if not dept_ok(p["department"], depts.get(key, set()), known):
+                mp, _ = deptmap.map_ad_department(p["department"], known)
+                rep["ambiguous"].append({"name": key, "reason": "部門不符（AD：%s%s；弱點：%s）" % (
+                    p["department"] or "空白", "→" + mp if mp else "", "、".join(sorted(depts.get(key, set())))),
+                    "candidates": [cv]})
                 continue
             target = free[0] if free else None
-        u, action = _apply(db, key, cv, now, user=target)
+        u, action = _apply(db, key, cv, now, user=target, known=known)
         db.flush()
         handled.add(u.id)
         rep["matched"].append(_row(key, cv, action, "唯一" if not same else "員編相同"))
@@ -399,7 +429,7 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
         if p["status"] == ST_OK:
             cv = _cand(idx, p)
             before_mail, before_mgr = u.email, u.manager_email
-            _, action = _apply(db, u.display_name or "", cv, now, user=u)
+            _, action = _apply(db, u.display_name or "", cv, now, user=u, known=known)
             if before_mail != u.email or before_mgr != u.manager_email or action not in ("不變",):
                 rep["refreshed"].append({"username": u.username, "name": u.display_name or "",
                                          "employee_id": p["employee_id"], "mail": p["mail"], "action": action})
