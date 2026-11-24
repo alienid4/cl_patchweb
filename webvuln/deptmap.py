@@ -101,3 +101,35 @@ def apply_department(u, ad_dept, known: Iterable[str]) -> Optional[str]:
     if mapped:
         u.department_source = SRC_AUTO
     return None
+
+
+def looks_like_ad_long_name(s) -> bool:
+    t = ("" if s is None else str(s)).strip()
+    return bool(t) and bool(_TRAIL_CODE.search(t))
+
+
+def cleanup_legacy(db: Session) -> int:
+    """一次性清理（V2.112，開機時跑，冪等）：舊版 AD 登入把 AD 長名直接寫進 department（來源不明）。
+    來源不明、且部門＝自己的原始 AD 部門或長得像 AD 長名（結尾有代碼括號）→ 當成自動：對得到就改成短名（ad_auto），
+    對不到就不動。V2.112 以後在帳號與權限手填的（manual）一律不碰。回改了幾筆。"""
+    from .models import User
+    known = None
+    n = 0
+    for u in db.execute(select(User).where(User.department_source.is_(None))).scalars().all():
+        dep = (u.department or "").strip()
+        if not dep:
+            continue
+        if not (dep == (u.ad_department or "").strip() or looks_like_ad_long_name(dep)):
+            continue
+        if known is None:
+            known = known_departments(db)
+        mapped, _ = map_ad_department(dep, known)
+        if not mapped:
+            continue
+        u.ad_department = u.ad_department or dep
+        u.department = mapped
+        u.department_source = SRC_AUTO
+        n += 1
+    if n:
+        db.commit()
+    return n

@@ -144,3 +144,28 @@ def test_window_resolution_after_mapping(session):
     session.commit()
     to, mode, reason = mailer._resolve_recipient(session, "無信箱者", "資訊架構部", {})
     assert to == "win@corp.test" and mode == "fallback"
+
+
+def test_legacy_cleanup_idempotent(engine, session):
+    from webvuln import db as dbmod
+    from webvuln.models import AuditLog
+    _batch(session)
+    session.add_all([
+        User(username="a", display_name="甲", department="資訊管理處資訊架構部(6110000)"),               # 長名、來源不明 → 改
+        User(username="b", display_name="乙", department="資訊處資訊架構部", ad_department="資訊處資訊架構部"),  # 等於原始 AD 值 → 改
+        User(username="c", display_name="丙", department="資訊管理處資訊架構部(6110000)", department_source="manual"),  # 手填 → 不碰
+        User(username="d", display_name="丁", department="資訊架構部"),                                   # 一般短名 → 不碰
+        User(username="e", display_name="戊", department="人資處招募部(9)"),                               # 對不到 → 不動
+    ])
+    session.commit()
+    dbmod.init_db(engine)
+    dbmod.init_db(engine)   # 第二次不再改
+    session.expire_all()
+    u = {x.username: x for x in session.query(User).all()}
+    assert (u["a"].department, u["a"].department_source, u["a"].ad_department) == ("資訊架構部", "ad_auto", "資訊管理處資訊架構部(6110000)")
+    assert (u["b"].department, u["b"].department_source) == ("資訊架構部", "ad_auto")
+    assert u["c"].department == "資訊管理處資訊架構部(6110000)" and u["c"].department_source == "manual"
+    assert u["d"].department == "資訊架構部" and u["d"].department_source is None
+    assert u["e"].department == "人資處招募部(9)" and u["e"].department_source is None
+    logs = session.query(AuditLog).filter_by(action="dept_legacy_cleanup").all()
+    assert len(logs) == 1 and "2 筆" in logs[0].detail
