@@ -178,7 +178,7 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
 
     # 負責人名：emp_to_owner 覆寫優先，否則用 AD displayName，再退回員編
     owner_name = (cfg.get("emp_to_owner") or {}).get(login) or attrs.get("name") or login
-    department = attrs.get("department")
+    department = deptmap.clean(attrs.get("department")) or None
     email = (attrs.get("email") or "").strip() or None
     is_super = login in (cfg.get("super_admins") or [])
 
@@ -190,7 +190,8 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
                  is_active=True)
         session.add(u)
         if department:
-            deptmap.apply_department(u, department, deptmap.known_departments(session))
+            deptmap.apply_department(u, department, deptmap.known_departments(session), db=session,
+                                     trigger="login", who=login)
     else:
         if not u.is_active:
             return None, "此帳號已停用，請聯絡管理員"
@@ -198,8 +199,9 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
         u.display_name = owner_name
         if email:
             u.email = email
-        if department:   # 部門只在空白或上次也是自動對應時才改；手填／來源不明的不動（V2.112）
-            deptmap.apply_department(u, department, deptmap.known_departments(session))
+        if department:   # 部門只在空白或上次也是自動對應時才改；手填／來源不明、窗口／管理員不動（V2.112）
+            deptmap.apply_department(u, department, deptmap.known_departments(session), db=session,
+                                     trigger="login", who=login)
         if is_super and config.canon_role(u.role) != config.ROLE_SUPER:
             u.role = config.ROLE_SUPER
     session.commit()

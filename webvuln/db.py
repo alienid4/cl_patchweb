@@ -96,14 +96,14 @@ def init_db(target_engine: Engine | None = None) -> None:
 
 def _cleanup_legacy_departments(eng: Engine) -> None:
     """V2.112 一次性：舊版 AD 登入寫進的 AD 長名部門 → 自動對應成 Excel 短名（冪等；失敗不影響開機）。"""
-    from . import deptmap, security
+    from . import deptmap
     s = Session(bind=eng, autoflush=False, expire_on_commit=False)
     try:
-        n = deptmap.cleanup_legacy(s)
-        if n:
-            print(f"[deptmap] 舊 AD 長名部門自動對應 {n} 筆")
-            security.log_audit(s, username="(系統)", action="dept_legacy_cleanup",
-                               detail="舊 AD 長名部門自動對應成 Excel 短名 %d 筆" % n)
+        res = deptmap.cleanup_legacy(s)   # 資料＋稽核同一個 commit（在函式裡）
+        if res["skipped_reason"]:
+            print(f"[deptmap] 舊部門清理略過：{res['skipped_reason']}")
+        if res["changed"] or res["conflicts"]:
+            print(f"[deptmap] 舊 AD 長名部門自動對應 {res['changed']} 筆；原始值不一致未改 {len(res['conflicts'])} 筆")
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[deptmap] !! 舊部門清理失敗：{e!r}")
