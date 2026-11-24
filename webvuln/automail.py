@@ -174,6 +174,7 @@ def get_settings(db: Session) -> dict:
 def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
     # 已存過的部門即使這次匯入沒有了也放行（不然改別的設定會被擋）；新加的部門才檢查存在
     known = set(query.departments(db)) | {d.get("department") for d in (prev or []) if isinstance(d, dict)}
+    prev_map = {d.get("department"): d for d in (prev or []) if isinstance(d, dict)}
     out, seen = [], set()
     for d in (raw or []):
         if not isinstance(d, dict):
@@ -191,15 +192,16 @@ def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
             "escalate_cc": check_emails(split_emails(d.get("escalate_cc")), "%s 的升級副本（主管）" % name),
             "send_inventory": _to_bool(d.get("send_inventory", True)),
             "send_dunning": _to_bool(d.get("send_dunning", True)),
-            # 部門窗口（收件人，V2.113）：從名錄挑；跟帳號角色無關
-            "windows": _clean_windows(db, d.get("windows")),
+            # 部門窗口（收件人，V2.113）：從名錄挑；跟帳號角色無關。沒帶 windows＝沿用；帶空清單＝清掉
+            "windows": (_clean_windows(db, d.get("windows"), prev_map.get(name, {}).get("windows"))
+                        if "windows" in d else list(prev_map.get(name, {}).get("windows") or [])),
         })
     return out
 
 
-def _clean_windows(db: Session, raw) -> list:
+def _clean_windows(db: Session, raw, prev=None) -> list:
     from . import directory
-    return directory.clean_windows(db, raw)
+    return directory.clean_windows(db, raw, prev)
 
 
 def save_settings(db: Session, patch: dict, now: Optional[dt.datetime] = None) -> dict:
@@ -416,17 +418,21 @@ def _dept_entries(cfg: dict, departments: Optional[list] = None, force: bool = F
     return out
 
 
-def _inventory_recipients_ex(db: Session, dept: str) -> tuple[list, str, list]:
+def _inventory_recipients_ex(db: Session, dept: str, windows: Optional[list] = None) -> tuple[list, str, list]:
     """盤點週報收件人（V2.113）：①設定的部門窗口（名錄）②部門窗口角色帳號（舊）＋本部門有開「每週週報」的帳號。
     回 (信箱, 依據, 略過說明)。"""
     from . import directory
-    out, rule, notes = directory.dept_windows(db, dept)
-    out = list(out)
+    out, rule, notes = directory.dept_windows(db, dept, windows)
+    out, notes = list(out), list(notes)
     rows = db.execute(select(User).where(User.department == dept, User.is_active.is_(True))).scalars().all()
     extra = False
     for u in rows:
         em = (u.email or "").strip()
         if em and u.weekly_report and em not in out:
+            why = directory.disabled_reason(db, u)   # 開週報的人：名錄顯示停用 → 排除
+            if why:
+                notes.append(why + "，略過")
+                continue
             out.append(em)
             extra = True
     if extra:
@@ -582,7 +588,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
             except Exception:  # noqa: BLE001
                 rep["compare"] = None
             att = rep["attention"] = _inventory_attention(rep)
-            to, inv_rule, inv_notes = _inventory_recipients_ex(db, dept)
+            to, inv_rule, inv_notes = _inventory_recipients_ex(db, dept, ent.get("windows") or [])
             mode, reason = "send", ""
             if not to:
                 gf = (email_cfg.get("global_fallback") or "").strip()
@@ -613,7 +619,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
             jobs.append({
                 "department": dept, "kind": KIND_INV, "kind_label": KIND_LABEL[KIND_INV],
                 "label": "%s 部門窗口" % dept, "to": to, "cc": [c for c in cc_cfg if c not in to],
-                "final_to": list(to), "final_cc": [c for c in cc_cfg if c not in to],
+                "final_to": list(to), "final_cc": [c for c in cc_cfg if c not in to], "to_rule": inv_rule,
                 "final_to_reason": inv_rule + (("（%s）" % "；".join(inv_notes)) if inv_notes else ""),
                 "final_cc_reason": "部門設定的 CC" if cc_cfg else "無",
                 "mode": mode, "reason": reason, "count": rep.get("unresolved", 0),
@@ -651,7 +657,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     continue
                 n_due = sum(1 for it in items if it["section"] == SEC_DUE)
                 n_esc = sum(1 for it in items if it["escalate"])
-                rr = mailer.resolve_recipients(db, owner, dept, email_cfg)
+                rr = mailer.resolve_recipients(db, owner, dept, email_cfg, ent.get("windows") or [])
                 to, mode, reason, ident, to_rule = list(rr["to"]), rr["mode"], rr["reason"], rr["ident"], rr["rule"]
                 if rr["notes"]:
                     reason = "；".join(([reason] if reason else []) + rr["notes"])
@@ -696,6 +702,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     "ad_manager": ({"name": mgr_name or "", "email": mgr_mail} if mgr_mail else None),
                     "escalate_source": esc_src,
                     "final_to": list(to), "final_cc": list(cc), "final_to_reason": to_why, "final_cc_reason": cc_why,
+                    "to_rule": to_rule,
                     "subject": _dunning_subject(prefix, owner, days, n_due, len(items) - n_due, today),
                     "body": mailer.dunning_body(*body_args, escalate_cc=esc_applied, escalate_days=esc_days),
                     # 測試寄送走「主管副本已開」的版本（收件人一律改寄測試信箱），讓使用者開之前先驗證

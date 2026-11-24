@@ -45,7 +45,11 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
                         now: dt.datetime, allow_disable: bool) -> dict:
     """從 AD 名單（build_index 的結果）刷新 person。不 commit（跟著匯入交易）。"""
     from .adimport import resolve_manager
-    res = {"added": 0, "updated": 0, "disabled": 0, "disable_skipped": False}
+    res = {"added": 0, "updated": 0, "disabled": 0, "disable_skipped": False, "conflicts": []}
+    # 員編重複且內容不同（build_index 標成錯誤）→ 這些人這次不刷新、也不因「缺席」被標停用，列衝突（不取第一列）
+    conflict_emps = sorted({p["employee_id"] for p in idx["all"]
+                            if p.get("employee_id") and "員編重複且內容不同" in (p.get("errors") or [])})
+    res["conflicts"] = conflict_emps
     have = {e.employee_id: e for e in db.execute(select(DirectoryEntry).where(DirectoryEntry.kind == KIND_PERSON)).scalars().all()}
     seen = set()
     for p in idx["all"]:
@@ -69,7 +73,7 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
                 setattr(e, k, v)
             e.updated_at = now
             res["updated"] += 1
-    absent = [e for k, e in have.items() if k not in seen and e.enabled]
+    absent = [e for k, e in have.items() if k not in seen and k not in conflict_emps and e.enabled]
     if absent and not allow_disable:
         res["disable_skipped"] = True
     else:
@@ -78,35 +82,36 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
             e.updated_at = now
             res["disabled"] += 1
     db.flush()
-    _refresh_window_snapshots(db)
     return res
 
 
-def _refresh_window_snapshots(db: Session) -> None:
-    """自動寄信部門設定裡的部門窗口：用名錄刷新信箱快照（不 commit）。"""
-    from . import appsettings, automail
-    from .models import AppSetting
-    saved = appsettings.get_json(db, automail.KEY, {}) or {}
-    deps = saved.get("departments") if isinstance(saved, dict) else None
-    if not deps:
-        return
-    changed = False
-    for d in deps:
-        for w in (d.get("windows") or []) if isinstance(d, dict) else []:
-            p = person_by_emp(db, w.get("employee_id"))
-            if p is not None:
-                new = {"name": p.chinese_name, "email": p.email or "", "enabled": bool(p.enabled)}
-                if any(w.get(k) != v for k, v in new.items()):
-                    w.update(new)
-                    changed = True
-    if changed:
-        import json
-        row = db.execute(select(AppSetting).where(AppSetting.key == automail.KEY)).scalars().first()
-        if row is not None:
-            row.value = json.dumps(saved, ensure_ascii=False)
-
-
 # ── 查詢 ──
+def disabled_reason(db: Session, u) -> Optional[str]:
+    """帳號有綁員編、名錄說這個人已停用 → 回原因（所有 To／CC 都要排除）；沒綁員編或名錄沒這人 → None。"""
+    emp = (getattr(u, "employee_id", None) or "").strip()
+    if not emp:
+        return None
+    p = person_by_emp(db, emp)
+    if p is not None and not p.enabled:
+        return "%s 名錄顯示已停用" % (getattr(u, "display_name", None) or getattr(u, "username", ""))
+    return None
+
+
+def email_disabled(db: Session, em: Optional[str]) -> bool:
+    """這個信箱在名錄只屬於已停用的人（例如 AD 主管離職）→ True。"""
+    em = (em or "").strip().lower()
+    if not em:
+        return False
+    rows = [e for e in db.execute(select(DirectoryEntry).where(DirectoryEntry.kind == KIND_PERSON)).scalars().all()
+            if (e.email or "").strip().lower() == em]
+    return bool(rows) and not any(e.enabled for e in rows)
+
+
+def group_key(name) -> str:
+    return names.owner_key(name)
+
+
+
 def person_by_emp(db: Session, emp) -> Optional[DirectoryEntry]:
     emp = (emp or "").strip() if isinstance(emp, str) else ""
     if not emp:
@@ -126,26 +131,29 @@ def persons_by_name(db: Session, name, enabled_only: bool = True) -> list[Direct
 
 
 def group_by_name(db: Session, name, enabled_only: bool = True) -> Optional[DirectoryEntry]:
-    key = names.collapse(name)
+    key = group_key(name)
     if not key:
         return None
-    for g in db.execute(select(DirectoryEntry).where(DirectoryEntry.kind == KIND_GROUP)).scalars().all():
-        if names.collapse(g.chinese_name) == key and (g.enabled or not enabled_only):
-            return g
-    return None
+    q = select(DirectoryEntry).where(DirectoryEntry.kind == KIND_GROUP, DirectoryEntry.group_key == key)
+    g = db.execute(q).scalars().first()
+    if g is None or (enabled_only and not g.enabled):
+        return None
+    return g
 
 
 def _mask(emp: Optional[str], full: bool) -> str:
-    """員編遮罩：非最高管理員只看末 4 碼。"""
+    """員編遮罩：非最高管理員只看末 4 碼；4 碼以下整個不顯示。"""
     emp = emp or ""
-    return emp if full else ("*" * max(0, len(emp) - 4) + emp[-4:])
+    if full:
+        return emp
+    return "" if len(emp) <= 4 else "*" * (len(emp) - 4) + emp[-4:]
 
 
 def search(db: Session, q: str, full: bool) -> list[dict]:
     """名錄搜尋：只回啟用的人＋啟用的群組；最多 20 筆。排序：完全相同 → 開頭相同 → 包含；同分依名字。"""
     t = names.collapse(q)
     key = names.owner_key(q) or t
-    if not t:
+    if len(t) < 2:   # 至少 2 個字
         return []
     out = []
     rows = db.execute(select(DirectoryEntry).where(DirectoryEntry.enabled.is_(True))).scalars().all()
@@ -168,11 +176,18 @@ def search(db: Session, q: str, full: bool) -> list[dict]:
     out.sort(key=lambda x: x[:4])
     res = []
     for rank, _, nm, _, e in out[:SEARCH_LIMIT]:
+        # pick_id＝名錄列的不透明 id（不外露員編）；不給信箱、主管
         res.append({"kind": e.kind, "name": nm, "department": e.department or e.ad_department or "",
                     "employee_id": _mask(e.employee_id, full) if e.kind == KIND_PERSON else "",
-                    "pick_id": (e.employee_id if e.kind == KIND_PERSON else "g:%d" % e.id),
-                    "email": (e.email or "") if full else ""})
+                    "pick_id": "d:%d" % e.id})
     return res
+
+
+def by_pick(db: Session, pick_id: Optional[str]) -> Optional[DirectoryEntry]:
+    t = (pick_id or "").strip()
+    if not t.startswith("d:") or not t[2:].isdigit():
+        return None
+    return db.get(DirectoryEntry, int(t[2:]))
 
 
 def listing(db: Session) -> list[dict]:
@@ -205,9 +220,12 @@ def save_group(db: Session, gid: Optional[int], name: str, email: str, departmen
     dep = names.collapse(department) or None
     if dep and dep not in departments(db):
         raise ValueError(DEPT_REQUIRED)
+    gk = group_key(nm)
     other = group_by_name(db, nm, enabled_only=False)
     if other is not None and other.id != gid:
         raise ValueError("群組名稱重複：%s" % nm)
+    if persons_by_name(db, nm, enabled_only=False):
+        raise ValueError("群組名稱跟名錄裡的人同名：%s（請改用群組專用名稱）" % nm)
     if gid:
         g = db.get(DirectoryEntry, gid)
         if g is None or g.kind != KIND_GROUP:
@@ -216,7 +234,8 @@ def save_group(db: Session, gid: Optional[int], name: str, email: str, departmen
         g = DirectoryEntry(kind=KIND_GROUP, source="manual")
         db.add(g)
     g.chinese_name, g.display_name, g.email, g.department, g.enabled, g.updated_at = nm, nm, em, dep, bool(enabled), now
-    db.commit()
+    g.group_key = gk
+    db.flush()   # 不 commit：呼叫端加稽核後一起 commit（同一個交易；group_key 唯一限制在這裡就會擋下）
     return g
 
 
@@ -227,13 +246,14 @@ def check_owner(db: Session, new_owner: Optional[str], current: Optional[str], p
     v = names.collapse(new_owner)
     if not v or v == names.collapse(current) or not active(db):
         return out
+    picked = by_pick(db, pick_id) if pick_id else None
     g = group_by_name(db, v)
-    if g is not None and (not pick_id or pick_id == "g:%d" % g.id):
+    if g is not None and (picked is None or picked.id == g.id):   # 群組優先（群組名不會跟名錄的人同名）
         out["kind"] = KIND_GROUP
         return out
     ps = [p for p in persons_by_name(db, v) if p.chinese_name == v]   # 要跟名錄名字完全相同（「陳小美X」不算）
     if pick_id:
-        ps = [p for p in ps if p.employee_id == pick_id]
+        ps = [p for p in ps if picked is not None and p.id == picked.id]
     if not ps:
         return {"ok": False, "error": OWNER_REQUIRED, "kind": "", "person": None}
     if len(ps) > 1:
@@ -266,27 +286,30 @@ def link_account(db: Session, p: DirectoryEntry, who: Optional[str], now: Option
              manager_email=p.manager_email, email_checked_at=now)
     deptmap.apply_department(u, p.ad_department, deptmap.known_departments(db), db=db, trigger="owner_pick", who=who)
     db.add(u)
-    db.commit()
+    db.flush()   # 不 commit：跟疊加層、稽核同一個交易
     return "已建只收信帳號"
 
 
 # ── 部門窗口（收件人）──
-def dept_windows(db: Session, dept: Optional[str]) -> tuple[list, str, list]:
-    """(信箱清單, 依據, 略過說明)。順序：①自動寄信設定的部門窗口（名錄啟用且有信箱）②部門窗口角色帳號（舊）。"""
+def dept_windows(db: Session, dept: Optional[str], windows: Optional[list] = None) -> tuple[list, str, list]:
+    """(信箱清單, 依據, 略過說明)。順序：①設定的部門窗口（名錄在職、有信箱；信箱寄送當下從名錄取）
+    ②部門窗口角色帳號（舊；有綁員編且名錄顯示停用的排除）。windows＝呼叫端那一份設定快照（None＝自己讀）。"""
     dept = (dept or "").strip()
     if not dept:
         return [], "", []
-    from . import automail
     notes = []
-    try:
-        ent = next((d for d in automail.get_settings(db).get("departments") or []
-                    if isinstance(d, dict) and d.get("department") == dept), None)
-    except Exception:  # noqa: BLE001
-        ent = None
+    if windows is None:
+        from . import automail
+        try:
+            ent = next((d for d in automail.get_settings(db).get("departments") or []
+                        if isinstance(d, dict) and d.get("department") == dept), None)
+        except Exception:  # noqa: BLE001
+            ent = None
+        windows = (ent or {}).get("windows") or []
     emails = []
-    for w in (ent or {}).get("windows") or []:
+    for w in windows or []:
         p = person_by_emp(db, w.get("employee_id"))
-        label = (w.get("name") or "") + "（" + _mask(w.get("employee_id"), False) + "）"
+        label = (w.get("name") or (p.chinese_name if p else "") or "（未命名）")
         if p is None:
             notes.append("%s 名錄查無，略過" % label)
         elif not p.enabled:
@@ -296,29 +319,56 @@ def dept_windows(db: Session, dept: Optional[str]) -> tuple[list, str, list]:
         elif p.email not in emails:
             emails.append(p.email)
     if emails:
-        return emails, "設定的部門窗口", notes
+        return emails, "設定窗口", notes
     rows = db.execute(select(User).where(User.department == dept, User.is_active.is_(True))).scalars().all()
     for u in rows:
         if config.canon_role(u.role) == config.ROLE_DEPT_ADMIN and (u.email or "").strip() and u.email.strip() not in emails:
+            why = disabled_reason(db, u)
+            if why:
+                notes.append(why + "，略過")
+                continue
             emails.append(u.email.strip())
     if emails:
-        return emails, "部門窗口帳號（舊設定）", notes
+        return emails, "角色窗口", notes
     return [], "", notes
 
 
-def clean_windows(db: Session, raw) -> list[dict]:
-    """部門設定存檔：窗口只能是名錄裡啟用、有信箱的人；存員編＋姓名＋信箱快照。"""
+def clean_windows(db: Session, raw, prev: Optional[list] = None) -> list[dict]:
+    """部門設定存檔：只存員編＋姓名（信箱寄送時才從名錄取）。
+    已存在的窗口就算後來停用也保留（標示，不擋存檔）；新加的才驗證（名錄在職、有信箱）。
+    raw 每筆：{employee_id}（既有）或 {dir_id}（新挑的名錄列）。"""
+    prev_emps = {(w.get("employee_id") or "") for w in (prev or []) if isinstance(w, dict)}
     out, seen = [], set()
     for w in raw or []:
-        emp = (w.get("employee_id") if isinstance(w, dict) else w) or ""
-        emp = str(emp).strip()
+        if not isinstance(w, dict):
+            continue
+        p = None
+        if w.get("dir_id") is not None:
+            p = by_pick(db, "d:%s" % w.get("dir_id"))
+            if p is None or p.kind != KIND_PERSON:
+                raise ValueError("部門窗口須從名錄選擇")
+            emp = p.employee_id
+        else:
+            emp = str(w.get("employee_id") or "").strip()
+            p = person_by_emp(db, emp)
         if not emp or emp in seen:
             continue
-        p = person_by_emp(db, emp)
-        if p is None or not p.enabled:
-            raise ValueError("部門窗口須從名錄選擇（員編 %s 不在名錄或已停用）" % _mask(emp, False))
-        if not (p.email or "").strip():
-            raise ValueError("部門窗口 %s 沒有信箱" % p.chinese_name)
+        if emp not in prev_emps:   # 新加的
+            if p is None or not p.enabled:
+                raise ValueError("部門窗口須從名錄選擇（不在名錄或已停用）")
+            if not (p.email or "").strip():
+                raise ValueError("部門窗口 %s 沒有信箱" % p.chinese_name)
         seen.add(emp)
-        out.append({"employee_id": emp, "name": p.chinese_name, "email": p.email, "enabled": True})
+        out.append({"employee_id": emp, "name": (p.chinese_name if p else (w.get("name") or ""))})
+    return out
+
+
+def windows_view(db: Session, windows: Optional[list]) -> list[dict]:
+    """設定畫面顯示：姓名、信箱與狀態都從名錄現取。"""
+    out = []
+    for w in windows or []:
+        p = person_by_emp(db, w.get("employee_id"))
+        out.append({"employee_id": w.get("employee_id"), "name": (p.chinese_name if p else w.get("name") or ""),
+                    "email": (p.email if p else "") or "", "enabled": bool(p and p.enabled),
+                    "status": "名錄查無" if p is None else ("在職" if p.enabled else "AD 已停用")})
     return out
