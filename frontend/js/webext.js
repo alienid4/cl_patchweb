@@ -1860,6 +1860,8 @@
         dsel.value = me.department; dsel.dispatchEvent(new Event('change', { bubbles: true }));
       }
       refreshGov(); UI.toast('已登入', 'success');
+      // V2.111：Super Admin 登入後就跑「規則版本不同→就地重算」，不用再手動重新整理
+      if (isSuper()) postLoadChecks();
     }
     submit.addEventListener('click', doLogin);
     pass.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
@@ -2548,6 +2550,190 @@
     UI.openModal('AD 登入設定（Super Admin）', box, { footer: save, sticky: true, wide: true });
   }
 
+  // ---- 匯入 AD 名單（V2.111，Super Admin）：負責人從沒登入也收得到催辦信 ----
+  // 瀏覽器解析 AD 匯出檔（CSV：UTF-8／UTF-8 BOM／Big5；xlsx），只送這 7 欄；電話／分機不送
+  var AD_COLS = ['employeeID', 'SamAccountName', 'DisplayName', 'mail', 'department', 'manager', 'Enabled'];
+  async function readAdFile(file) {
+    var buf = await file.arrayBuffer();
+    var wb;
+    if (/\.(csv|txt)$/i.test(file.name)) {
+      var text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+      catch (e) { text = new TextDecoder('big5').decode(buf); }   // 不是 UTF-8 → 當 Big5（Excel 另存 CSV 常見）
+      text = text.replace(/^﻿/, '');
+      wb = XLSX.read(text, { type: 'string', raw: true });       // raw：員編不轉數字（保留開頭的 0）
+    } else {
+      wb = XLSX.read(buf, { type: 'array' });
+    }
+    var ws = wb.Sheets[wb.SheetNames[0]];
+    var mat = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false, blankrows: false });
+    var hi = -1, idx = {};
+    for (var i = 0; i < Math.min(mat.length, 20) && hi < 0; i++) {
+      var m = {};
+      (mat[i] || []).forEach(function (h, ci) { m[String(h).replace(/^﻿/, '').trim().toLowerCase()] = ci; });
+      if (m.displayname != null && m.mail != null) { hi = i; idx = m; }
+    }
+    if (hi < 0) throw new Error('找不到標題列（需要 DisplayName、mail 欄）');
+    var miss = AD_COLS.filter(function (c) { return idx[c.toLowerCase()] == null; });
+    if (miss.indexOf('employeeID') >= 0) throw new Error('缺少 employeeID 欄');
+    var rows = [];
+    mat.slice(hi + 1).forEach(function (r) {
+      var o = {}, any = false;
+      AD_COLS.forEach(function (c) {
+        var ci = idx[c.toLowerCase()];
+        var v = ci == null ? '' : String(r[ci] == null ? '' : r[ci]).trim();
+        o[c] = v; if (v) any = true;
+      });
+      if (any) rows.push(o);
+    });
+    return { rows: rows, missing: miss };
+  }
+
+  function openAdImport() {
+    var fb = U.el('div', { style: 'text-align:left;line-height:1.7' });
+    fb.appendChild(U.el('p', { text: '上傳 AD 匯出檔（.csv 或 .xlsx）。系統用「顯示名開頭的中文名」對最新資料的負責人：剛好一人就自動補信箱與 AD 主管；同名多人列「同名待確認」讓你挑；查無的催辦信照舊轉部門窗口。' }));
+    fb.appendChild(U.el('p', { class: 'empty-hint', text: '只會送出 員編、帳號、顯示名、信箱、部門、主管、啟用 7 欄；電話／分機不會送出、不會存。停用、沒員編、沒信箱的列不拿來對（多半是服務帳號）。之前對上的人若 AD 已停用或名單裡查無，會清掉自動帶入的信箱。' }));
+    var fi = U.el('input', { type: 'file', accept: '.csv,.txt,.xlsx,.xls' });
+    var info = U.el('p', { style: 'font-weight:600' });
+    fb.appendChild(fi); fb.appendChild(info);
+    var go = U.el('button', { class: 'btn btn-primary', text: '開始匯入' }); go.disabled = true;
+    var parsed = null, fname = '';
+    fi.addEventListener('change', async function () {
+      parsed = null; go.disabled = true; info.textContent = '';
+      var f = fi.files && fi.files[0]; if (!f) return;
+      fname = f.name;
+      info.textContent = '讀取中…';
+      try {
+        parsed = await readAdFile(f);
+        info.style.color = '#1a7f4b';
+        info.textContent = '讀到 ' + parsed.rows.length + ' 列' + (parsed.missing.length ? '（檔案沒有欄位：' + parsed.missing.join('、') + '）' : '') + '，按「開始匯入」。';
+        go.disabled = !parsed.rows.length;
+      } catch (e) { info.style.color = '#c0392b'; info.textContent = '✗ ' + (e.message || e); }
+    });
+    go.addEventListener('click', async function () {
+      if (!parsed) return;
+      go.disabled = true; go.textContent = '匯入中…';
+      try {
+        var r = await fetch('/api/users/ad-import', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ file_name: fname, rows: parsed.rows }) });
+        var j = await r.json().catch(function () { return {}; });
+        if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : ('HTTP ' + r.status));
+        UI.closeModal();
+        UI.toast('AD 名單匯入完成：對上 ' + (j.matched || []).length + '、同名待確認 ' + (j.ambiguous || []).length + '、查無 ' + (j.notfound || []).length, 'success');
+        showAdReport(j, true);
+      } catch (e) { UI.toast('匯入失敗：' + (e.message || e), 'error'); go.disabled = false; go.textContent = '開始匯入'; }
+    });
+    UI.openModal('匯入 AD 名單', fb, { footer: go, stack: true, sticky: true });
+  }
+
+  async function openAdReportLast() {
+    try {
+      var d = await jget('/api/users/ad-import/last');
+      if (!d.report) { UI.toast('還沒匯入過 AD 名單', 'info'); return; }
+      showAdReport(d.report, false);
+    } catch (e) { UI.toast('讀取失敗（需最高權限）', 'error'); }
+  }
+
+  // 匯入結果：摘要／已對上／同名待確認／查無／已停用或離職／主管對應（數字可點、表格可排序、每列有項次）
+  function showAdReport(rep, fresh, tabIdx) {
+    var box = U.el('div', { style: 'text-align:left' });
+    var sk = rep.skipped || {};
+    var skRows = rep.skipped_rows || null;   // 只有剛匯入的畫面有（不存）
+    var matched = rep.matched || [], amb = rep.ambiguous || [], nf = rep.notfound || [], dep = rep.departed || [],
+      mgr = rep.managers || [], refreshed = rep.refreshed || [];
+    box.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600' }, [U.el('span', { text:
+      '檔案：' + (rep.file || '（未記錄）') + '　·　匯入時間：' + (rep.at || '').replace('T', ' ') + '　·　操作者：' + (rep.by || '') })]));
+    (rep.warnings || []).forEach(function (w) { box.appendChild(U.el('p', { style: 'color:#c0392b;font-weight:700', text: '⚠ ' + w })); });
+    var host = U.el('div'); box.appendChild(host);
+    var selectTab = function (i) { var bs = host.querySelectorAll('.subtab-btn'); if (bs[i]) bs[i].click(); };
+    function after(j) { UI.closeModal(); showAdReport(j.report, false, 2); }
+    var mgrOk = mgr.filter(function (m) { return m.manager_email; }).length;
+    var tabs = [
+      { label: '摘要', render: function (h) {
+        var lines = [
+          ['名單列數', rep.rows, null], ['可用來對的人（啟用＋有員編＋有信箱）', rep.valid, null],
+          ['略過：AD 已停用', sk.disabled || 0, 'AD 已停用'], ['略過：沒有員編（服務帳號）', sk.no_employee_id || 0, '沒有員編（多半是服務帳號）'],
+          ['略過：沒有信箱', sk.no_mail || 0, '沒有信箱'], ['略過：顯示名開頭不是中文名', sk.no_name || 0, '顯示名開頭不是中文名（不拿來對負責人）'],
+          ['略過：員編重複', sk.duplicate || 0, '員編重複（取第一列）'],
+          ['最新資料的負責人', rep.owners, null],
+          ['已對上（自動補信箱）', matched.length, 1], ['同名待確認（要你挑）', amb.length, 2], ['查無（催辦轉部門窗口）', nf.length, 3],
+          ['已停用或離職（清掉信箱）', dep.length, 4], ['主管已對上', mgrOk + ' / ' + mgr.length, 5],
+          ['其他帳號同步（AD 登入帳號信箱更新）', refreshed.length, 1]];
+        h.appendChild(amTable([['項次', function (l, i) { return 'S' + (i + 1); }], ['項目', function (l) { return l[0]; }],
+          ['數量', function (l) {
+            if (typeof l[2] === 'number') return amLink(l[1], function () { selectTab(l[2]); });
+            if (typeof l[2] === 'string' && skRows) return amLink(l[1], function () { showSkipped(l[2]); });
+            return l[1];
+          }]], lines));
+        if (!skRows) h.appendChild(U.el('p', { class: 'empty-hint', text: '略過的列只在剛匯入的畫面看得到明細（不存檔）。' }));
+        if (amb.length) h.appendChild(U.el('p', { style: 'color:#b9770e;font-weight:700', text: '有 ' + amb.length + ' 個負責人同名多人，請到「同名待確認」挑一位；沒挑之前催辦信照舊轉部門窗口。' }));
+      } },
+      { label: '已對上（' + matched.length + '）', render: function (h) {
+        h.appendChild(amTable([['項次', function (r, i) { return 'M' + (i + 1); }], ['負責人', function (r) { return r.name; }],
+          ['員編', function (r) { return r.employee_id; }], ['信箱', function (r) { return r.mail; }], ['AD 部門', function (r) { return r.department; }],
+          ['AD 主管', function (r) { return r.manager_name ? r.manager_name + '（' + r.manager_email + '）' : '—'; }],
+          ['動作', function (r) { return r.action; }], ['依據', function (r) { return r.via; }]], matched));
+        if (refreshed.length) {
+          h.appendChild(U.el('div', { style: 'margin:14px 0 4px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '其他帳號同步（' + refreshed.length + '）' })]));
+          h.appendChild(amTable([['項次', function (r, i) { return 'R' + (i + 1); }], ['帳號', function (r) { return r.username; }],
+            ['顯示名', function (r) { return r.name; }], ['員編', function (r) { return r.employee_id; }], ['信箱', function (r) { return r.mail; }],
+            ['動作', function (r) { return r.action; }]], refreshed));
+        }
+      } },
+      { label: '同名待確認（' + amb.length + '）', render: function (h) {
+        if (!amb.length) { h.appendChild(U.el('p', { class: 'empty-hint', text: '沒有同名待確認。' })); return; }
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '同一個負責人名在 AD 有多位，系統不自動指派。請依部門／信箱判斷，按「選這位」。之後再匯入會沿用你的指定。' }));
+        var flat = [];
+        amb.forEach(function (a, ai) { (a.candidates || []).forEach(function (c, ci) { flat.push({ no: 'A' + (ai + 1) + '-' + (ci + 1), a: a, c: c }); }); });
+        h.appendChild(amTable([['項次', function (x) { return x.no; }], ['負責人', function (x) { return x.a.name; }],
+          ['員編', function (x) { return x.c.employee_id; }], ['AD 顯示名', function (x) { return x.c.display_name; }],
+          ['AD 部門', function (x) { return x.c.department; }], ['信箱', function (x) { return x.c.mail; }],
+          ['AD 主管', function (x) { return x.c.manager_name ? x.c.manager_name + '（' + x.c.manager_email + '）' : (x.c.manager_status || '—'); }],
+          ['目前寄給', function (x) { return x.a.current_email || x.a.note || ''; }],
+          ['指定', function (x) {
+            var b = U.el('button', { class: 'btn btn-sm btn-primary', text: '選這位' });
+            b.addEventListener('click', async function () {
+              if (!confirm('確定「' + x.a.name + '」是 ' + x.c.employee_id + '（' + x.c.department + '，' + x.c.mail + '）？')) return;
+              b.disabled = true;
+              try {
+                var r = await fetch('/api/users/ad-import/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: x.a.name, employee_id: x.c.employee_id }) });
+                var j = await r.json().catch(function () { return {}; });
+                if (!r.ok) throw new Error(typeof j.detail === 'string' ? j.detail : ('HTTP ' + r.status));
+                UI.toast('已指定「' + x.a.name + '」＝' + x.c.employee_id, 'success'); after(j);
+              } catch (e) { UI.toast('指定失敗：' + (e.message || e), 'error'); b.disabled = false; }
+            });
+            return b;
+          }]], flat));
+      } },
+      { label: '查無（' + nf.length + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: 'AD 名單裡找不到這個名字（或是群組名，如 DBA、主機組）。催辦信照舊：帳號有信箱就寄、沒有就轉部門窗口。' }));
+        h.appendChild(amTable([['項次', function (r, i) { return 'N' + (i + 1); }], ['負責人', function (r) { return r.name; }],
+          ['目前信箱', function (r) { return r.current_email || '（無）'; }], ['說明', function (r) { return r.note || ''; }]], nf));
+      } },
+      { label: '已停用或離職（' + dep.length + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '之前對上、但這次 AD 已停用或名單裡查無員編的帳號：自動帶入的信箱已清掉，催辦信改轉部門窗口，不會再寄給已離職的人。' }));
+        h.appendChild(amTable([['項次', function (r, i) { return 'D' + (i + 1); }], ['帳號', function (r) { return r.username; }],
+          ['顯示名', function (r) { return r.name; }], ['員編', function (r) { return r.employee_id; }], ['原信箱', function (r) { return r.old_email || '（無）'; }],
+          ['原因', function (r) { return r.reason; }], ['已清', function (r) { return r.cleared ? '是' : '否'; }]], dep));
+      } },
+      { label: '主管對應（' + mgrOk + '/' + mgr.length + '）', render: function (h) {
+        h.appendChild(U.el('p', { class: 'empty-hint', text: '「啟用主管副本」打開後，含升級項目的催辦信副本給負責人自己的 AD 主管；沒有 AD 主管的，用部門設定的升級副本。' }));
+        h.appendChild(amTable([['項次', function (r, i) { return 'G' + (i + 1); }], ['負責人', function (r) { return r.name; }],
+          ['員編', function (r) { return r.employee_id; }], ['AD 主管', function (r) { return r.manager_name || '—'; }],
+          ['主管信箱', function (r) { return r.manager_email || '—'; }], ['狀態', function (r) { return r.manager_email ? '已對上' : (r.status || '') + ' → 用部門設定'; }]], mgr));
+      } }];
+    function showSkipped(reason) {
+      var list = (skRows || []).filter(function (x) { return x.reason === reason; });
+      UI.openModal('略過：' + reason + '（' + list.length + '）', amTable([['項次', function (x, i) { return 'K' + (i + 1); }],
+        ['員編', function (x) { return x.employee_id; }], ['帳號', function (x) { return x.sam; }], ['顯示名', function (x) { return x.display_name; }]], list),
+        { stack: true, sticky: true, wide: true });
+    }
+    renderTabs(host, tabs, null);
+    if (tabIdx) selectTab(tabIdx);
+    UI.openModal('AD 名單匯入結果', box, { wide: true, sticky: true, stack: true });
+  }
+
   // ---- 帳號與權限（Super Admin）：指定部門窗口及其部門 ----
   async function openUserAdmin() {
     var users;
@@ -2629,13 +2815,17 @@
         openUserAdmin();
       } catch (e) { UI.toast('失敗', 'error'); }
     });
-    box.appendChild(U.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px' }, [fetchBtn, localBtn, seedBtn, fetchOut]));
+    var adImpBtn = U.el('button', { class: 'btn btn-primary btn-sm', text: '匯入 AD 名單' });
+    adImpBtn.addEventListener('click', openAdImport);
+    var adRepBtn = U.el('button', { class: 'btn btn-secondary btn-sm', text: '上次 AD 名單匯入結果' });
+    adRepBtn.addEventListener('click', openAdReportLast);
+    box.appendChild(U.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px' }, [adImpBtn, adRepBtn, fetchBtn, localBtn, seedBtn, fetchOut]));
 
     if (!users.length) { box.appendChild(U.el('p', { class: 'empty-hint', text: '尚無帳號（AD 登入後會自動建立）。' })); UI.openModal('帳號與權限（Super Admin）', box, { sticky: true, wide: true }); return; }
     var table = U.el('table', { class: 'tracking-table' });
-    table.appendChild(U.el('thead', {}, [U.el('tr', {}, ['員編', '顯示名', '角色', '部門', '信箱', '註解', '啟用', '操作'].map(function (h) { return U.el('th', { text: h }); }))]));
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '員編', '顯示名', '角色', '部門', '信箱', 'AD 名單', '註解', '啟用', '操作'].map(function (h) { return U.el('th', { text: h }); }))]));
     var tb = U.el('tbody');
-    users.forEach(function (u) {
+    users.forEach(function (u, ui) {
       var roleSel = U.el('select', {}, [['super_admin', 'Super Admin'], ['dept_admin', '部門窗口'], ['user', '一般']].map(function (o) { return U.el('option', { value: o[0], text: o[1] }); }));
       roleSel.value = u.role;
       var deptInp = U.el('input', { type: 'text', value: u.department || '', style: 'padding:5px;border:1px solid #cdd5dd;border-radius:5px;width:110px' });
@@ -2655,10 +2845,14 @@
         if (!r.ok) { UI.toast(j.detail || '刪除失敗', 'error'); return; }
         UI.toast('已刪除 ' + u.username, 'success'); openUserAdmin();
       });
-      tb.appendChild(U.el('tr', {}, [U.el('td', { text: u.username }), U.el('td', { text: u.display_name || '' }),
-        U.el('td', {}, [roleSel]), U.el('td', {}, [deptInp]), U.el('td', {}, [mailInp]), U.el('td', {}, [noteInp]), U.el('td', {}, [act]), U.el('td', {}, [sv, del])]));
+      // AD 名單（V2.111）：員編、AD 主管、信箱來源；被清掉的寫原因
+      var adInfo = [u.employee_id ? 'AD 員編 ' + u.employee_id : '', u.manager_name ? '主管 ' + u.manager_name + (u.manager_email ? '（' + u.manager_email + '）' : '') : '',
+        u.email_source === 'manual' ? '信箱手填' : (u.email_source === 'ad_import' ? '信箱來自 AD 名單' : ''), u.email_note || ''].filter(Boolean).join('；');
+      tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(ui + 1) }), U.el('td', { text: u.username }), U.el('td', { text: u.display_name || '' }),
+        U.el('td', {}, [roleSel]), U.el('td', {}, [deptInp]), U.el('td', {}, [mailInp]), U.el('td', { text: adInfo, style: 'white-space:normal;font-size:12px;max-width:240px' }),
+        U.el('td', {}, [noteInp]), U.el('td', {}, [act]), U.el('td', {}, [sv, del])]));
     });
-    table.appendChild(tb); box.appendChild(U.el('div', { class: 'table-scroll' }, [table]));
+    table.appendChild(tb); makeSortable(table); box.appendChild(U.el('div', { class: 'table-scroll' }, [table]));
     UI.openModal('帳號與權限（Super Admin）', box, { sticky: true, wide: true });
   }
 
@@ -3282,6 +3476,7 @@
         if (j.kind === 'inventory') {
           b.appendChild(amTable([['項次', function (m, i) { return i + 1; }], ['項目', function (m) { return m[0]; }], ['數量', function (m) { return m[1]; }]], j.metrics || []));
         } else {
+          b.appendChild(U.el('p', { class: 'empty-hint', text: '升級副本對象：' + (j.ad_manager ? 'AD 主管 ' + (j.ad_manager.name || '') + '（' + j.ad_manager.email + '）' : '無 AD 主管 → 用部門設定的升級副本') }));
           if (j.escalate_count) b.appendChild(U.el('p', { class: 'empty-hint', style: 'color:#c0392b;font-weight:700', text: '含 ' + j.escalate_count + ' 筆升級項目（★）' + ((j.escalate_cc || []).length ? '，副本主管：' + j.escalate_cc.join('、') : '') + (j.escalate_missing ? '　⚠ ' + j.escalate_missing : '') +
             (j.escalate_note ? '　' + j.escalate_note + ((j.escalate_would_cc || []).length ? '：開啟後會副本 ' + j.escalate_would_cc.join('、') : '') : '') }));
           b.appendChild(amTable([['項次', function (it, i) { return i + 1; }], ['段落', function (it) { return it.section === 'nodue' ? '期限待確認' : '到期未修補'; }],
@@ -3301,6 +3496,7 @@
         ['CC', function (j) { return j.actual_to ? '（測試不寄 CC；正式：' + ((j.cc || []).join(', ') || '無') + '）' : (j.cc || []).join(', '); }],
         ['筆數', function (j) { return amLink(j.count, function () { drill(j); }); }],
         ['升級', function (j) { return j.escalate_count ? amLink('★' + j.escalate_count + (j.escalate_missing ? '（' + j.escalate_missing + '）' : (j.escalate_note ? '（' + j.escalate_note + '）' : '')), function () { drill(j); }) : ''; }],
+        ['AD 主管', function (j) { return j.kind !== 'dunning' ? '' : (j.ad_manager ? (j.ad_manager.name || '') + '（' + j.ad_manager.email + '）' : '無 AD 主管 → 用部門設定'); }],
         ['狀態', function (j) { return j.mode === 'skip' ? '略過（' + (j.reason || '查無信箱') + '）' : j.mode === 'fallback' ? '轉寄（' + (j.reason || '') + '）' : '寄本人'; }],
       ], jobs, function (tr, j) { if (j.mode === 'skip') tr.classList.add('row-overdue'); }));
     }

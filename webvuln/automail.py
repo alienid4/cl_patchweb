@@ -631,15 +631,19 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 to1, mode, reason = mailer._resolve_recipient(db, owner, dept, email_cfg)
                 to = [to1] if to1 else []
                 cc = [c for c in cc_cfg if c not in to]
-                esc_would = [c for c in esc_cc if c not in to and c not in cc] if n_esc else []   # 開關打開時會副本的主管
+                # 升級副本對象（V2.111）：負責人自己的 AD 主管優先；沒有才用部門設定的升級副本
+                mgr_name, mgr_mail = mailer.user_manager(db, owner) if owner != "（未指定）" else (None, None)
+                owner_esc = [mgr_mail] if mgr_mail else esc_cc
+                esc_src = "ad" if mgr_mail else "dept"
+                esc_would = [c for c in owner_esc if c not in to and c not in cc] if n_esc else []   # 開關打開時會副本的主管
                 esc_applied = esc_would if esc_on else []
                 cc += esc_applied
                 # 應升級但沒人收：部門沒設主管、或這封根本寄不出（查無信箱）→ 預覽標示、告警列出（GPT 檢核 #6）
                 # 主管副本總開關還沒開 → 只在預覽標示，不告警（使用者刻意還沒開）
                 esc_missing, esc_note = "", ""
                 if n_esc and not esc_on:
-                    esc_note = ESC_OFF_TEXT + ("；且此部門未設定主管" if not esc_cc else "")
-                elif n_esc and not esc_cc:
+                    esc_note = ESC_OFF_TEXT + ("；且此部門未設定主管" if not owner_esc else "")
+                elif n_esc and not owner_esc:
                     esc_missing = "應升級但未設定主管"
                 elif n_esc and (mode == "skip" or not to):
                     esc_missing = "應升級但此信寄不出（%s）" % (reason or "查無信箱")
@@ -651,6 +655,8 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     "due_count": n_due, "nodue_count": len(items) - n_due,
                     "escalate_count": n_esc, "escalate_cc": esc_applied, "escalate_missing": esc_missing,
                     "escalate_would_cc": esc_would, "escalate_note": esc_note,
+                    "ad_manager": ({"name": mgr_name or "", "email": mgr_mail} if mgr_mail else None),
+                    "escalate_source": esc_src,
                     "subject": _dunning_subject(prefix, owner, days, n_due, len(items) - n_due, today),
                     "body": mailer.dunning_body(*body_args, escalate_cc=esc_applied, escalate_days=esc_days),
                     # 測試寄送走「主管副本已開」的版本（收件人一律改寄測試信箱），讓使用者開之前先驗證

@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import ad, appsettings, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import ad, adimport, appsettings, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
 from .models import AuditLog, Finding, MailLog, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
@@ -860,7 +860,12 @@ def api_list_users(db: Session = Depends(get_db), user: User = Depends(require_s
     return [{"id": u.id, "username": u.username, "display_name": u.display_name,
              "email": u.email, "department": u.department,
              "role": config.canon_role(u.role), "is_active": u.is_active,
-             "weekly_report": bool(u.weekly_report), "note": u.note}
+             "weekly_report": bool(u.weekly_report), "note": u.note,
+             # 匯入 AD 名單（V2.111）
+             "employee_id": u.employee_id, "ad_department": u.ad_department,
+             "manager_name": u.manager_name, "manager_email": u.manager_email,
+             "email_source": u.email_source, "email_note": u.email_note,
+             "email_checked_at": u.email_checked_at.isoformat(timespec="seconds") if u.email_checked_at else None}
             for u in rows]
 
 
@@ -886,7 +891,12 @@ def api_set_user_role(user_id: int, body: UserRoleIn, request: Request,
     if body.department is not None:
         u.department = body.department or None
     if body.email is not None:
-        u.email = body.email.strip() or None
+        new_mail = body.email.strip() or None
+        if (new_mail or "") != (u.email or ""):
+            # 手填的信箱：之後匯入 AD 名單不覆蓋（V2.111）；清空＝交回 AD 名單管
+            u.email_source = adimport.SRC_MANUAL if new_mail else None
+            u.email_note = None
+        u.email = new_mail
     if body.is_active is not None:
         u.is_active = body.is_active
     if body.weekly_report is not None:
@@ -1115,6 +1125,61 @@ def api_fetch_ad_mails(body: FetchMailsIn, request: Request, db: Session = Depen
                            len(names), len(found), updated, created), ip=_client_ip(request))
     return {"ok": True, "names": len(names), "found": len(found),
             "updated": updated, "created": created}
+
+
+# ── 匯入 AD 名單（V2.111）：負責人從沒登入也收得到催辦信 ──
+class AdRowIn(BaseModel):
+    """只收這 7 欄；電話／分機等其他欄位直接丟掉（pydantic 預設忽略多餘欄位）。"""
+    employeeID: str | int | float | None = None
+    SamAccountName: str | int | float | None = None
+    DisplayName: str | None = None
+    mail: str | None = None
+    department: str | None = None
+    manager: str | None = None
+    Enabled: str | bool | int | None = None
+
+
+class AdImportIn(BaseModel):
+    file_name: str | None = None
+    rows: list[AdRowIn]
+
+
+@app.post("/api/users/ad-import")
+def api_ad_import(body: AdImportIn, request: Request, db: Session = Depends(get_db),
+                  user: User = Depends(require_super)):
+    if not body.rows:
+        raise HTTPException(status_code=400, detail="名單是空的")
+    if len(body.rows) > 200000:
+        raise HTTPException(status_code=400, detail="名單超過 20 萬列，請確認檔案")
+    rows = [r.model_dump() for r in body.rows]
+    rep = adimport.run_import(db, rows, body.file_name, getattr(user, "username", None))
+    security.log_audit(db, username=getattr(user, "username", None), action="ad_import",
+                       detail=adimport.summary_text(rep), ip=_client_ip(request))
+    return rep
+
+
+@app.get("/api/users/ad-import/last")
+def api_ad_import_last(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    return {"report": adimport.last_report(db)}
+
+
+class AdPickIn(BaseModel):
+    name: str
+    employee_id: str
+
+
+@app.post("/api/users/ad-import/confirm")
+def api_ad_import_confirm(body: AdPickIn, request: Request, db: Session = Depends(get_db),
+                          user: User = Depends(require_super)):
+    """同名待確認：管理者指定是哪一位（之後再匯入會沿用這個指定）。"""
+    try:
+        res = adimport.confirm_pick(db, body.name, body.employee_id, getattr(user, "username", None))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    security.log_audit(db, username=getattr(user, "username", None), action="ad_import_pick",
+                       target="owner:%s" % body.name[:80], detail="employee_id=%s %s" % (body.employee_id, res["action"]),
+                       ip=_client_ip(request))
+    return res
 
 
 # ── #8 每週部門週報：本人開關 + 排程手動試跑 ──

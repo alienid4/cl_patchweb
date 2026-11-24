@@ -46,7 +46,12 @@ _ENSURE_COLUMNS = {
     # email 後加（AD 登入時由 mail 屬性寫入，供伺服器端一鍵發送）：舊 DB 缺欄時補上
     # weekly_report：#8 每週排程本人開關（SQLite 無 bool，用 INTEGER 0/1）
     "app_user": [("email", "VARCHAR(200)"), ("weekly_report", "INTEGER DEFAULT 0"),
-                 ("note", "VARCHAR(300)")],
+                 ("note", "VARCHAR(300)"),
+                 # 匯入 AD 名單（V2.111，見 adimport.py）
+                 ("employee_id", "VARCHAR(50)"), ("ad_department", "VARCHAR(200)"),
+                 ("manager_name", "VARCHAR(100)"), ("manager_email", "VARCHAR(200)"),
+                 ("email_source", "VARCHAR(20)"), ("email_checked_at", "DATETIME"),
+                 ("email_note", "VARCHAR(300)")],
     # row_key：每一列的穩定識別碼（2026-10-05，見 rowkey.py）
     "finding": [("row_key", "VARCHAR(500)")],
     # rules_version／import_report：規則版本與匯入檢核報告（V2.110，見 importcheck.py）
@@ -71,6 +76,8 @@ def _ensure_columns(eng: Engine) -> None:
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='finding'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_row_key ON finding (row_key)")
+        if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='app_user'").fetchone():
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_user_employee_id ON app_user (employee_id)")
 
 
 def init_db(target_engine: Engine | None = None) -> None:

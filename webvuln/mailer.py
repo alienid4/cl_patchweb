@@ -39,6 +39,22 @@ def _user_email(db: Session, display_name: Optional[str]) -> Optional[str]:
     return (u.email or "").strip() or None if u else None
 
 
+def user_manager(db: Session, display_name: Optional[str]) -> tuple:
+    """負責人的 AD 主管 (名字, 信箱)（匯入 AD 名單時存的，V2.111）；沒有回 (None, None)。
+    只認啟用帳號；AD 已停用／查無而被清掉信箱的帳號，主管欄也一併清掉（見 adimport._clear）。"""
+    name = (display_name or "").strip()
+    if not name:
+        return None, None
+    rows = db.execute(
+        select(User).where(User.display_name == name, User.is_active.is_(True))
+    ).scalars().all()
+    for u in rows:
+        em = (u.manager_email or "").strip()
+        if em:
+            return (u.manager_name or "").strip() or None, em
+    return None, None
+
+
 def _dept_admin_email(db: Session, department: Optional[str]) -> Optional[str]:
     """該部門窗口(dept_admin)的信箱；多位取第一個有信箱者。"""
     dept = (department or "").strip()

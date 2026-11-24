@@ -69,6 +69,15 @@ class User(Base):
     # 帳號註解（管理用，自由填）；建議格式：員編_姓名_部門_用途，例 01000000_某某_某部_patchweb
     note: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    # ── 匯入 AD 名單（V2.111）：負責人從沒登入也收得到催辦信；只存寄信需要的欄位（不存電話／分機）──
+    employee_id: Mapped[str | None] = mapped_column(String(50), index=True)   # AD employeeID（員編）
+    ad_department: Mapped[str | None] = mapped_column(String(200))   # AD 部門（長名，僅供參考；不影響窗口範圍用的 department）
+    manager_name: Mapped[str | None] = mapped_column(String(100))    # AD 主管（manager DN 的 CN 中文名）
+    manager_email: Mapped[str | None] = mapped_column(String(200))   # AD 主管信箱：升級副本優先用這個
+    # 信箱來源：ad_import（匯入 AD 名單）／manual（帳號與權限手填）／空（AD 登入或舊資料）
+    email_source: Mapped[str | None] = mapped_column(String(20))
+    email_checked_at: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 最近一次跟 AD 名單核對的時間
+    email_note: Mapped[str | None] = mapped_column(String(300))      # 信箱被清掉的原因（例：AD 已停用）
 
 
 class UserSession(Base):
