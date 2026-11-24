@@ -1,6 +1,6 @@
 """AD 部門 → Excel 部門短名自動對應（V2.112）。
 
-AD 的 department 長這樣：「資訊管理處資訊架構部(6110000)」；資安 Excel（Finding.department）用「資訊架構部」。
+AD 的 department 長這樣：「甲處資訊架構部(1234567)」；資安 Excel（Finding.department）用「資訊架構部」。
 部門窗口、看得到的範圍都要求部門名完全相同，所以 AD 帶進來的長名永遠對不上。
 
 規則（map_detail／map_ad_department）：
