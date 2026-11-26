@@ -644,6 +644,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 for sec, r in rs:
                     try:
                         it = {"host": r.get("host"), "name": r.get("name"), "severity": r.get("severity"),
+                              "sheet_key": r.get("sheet_key"),
                               "effective_due": r.get("effective_due"), "overdue_days": r.get("overdue_days"),
                               "target_date": r.get("target_date"), "section": sec,
                               "due_text": _due_text(r, today) if sec == SEC_DUE else NODUE_TEXT,

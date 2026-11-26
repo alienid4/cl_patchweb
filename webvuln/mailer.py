@@ -438,6 +438,12 @@ def inventory_body(rep: dict, dept: str, site_url: str, today: dt.date) -> str:
     return "\n".join(lines)
 
 
+def _sheet_tag(it: dict) -> str:
+    """催辦信每列標來源工作表（例：［4-滲透測試］），負責人才知道去 Excel 哪張表找（2026-11-26 使用者）。"""
+    k = (it.get("sheet_key") or "").strip()
+    return "［%s］" % k if k else ""
+
+
 def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
                  site_url: str = "", note: str = "", escalate_cc: Optional[list] = None,
                  escalate_days: int = 14) -> str:
@@ -458,8 +464,8 @@ def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
         sec += 1
         lines.append("%s、%d 天內到期（含已逾期），共 %d 筆（依到期日排序）：" % ("一二三"[sec - 1], days, len(due)))
         for i, it in enumerate(due, 1):
-            lines.append("%d. %s%s｜%s｜%s｜到期 %s（%s）｜預計完成 %s｜處理進度：%s" % (
-                i, "★ " if it.get("escalate") else "", it.get("host") or "", it.get("name") or "",
+            lines.append("%d. %s%s%s｜%s｜%s｜到期 %s（%s）｜預計完成 %s｜處理進度：%s" % (
+                i, _sheet_tag(it), "★ " if it.get("escalate") else "", it.get("host") or "", it.get("name") or "",
                 it.get("severity") or "", it.get("effective_due") or "—", it.get("due_text") or "",
                 it.get("target_date") or "未填", it.get("progress_text") or "未回報"))
         lines.append("")
@@ -467,8 +473,8 @@ def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
         sec += 1
         lines.append("%s、期限待確認（請向資安確認到期日），共 %d 筆：" % ("一二三"[sec - 1], len(nodue)))
         for i, it in enumerate(nodue, 1):
-            lines.append("%d. %s｜%s｜%s｜%s｜處理進度：%s" % (
-                i, it.get("host") or "", it.get("name") or "", it.get("severity") or "",
+            lines.append("%d. %s%s｜%s｜%s｜%s｜處理進度：%s" % (
+                i, _sheet_tag(it), it.get("host") or "", it.get("name") or "", it.get("severity") or "",
                 it.get("due_text") or "目前無法計算剩餘天數，請向資安確認到期日", it.get("progress_text") or "未回報"))
         lines.append("（彙總表上沒有可用的到期日，目前無法計算剩餘天數；請向資安確認到期日，避免不知不覺逾期。）")
         lines.append("")
