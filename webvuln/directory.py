@@ -33,11 +33,37 @@ def active(db: Session) -> bool:
     return person_count(db) > 0
 
 
-def status(db: Session) -> dict:
+NOT_FOUND_HINT = "名錄查無此人。新進同仁：請他用 AD 登入一次，或請最高管理員在員工名錄手動新增"
+SRC_IMPORT, SRC_LOGIN, SRC_MANUAL = "ad_import", "ad_login", "manual"
+
+
+def last_import_at(db: Session) -> Optional[dt.datetime]:
+    from .adimport import history
+    for r in reversed(history(db)):
+        if r.get("applied") and r.get("at"):
+            try:
+                return dt.datetime.fromisoformat(r["at"])
+            except ValueError:
+                continue
+    return None
+
+
+def status(db: Session, now: Optional[dt.datetime] = None) -> dict:
+    """名錄狀態：人數、上次匯入 AD 名單時間、是否過舊（門檻在系統設定）。"""
+    from . import appsettings
+    now = now or dt.datetime.now()
     g = db.execute(select(func.count(DirectoryEntry.id)).where(DirectoryEntry.kind == KIND_GROUP)).scalar() or 0
     n = person_count(db)
+    last = last_import_at(db)
+    limit = int(appsettings.get_general_config(db).get("directory_stale_days") or 30)
+    days = (now - last).days if last else None
+    stale = ""
+    if n and (days is None or days > limit):
+        stale = "名錄已 %s 天未更新，新進同仁可請其 AD 登入一次或由管理員手動新增" % (days if days is not None else "多")
     return {"persons": n, "groups": g, "active": n > 0,
-            "warning": "" if n else "尚未匯入 AD 名單，負責人無法驗證"}
+            "warning": "" if n else "尚未匯入 AD 名單，負責人無法驗證",
+            "last_import_at": last.isoformat(timespec="seconds") if last else None, "days_since_import": days,
+            "stale_days_limit": limit, "stale_warning": stale, "not_found_hint": NOT_FOUND_HINT}
 
 
 # ── 匯入時刷新 ──
@@ -45,7 +71,8 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
                         now: dt.datetime, allow_disable: bool) -> dict:
     """從 AD 名單（build_index 的結果）刷新 person。不 commit（跟著匯入交易）。"""
     from .adimport import resolve_manager
-    res = {"added": 0, "updated": 0, "disabled": 0, "disable_skipped": False, "conflicts": []}
+    res = {"added": 0, "updated": 0, "disabled": 0, "disable_skipped": False, "conflicts": [],
+           "manual_confirmed": [], "manual_absent": [], "login_absent": []}
     # 員編重複且內容不同（build_index 標成錯誤）→ 這些人這次不刷新、也不因「缺席」被標停用，列衝突（不取第一列）
     conflict_emps = sorted({p["employee_id"] for p in idx["all"]
                             if p.get("employee_id") and "員編重複且內容不同" in (p.get("errors") or [])})
@@ -68,12 +95,22 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
         if e is None:
             db.add(DirectoryEntry(kind=KIND_PERSON, employee_id=emp, source="ad_import", updated_at=now, **vals))
             res["added"] += 1
-        elif any(getattr(e, k) != v for k, v in vals.items()):
+            continue
+        if e.source != SRC_IMPORT:   # 手動新增／AD 登入加入的人 → AD 名單確認，改成 AD 匯入（AD 名單的欄位為準）
+            if e.source == SRC_MANUAL:
+                res["manual_confirmed"].append({"name": p["name"], "employee_id": emp})
+            e.source = SRC_IMPORT
+            e.updated_at = now
+        if any(getattr(e, k) != v for k, v in vals.items()):
             for k, v in vals.items():
                 setattr(e, k, v)
             e.updated_at = now
             res["updated"] += 1
-    absent = [e for k, e in have.items() if k not in seen and k not in conflict_emps and e.enabled]
+    absent_all = [e for k, e in have.items() if k not in seen and k not in conflict_emps and e.enabled]
+    # 手動新增／AD 登入加入的人：AD 名單查無也不自動停用（多半是名單匯出後才報到的新人），只列出
+    res["manual_absent"] = [{"name": e.chinese_name, "employee_id": e.employee_id} for e in absent_all if e.source == SRC_MANUAL]
+    res["login_absent"] = [{"name": e.chinese_name, "employee_id": e.employee_id} for e in absent_all if e.source == SRC_LOGIN]
+    absent = [e for e in absent_all if (e.source or SRC_IMPORT) == SRC_IMPORT]
     if absent and not allow_disable:
         res["disable_skipped"] = True
     else:
@@ -83,6 +120,86 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
             res["disabled"] += 1
     db.flush()
     return res
+
+
+# ── AD 登入／手動新增 ──
+def upsert_from_login(db: Session, emp: Optional[str], name_attr: Optional[str], ad_dept: Optional[str],
+                      email: Optional[str], now: Optional[dt.datetime] = None) -> Optional[DirectoryEntry]:
+    """AD 登入成功 → 這個人放進名錄（新進同仁不用等下一次 AD 匯出）。不 commit。
+    已由 AD 名單匯入的列：只記登入時間、補空白欄位，不蓋掉名單資料（名單為準）。"""
+    from .adimport import valid_mail
+    now = now or dt.datetime.now()
+    emp = names.collapse(emp)
+    name = names.owner_key(name_attr)
+    if not emp or not names.norm_name(name_attr):
+        return None
+    em = names.collapse(email)
+    em = em if em and valid_mail(em) else None
+    known = deptmap.known_departments(db)
+    mapped, _ = deptmap.map_ad_department(ad_dept, known)
+    e = person_by_emp(db, emp)
+    if e is None:
+        e = DirectoryEntry(kind=KIND_PERSON, employee_id=emp, chinese_name=name, display_name=names.collapse(name_attr),
+                           ad_department=deptmap.clean(ad_dept) or None, department=mapped, email=em, enabled=True,
+                           source=SRC_LOGIN, updated_at=now, last_seen=now)
+        db.add(e)
+        return e
+    e.last_seen = now
+    if e.source == SRC_IMPORT:
+        if not e.email and em:
+            e.email = em
+        if not e.ad_department and ad_dept:
+            e.ad_department, e.department = deptmap.clean(ad_dept), mapped
+        return e
+    e.chinese_name, e.display_name = name, names.collapse(name_attr)
+    e.ad_department, e.department = deptmap.clean(ad_dept) or e.ad_department, mapped or e.department
+    e.email = em or e.email
+    e.enabled = True
+    e.source = SRC_LOGIN
+    e.updated_at = now
+    return e
+
+
+_EMP_RE = __import__("re").compile(r"^[A-Za-z0-9]{1,50}$")
+
+
+def save_manual_person(db: Session, pid: Optional[int], name: str, emp: str, department: Optional[str],
+                       email: str, enabled: bool, now: dt.datetime) -> DirectoryEntry:
+    """最高管理員手動新增／編輯名錄人員（source=manual）。不 commit（呼叫端加稽核一起存）。
+    AD 匯入或 AD 登入來的列不能在這裡改（以 AD 為準）。"""
+    from .adimport import valid_mail
+    key = names.owner_key(name)
+    if not names.norm_name(name):
+        raise ValueError("姓名必填（中文名）")
+    emp = (emp or "").strip()
+    if not _EMP_RE.match(emp):
+        raise ValueError("員編只能是英數字（1～50 碼）")
+    em = names.collapse(email)
+    if not em or not valid_mail(em):
+        raise ValueError("信箱格式不正確（一個信箱）")
+    dep = names.collapse(department) or None
+    if not dep or dep not in departments(db):
+        raise ValueError(DEPT_REQUIRED)
+    if group_by_name(db, key, enabled_only=False) is not None:
+        raise ValueError("姓名跟群組信箱同名：%s" % key)
+    other = person_by_emp(db, emp)
+    if pid:
+        e = db.get(DirectoryEntry, pid)
+        if e is None or e.kind != KIND_PERSON:
+            raise ValueError("名錄人員不存在")
+        if e.source != SRC_MANUAL:
+            raise ValueError("這筆來自 AD（名單匯入或登入），以 AD 為準，不能手動修改")
+        if other is not None and other.id != e.id:
+            raise ValueError("員編已存在")
+    else:
+        if other is not None:
+            raise ValueError("員編已存在")
+        e = DirectoryEntry(kind=KIND_PERSON, source=SRC_MANUAL)
+        db.add(e)
+    e.employee_id, e.chinese_name, e.display_name = emp, key, key
+    e.department, e.email, e.enabled, e.updated_at = dep, em, bool(enabled), now
+    db.flush()
+    return e
 
 
 # ── 查詢 ──
@@ -195,6 +312,7 @@ def listing(db: Session) -> list[dict]:
     return [{"id": e.id, "kind": e.kind, "employee_id": e.employee_id, "name": e.chinese_name, "display_name": e.display_name,
              "ad_department": e.ad_department, "department": e.department, "email": e.email, "enabled": bool(e.enabled),
              "manager_name": e.manager_name, "manager_email": e.manager_email, "source": e.source,
+             "last_seen": e.last_seen.isoformat(timespec="seconds") if e.last_seen else None,
              "updated_at": e.updated_at.isoformat(timespec="seconds") if e.updated_at else None} for e in rows]
 
 

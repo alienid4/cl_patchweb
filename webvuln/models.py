@@ -102,7 +102,8 @@ class DirectoryEntry(Base):
     manager_name: Mapped[str | None] = mapped_column(String(100))
     manager_email: Mapped[str | None] = mapped_column(String(200))
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
-    source: Mapped[str | None] = mapped_column(String(20))               # ad_import／manual
+    source: Mapped[str | None] = mapped_column(String(20))               # ad_import／ad_login／manual
+    last_seen: Mapped[dt.datetime | None] = mapped_column(DateTime)      # 最近一次 AD 登入（V2.114）
     updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime, default=dt.datetime.now)
 
 

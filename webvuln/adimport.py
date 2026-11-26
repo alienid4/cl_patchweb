@@ -504,7 +504,7 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     in_file = {p["employee_id"] for p in idx["all"] if p.get("employee_id") and p.get("status") != ST_ERROR}
     enabled_now = [e for e in db.execute(select(DirectoryEntry).where(DirectoryEntry.kind == directory.KIND_PERSON,
                                                                      DirectoryEntry.enabled.is_(True))).scalars().all()]
-    absent_people = [e for e in enabled_now if e.employee_id not in in_file]
+    absent_people = [e for e in enabled_now if e.employee_id not in in_file and (e.source or "ad_import") == "ad_import"]
     n_absent = len(absent_people)
     limit = max(DIR_DISABLE_MIN, int(len(enabled_now) * DIR_DISABLE_RATIO))
     over = n_absent > limit

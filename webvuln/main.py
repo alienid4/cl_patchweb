@@ -1180,8 +1180,9 @@ def api_set_general_settings(body: dict, request: Request, db: Session = Depends
                              user: User = Depends(require_super)):
     cfg = appsettings.set_general_config(db, body or {})
     security.log_audit(db, username=getattr(user, "username", None), action="general_settings",
-                       detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s" % (
-                           cfg.get("session_ttl_hours"), cfg.get("submit_stale_days"), cfg.get("confirm_stale_days")),
+                       detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s directory_stale_days=%s" % (
+                           cfg.get("session_ttl_hours"), cfg.get("submit_stale_days"), cfg.get("confirm_stale_days"),
+                           cfg.get("directory_stale_days")),
                        ip=_client_ip(request))
     return cfg
 
@@ -1378,6 +1379,37 @@ def api_directory_group_save(body: GroupIn, request: Request, db: Session = Depe
                        target="group:%s" % g.chinese_name, detail="email=%s dept=%s enabled=%s" % (g.email, g.department, g.enabled),
                        ip=_client_ip(request))
     return {"id": g.id, "name": g.chinese_name, "email": g.email, "department": g.department, "enabled": g.enabled}
+
+
+class PersonIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int | None = None
+    name: _S256
+    employee_id: Annotated[str, StringConstraints(max_length=50)]
+    department: _S256
+    email: _S256
+    enabled: bool = True
+
+
+@app.post("/api/directory/persons")
+def api_directory_person_save(body: PersonIn, request: Request, db: Session = Depends(get_db),
+                              user: User = Depends(require_real_super)):
+    """手動新增／編輯名錄人員（V2.114；新進同仁還沒進 AD 匯出檔時用）。只有實際登入的最高管理員。"""
+    from sqlalchemy.exc import IntegrityError
+    try:
+        e = directory.save_manual_person(db, body.id, body.name, body.employee_id, body.department, body.email,
+                                         body.enabled, dt.datetime.now())
+    except ValueError as ex:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(ex))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="員編已存在")
+    security.log_audit(db, username=user.username, action="directory_person_save", target="person:%s" % e.employee_id,
+                       detail="name=%s dept=%s email=%s enabled=%s %s" % (e.chinese_name, e.department, e.email, e.enabled,
+                                                                        "edit" if body.id else "add"), ip=_client_ip(request))
+    return {"id": e.id, "name": e.chinese_name, "employee_id": e.employee_id, "department": e.department,
+            "email": e.email, "enabled": e.enabled, "source": e.source}
 
 
 @app.delete("/api/directory/groups/{gid}")

@@ -86,9 +86,10 @@ def _lookup_attrs(cfg: dict, conn, login: str) -> dict:
     dept_attr = cfg.get("dept_attr") or "department"
     mail_attr = cfg.get("mail_attr") or "mail"
     login_attr = cfg.get("login_attr") or "sAMAccountName"
+    emp_attr = cfg.get("emp_attr") or "employeeID"
     try:
         flt = f"({login_attr}={login})"
-        conn.search(base, flt, attributes=[name_attr, dept_attr, mail_attr])
+        conn.search(base, flt, attributes=[name_attr, dept_attr, mail_attr, emp_attr])
         if conn.entries:
             e = conn.entries[0]
             out = {}
@@ -98,6 +99,8 @@ def _lookup_attrs(cfg: dict, conn, login: str) -> dict:
                 out["department"] = str(e[dept_attr].value)
             if mail_attr in e and e[mail_attr].value:
                 out["email"] = str(e[mail_attr].value)
+            if emp_attr in e and e[emp_attr].value:
+                out["employee_id"] = str(e[emp_attr].value)
             return out
     except Exception:  # noqa: BLE001
         pass
@@ -205,5 +208,13 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
         if is_super and config.canon_role(u.role) != config.ROLE_SUPER:
             u.role = config.ROLE_SUPER
     session.commit()
+    # 員工名錄（V2.114）：AD 登入過的人放進名錄，新進同仁不用等下一次 AD 匯出；失敗不影響登入
+    try:
+        from . import directory
+        directory.upsert_from_login(session, attrs.get("employee_id") or login, attrs.get("name"),
+                                    attrs.get("department"), attrs.get("email"))
+        session.commit()
+    except Exception:  # noqa: BLE001
+        session.rollback()
     session.refresh(u)
     return u, "ok"   # 一律回 (User|None, 原因)；V2.62 漏改這兩條路，AD 登入成功反而 500
