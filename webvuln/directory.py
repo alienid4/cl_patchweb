@@ -126,7 +126,8 @@ def refresh_from_import(db: Session, idx: dict, known: Optional[list], blocked: 
 def upsert_from_login(db: Session, emp: Optional[str], name_attr: Optional[str], ad_dept: Optional[str],
                       email: Optional[str], now: Optional[dt.datetime] = None) -> Optional[DirectoryEntry]:
     """AD 登入成功 → 這個人放進名錄（新進同仁不用等下一次 AD 匯出）。不 commit。
-    已由 AD 名單匯入的列：只記登入時間、補空白欄位，不蓋掉名單資料（名單為準）。"""
+    已由 AD 名單匯入的列：只記登入時間、補空白欄位，不蓋掉名單資料（名單為準）；
+    名錄標停用的人能 AD 登入 → 恢復在職並留稽核（來源不變）。"""
     from .adimport import valid_mail
     now = now or dt.datetime.now()
     emp = names.collapse(emp)
@@ -145,6 +146,12 @@ def upsert_from_login(db: Session, emp: Optional[str], name_attr: Optional[str],
         db.add(e)
         return e
     e.last_seen = now
+    if not e.enabled:   # AD 綁定成功＝AD 帳號現在是啟用的，比上次匯出新 → 恢復在職（下次匯入名單照常覆蓋）
+        e.enabled = True
+        e.updated_at = now
+        from .models import AuditLog
+        db.add(AuditLog(username=emp[:100], action="directory_login_reenable", target=("person:%s" % emp)[:200],
+                        detail="AD 登入成功，恢復在職（%s，來源 %s）" % (e.chinese_name, e.source)))
     if e.source == SRC_IMPORT:
         if not e.email and em:
             e.email = em

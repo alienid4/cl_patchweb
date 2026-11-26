@@ -148,3 +148,19 @@ def test_staleness_message_and_setting(client, session):
     assert client.post("/api/general-settings", json={"directory_stale_days": 60}).json()["directory_stale_days"] == 60
     assert client.get("/api/directory/status").json()["stale_warning"] == ""
     assert client.post("/api/general-settings", json={"directory_stale_days": 9999}).json()["directory_stale_days"] == 365
+
+
+def test_login_reenables_disabled_person_then_import_wins(client, session, monkeypatch):
+    _batch(session)
+    _apply(session, _rows() + [_r("90000007", "李回任", "back@corp.test", enabled="FALSE")])
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    _ad(monkeypatch, {"name": "李回任", "department": "資訊處資訊架構部(1)", "email": "back@corp.test", "employee_id": "90000007"})
+    assert client.post("/api/login", json={"username": "s90000007", "password": "pw"}).status_code == 200
+    session.expire_all()
+    e = session.query(DirectoryEntry).filter_by(employee_id="90000007").one()
+    assert e.enabled is True and e.source == "ad_import" and e.last_seen is not None
+    a = session.query(AuditLog).filter_by(action="directory_login_reenable").all()
+    assert len(a) == 1 and "AD 登入成功，恢復在職" in a[0].detail
+    _apply(session, _rows() + [_r("90000007", "李回任", "back@corp.test", enabled="FALSE")], now=dt.datetime.now())
+    session.expire_all()
+    assert session.query(DirectoryEntry).filter_by(employee_id="90000007").one().enabled is False
