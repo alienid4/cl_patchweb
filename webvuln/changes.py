@@ -553,11 +553,11 @@ def _audit_text(detail: Optional[str]) -> str:
             def part(k, v):
                 lb = _AUDIT_LABEL.get(k, k)
                 # 自動解除寫成「舊值→（說明）」：顯示「處理進度：展延送審中（等核准） → （資安已核准，自動解除）」
-                if isinstance(v, str) and "→" in v:
+                if k == "progress" and isinstance(v, str) and "→" in v:
                     a, b = v.split("→", 1)
                     return f"{lb}：{show(a)} → {b}"
                 return f"{lb} → {show(v)}"
-            return "；".join(part(k, v) for k, v in d.items() if k not in _AUDIT_SKIP)
+            return "；".join(part(k, v) for k, v in d.items() if k not in _AUDIT_SKIP) or "（無變更）"
     except (ValueError, SyntaxError):
         pass
     return detail or ""

@@ -342,7 +342,7 @@
     // 各項目(未結數依目前部門)
     // V3.001（U7）：0 筆的工作表收成一行「其他 N 張（0 未結）」，點開才展開；正在看的那張一定顯示
     var zeroItems = [];
-    var showZero = false; try { showZero = localStorage.getItem('nav_show_zero') === '1'; } catch (e) {}
+    var showZero = nav.dataset.showZero === '1'; try { showZero = showZero || localStorage.getItem('nav_show_zero') === '1'; } catch (e) {}
     state.sheets.forEach(function (s, i) {
       var cnt = deptCount(s, state.myDept, state.closeStatus);
       var isZero = !cnt && !(state.mode === 'sheet' && i === state.activeIdx);
@@ -354,14 +354,14 @@
         U.el('span', { class: 'sheet-name', text: s.name }),
         U.el('span', { class: 'sheet-count', text: U.num(cnt) + ' ' + CLOSE_LABELS[state.closeStatus] }),
       ]);
-      if (isZero) { zeroItems.push(item); if (!showZero) item.style.display = 'none'; }
+      if (isZero) { item.classList.add('nav-zero'); zeroItems.push(item); if (!showZero) item.style.display = 'none'; }
       nav.appendChild(item);
     });
     if (zeroItems.length) {
-      var tg = U.el('button', { class: 'sheet-item', style: 'color:#7a8681;font-size:13px', title: '這些工作表目前沒有筆數' });
+      var tg = U.el('button', { class: 'sheet-item nav-zero-toggle webext-navitem', style: 'color:#7a8681;font-size:13px', title: '這些工作表目前沒有筆數' });
       var paintTg = function () { tg.textContent = (showZero ? '收起 ' : '其他 ') + zeroItems.length + ' 張（0 ' + CLOSE_LABELS[state.closeStatus] + '）' + (showZero ? ' ▴' : ' ▾'); };
       tg.addEventListener('click', function () {
-        showZero = !showZero; try { localStorage.setItem('nav_show_zero', showZero ? '1' : '0'); } catch (e) {}
+        showZero = !showZero; nav.dataset.showZero = showZero ? '1' : '0'; try { localStorage.setItem('nav_show_zero', showZero ? '1' : '0'); } catch (e) {}
         zeroItems.forEach(function (it) { it.style.display = showZero ? '' : 'none'; }); paintTg();
       });
       paintTg(); nav.appendChild(tg);

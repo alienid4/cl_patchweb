@@ -1293,7 +1293,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
         _conf = prog == PROGRESS_SEC_CONFIRMED and c is not None
         return {
             "id": f.id, "host": display_host(f), "owner": f.owner, "department": f.department,
-            "severity": f.severity, "name": f.name, "plugin_id": f.plugin_id,
+            "severity": f.severity, "name": f.name, "plugin_id": f.plugin_id, "sheet_key": f.sheet_key,
             "stage": f.stage, "progress": prog, "progress_state": pstate,
             "confirm_by": c.confirm_by if _conf else None,
             "confirm_date": c.confirm_date.isoformat() if (_conf and c.confirm_date) else None,

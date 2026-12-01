@@ -181,23 +181,40 @@ def _item(f: Finding, today: dt.date) -> dict:
 
 def build_plan(db: Session, cfg: dict, department: Optional[str] = None,
                today: Optional[dt.date] = None) -> list[dict]:
-    """依負責人分組的寄送計畫（不寄信）。department 給值＝只算該部門（dept_admin 範圍）。"""
+    """依負責人分組的寄送計畫（不寄信）。department 給值＝只算該部門（dept_admin 範圍）。
+    V3.001（U17）：跟自動催辦信同一套規則——「自動寄信排程 → 催辦天數」內到期（含已逾期）＋期限待確認；
+    送審中（等資安處理）不催。信件內容也用同一個格式（dunning_body）。"""
+    from . import automail
     today = today or dt.date.today()
-    fs = query._open_findings(db, department)   # 系統口徑未結：資安已確認結案的不催（2026-10-28）
-    scoped = [f for f in fs if _in_scope(f, cfg, today)]
+    _am = automail.get_settings(db)
+    days = int(_am.get("dunning_days") or 60)
+    _wins = {d.get("department"): (d.get("windows") or []) for d in (_am.get("departments") or []) if isinstance(d, dict)}
     by_owner: dict[str, list] = {}
-    for f in scoped:
-        o = (f.owner or "").strip() or "（未指定）"
-        by_owner.setdefault(o, []).append(f)
+    for r in query.find(db, department=department, today=today):
+        sec = automail.dunning_section(r, days)
+        if sec not in (automail.SEC_DUE, automail.SEC_NODUE):
+            continue
+        it = {"host": r.get("host"), "name": r.get("name"), "severity": r.get("severity"),
+              "sheet_key": r.get("sheet_key"), "department": r.get("department"),
+              "effective_due": r.get("effective_due"), "overdue_days": r.get("overdue_days"),
+              "target_date": r.get("target_date"), "section": sec,
+              "due_text": automail._due_text(r, today) if sec == automail.SEC_DUE else automail.NODUE_TEXT,
+              "progress_text": automail._progress_text(r)}
+        by_owner.setdefault((r.get("owner") or "").strip() or "（未指定）", []).append(it)
     plan = []
     for owner, items in by_owner.items():
-        items.sort(key=lambda f: (f.effective_due or dt.date.max))
-        dept = _common_dept(items)
-        to, mode, reason = _resolve_recipient(db, owner, dept, cfg)
+        items.sort(key=lambda it: (it["section"] != automail.SEC_DUE, it.get("effective_due") or "9999-12-31"))
+        tally: dict[str, int] = {}
+        for it in items:
+            d = (it.get("department") or "").strip()
+            if d:
+                tally[d] = tally.get(d, 0) + 1
+        dept = max(sorted(tally.items()), key=lambda kv: kv[1])[0] if tally else None   # 同票取字典序，結果穩定
+        rr = resolve_recipients(db, owner, dept, cfg, _wins.get(dept) or [])   # 部門有多位窗口時都收到（同自動催辦）
         plan.append({
             "owner": owner, "department": dept, "count": len(items),
-            "to": to, "mode": mode, "reason": reason,
-            "items": [_item(f, today) for f in items],
+            "to": (", ".join(rr["to"]) or None), "to_list": list(rr["to"]), "mode": rr["mode"], "reason": rr["reason"], "days": days,
+            "items": items,
         })
     plan.sort(key=lambda p: -p["count"])
     return plan
@@ -287,17 +304,18 @@ def send_plan(db: Session, cfg: dict, sender, selected_owners: Optional[list] = 
             srv.starttls()
         for p in plan:
             owner, mode, to = p["owner"], p["mode"], p["to"]
-            if mode == "skip" or not to:
+            to_list = p.get("to_list") or ([to] if to else [])
+            if mode == "skip" or not to_list:
                 summary["skipped"] += 1
                 summary["details"].append({"owner": owner, "mode": "skip", "to": "",
                                            "error": p.get("reason") or "查無信箱"})
                 _log(owner, "", [], "skip", "skip", p["count"], p.get("reason") or "查無信箱")
                 continue
-            cc = [c for c in cc_base if c and c != to]
+            cc = [c for c in cc_base if c and c.lower() not in {x.lower() for x in to_list}]
             note = p.get("reason") if mode == "fallback" else ""
             subject = _subject(cfg, owner, p["count"], today)
-            body = _body(owner, p["items"], today, note)
-            envelope = [to] + cc + ([bcc] if bcc and bcc not in ([to] + cc) else [])
+            body = dunning_body(owner, p["items"], today, p.get("days") or 60, (cfg.get("site_url") or ""), note, manual=True)
+            envelope = to_list + cc + ([bcc] if bcc and bcc not in (to_list + cc) else [])
             try:
                 msg = _build_message(from_addr, to, cc, subject, body)
                 srv.sendmail(from_addr, envelope, msg.as_string())
@@ -335,7 +353,7 @@ def build_sample(db: Session, cfg: dict, owner: Optional[str] = None,
     return {
         "ok": True, "owner": p["owner"], "to": p["to"], "mode": p["mode"],
         "subject": _subject(cfg, p["owner"], p["count"], today),
-        "body": _body(p["owner"], p["items"], today, note),
+        "body": dunning_body(p["owner"], p["items"], today, p.get("days") or 60, (cfg.get("site_url") or ""), note, manual=True),
     }
 
 
@@ -446,7 +464,7 @@ def _sheet_tag(it: dict) -> str:
 
 def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
                  site_url: str = "", note: str = "", escalate_cc: Optional[list] = None,
-                 escalate_days: int = 14) -> str:
+                 escalate_days: int = 14, manual: bool = False) -> str:
     """自動排程催辦信內文（寄負責人；2026-10-27，V2.109 分段）。
     items 已排序：section="due"（N 天內到期，含已逾期）在前、"nodue"（期限待確認）在後；
     escalate=True 的列標 ★（升級項目，副本主管）。送審中（等資安處理）的列不會在 items 裡。"""
@@ -486,7 +504,7 @@ def dunning_body(owner: str, items: list[dict], today: dt.date, days: int,
               "（部門窗口若已在系統內暫時改派，本信以系統的負責人為準；彙總表上的正式負責人仍須依資安流程變更。）"]
     if site_url:
         lines.append("系統網址：%s" % site_url.rstrip("/"))
-    lines.append("（本信由弱點彙總系統每週自動發送，請勿直接回覆）")
+    lines.append("（本信由弱點彙總系統%s，請勿直接回覆）" % ("發送" if manual else "每週自動發送"))
     if note:
         lines += ["", note]
     return "\n".join(lines)
