@@ -340,17 +340,34 @@
     }, [U.el('span', { class: 'sheet-name', text: '總覽' })]));
 
     // 各項目(未結數依目前部門)
+    // V3.001（U7）：0 筆的工作表收成一行「其他 N 張（0 未結）」，點開才展開；正在看的那張一定顯示
+    var zeroItems = [];
+    var showZero = nav.dataset.showZero === '1'; try { showZero = showZero || localStorage.getItem('nav_show_zero') === '1'; } catch (e) {}
     state.sheets.forEach(function (s, i) {
+      var cnt = deptCount(s, state.myDept, state.closeStatus);
+      var isZero = !cnt && !(state.mode === 'sheet' && i === state.activeIdx);
       var item = U.el('button', {
         class: 'sheet-item' + (state.mode === 'sheet' && i === state.activeIdx ? ' active' : ''),
         title: s.name,
         onclick: (function (idx) { return function () { selectSheet(idx); saveActiveIdx(idx); }; })(i),
       }, [
         U.el('span', { class: 'sheet-name', text: s.name }),
-        U.el('span', { class: 'sheet-count', text: U.num(deptCount(s, state.myDept, state.closeStatus)) + ' ' + CLOSE_LABELS[state.closeStatus] }),
+        U.el('span', { class: 'sheet-count', text: U.num(cnt) + ' ' + CLOSE_LABELS[state.closeStatus] }),
       ]);
+      item.dataset.idx = String(i);
+      if (isZero) { item.classList.add('nav-zero'); zeroItems.push(item); if (!showZero) item.style.display = 'none'; return; }
       nav.appendChild(item);
     });
+    if (zeroItems.length) {
+      var tg = U.el('button', { class: 'sheet-item nav-zero-toggle webext-navitem', style: 'color:#7a8681;font-size:13px', title: '這些工作表目前沒有筆數' });
+      var paintTg = function () { tg.textContent = (showZero ? '收起 ' : '其他 ') + zeroItems.length + ' 張（0 ' + CLOSE_LABELS[state.closeStatus] + '）' + (showZero ? ' ▴' : ' ▾'); };
+      tg.addEventListener('click', function () {
+        showZero = !showZero; nav.dataset.showZero = showZero ? '1' : '0'; try { localStorage.setItem('nav_show_zero', showZero ? '1' : '0'); } catch (e) {}
+        zeroItems.forEach(function (it) { it.style.display = showZero ? '' : 'none'; }); paintTg();
+      });
+      paintTg(); nav.appendChild(tg);
+      zeroItems.forEach(function (it) { nav.appendChild(it); });   // 裁判：展開的表出現在按鈕下方
+    }
   }
 
   /* 切換「我的部門」：記住、重繪導覽與目前畫面 */
@@ -374,9 +391,9 @@
     var nav = $('sheet-nav'); if (!nav) return;
     var sum = nav.querySelector('.nav-summary');
     if (sum) sum.classList.toggle('active', state.mode === 'summary');
-    var sheetItems = nav.querySelectorAll('.sheet-item:not(.nav-summary)');
-    Array.prototype.forEach.call(sheetItems, function (el, idx) {
-      el.classList.toggle('active', state.mode === 'sheet' && idx === state.activeIdx);
+    var sheetItems = nav.querySelectorAll('.sheet-item[data-idx]');   // 用工作表編號對，不靠畫面順序（0 筆的表排到最後）
+    Array.prototype.forEach.call(sheetItems, function (el) {
+      el.classList.toggle('active', state.mode === 'sheet' && Number(el.dataset.idx) === state.activeIdx);
     });
   }
 

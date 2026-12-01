@@ -1140,6 +1140,21 @@ _ACTION_LABEL = {
 }
 
 
+def _bulk_text(detail) -> str:
+    """批次變更的紀錄轉白話：「改了 處理進度；送出 10 筆，變更 8、沒變 2、失敗 0」（V3.001）。看不懂就原樣。"""
+    import re as _re
+    d = detail or ""
+    m = _re.search(r"fields=\[(.*?)\]", d)
+    nums = dict(_re.findall(r"(requested|changed|unchanged|skipped|failed)=(\d+)", d))
+    if not m or not nums:
+        return d
+    lab = {"progress": "處理進度", "note": "追蹤備註", "target_date": "預計完成日", "owner": "負責人", "department": "部門"}
+    fs = [lab.get(x.strip(" '\""), x.strip(" '\"")) for x in m.group(1).split(",") if x.strip()]
+    return "改了 %s；送出 %s 筆，變更 %s、沒變 %s、略過 %s、失敗 %s" % (
+        "、".join(fs) or "（無）", nums.get("requested", "?"), nums.get("changed", "?"), nums.get("unchanged", "?"),
+        nums.get("skipped", "0"), nums.get("failed", "0"))
+
+
 @app.get("/api/my-activity")
 def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
                     user: User = Depends(require_view)):
@@ -1156,15 +1171,38 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         else:
             q = select(AuditLog).where(AuditLog.username == uname).order_by(AuditLog.at.desc()).limit(max(1, min(2000, limit)))
     rows = db.execute(q).scalars().all()
+    # V3.001（U13）：對象顯示「主機／弱點」、內容顯示白話（不再給內部代碼與程式格式）
+    from .changes import audit_text
+    from .models import Case
+    keys = {(a.target or "")[5:] for a in rows if (a.target or "").startswith("vuln:")}
+    names: dict = {}
+    if keys:
+        lb = query.latest_batch(db)
+        if lb is not None:   # 只查要的那幾筆（row_key 有索引），不整批載入（Antigravity 檢核 #21）
+            kl = list(keys)
+            for n in range(0, len(kl), 500):
+                for f in db.execute(select(Finding).where(Finding.batch_id == lb.id,
+                                                          Finding.row_key.in_(kl[n:n + 500]))).scalars().all():
+                    k = cases.key_str(f)
+                    if k in keys and k not in names:
+                        names[k] = "／".join(x for x in (query.display_host(f), f.name or f.plugin_id) if x)
+        miss = list(keys - set(names))
+        for n in range(0, len(miss), 500):
+            for c in db.execute(select(Case).where(Case.vuln_key.in_(miss[n:n + 500]))).scalars().all():
+                names[c.vuln_key] = "／".join(x for x in (c.host, c.plugin_id) if x) + "（已不在最新一批）"
     out = []
     for a in rows:
         tgt = (a.target or "")
-        if tgt.startswith("vuln:"):
-            tgt = tgt[5:]
+        vuln = tgt.startswith("vuln:")
+        if vuln:
+            tgt = names.get(tgt[5:], tgt[5:])
+        det = audit_text(a.detail) if vuln else a.detail
+        if a.action == "bulk_overlay":
+            det, tgt = _bulk_text(a.detail), ""
         out.append({"at": a.at.isoformat(timespec="seconds") if a.at else None,
                     "username": a.username, "action": a.action,
                     "action_label": _ACTION_LABEL.get(a.action, a.action),
-                    "target": tgt, "detail": a.detail})
+                    "target": tgt, "detail": det})
     return {"scope": "全部" if (is_open or role == config.ROLE_SUPER) else
             ("本部門" if role == config.ROLE_DEPT_ADMIN else "本人"), "items": out}
 

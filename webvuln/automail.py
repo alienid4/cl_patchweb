@@ -500,7 +500,8 @@ def _progress_text(r: dict) -> str:
     p = r.get("progress") or ""
     if not p:
         return "未回報"
-    txt = p + ("（%s）" % r["progress_state"] if r.get("progress_state") else "")
+    from .logic import progress_display
+    txt = progress_display(p) + ("（%s）" % r["progress_state"] if r.get("progress_state") else "")
     if p == PROGRESS_RESCAN:   # 結案申請中：球還在我方（V2.109 使用者確認）
         txt += "；%s" % RESCAN_HINT
     return txt
