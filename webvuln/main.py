@@ -1508,7 +1508,9 @@ def _auto_mail_view(db: Session, user) -> dict:
     ecfg = appsettings.get_email_config(db)
     week = automail.iso_week(now.date())
     return {
-        "settings": dict(cfg, departments=[dict(d, windows=directory.windows_view(db, d.get("windows")))
+        "settings": dict(cfg, departments=[dict(d, windows=directory.windows_view(db, d.get("windows")),
+                                                cc_people=directory.windows_view(db, d.get("cc_people")),
+                                                escalate_people=directory.windows_view(db, d.get("escalate_people")))
                                            if isinstance(d, dict) else d for d in cfg.get("departments") or []]),
         "state": automail.get_state(db),
         "server_now": now.isoformat(timespec="seconds"),
@@ -1547,17 +1549,20 @@ class WindowIn(BaseModel):
 def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db),
                       user: User = Depends(require_super)):
     # 部門窗口（收件人）設定：要真的登入的最高管理員；型別與長度檢查（每部門最多 20 位）
+    # V2.115：CC、升級副本（主管）也可從名錄挑（cc_people／escalate_people，同窗口格式）
     for d in (body or {}).get("departments") or []:
-        if isinstance(d, dict) and "windows" in d:
+        for fk, lbl in (("windows", "部門窗口"), ("cc_people", "CC"), ("escalate_people", "升級副本")):
+            if not (isinstance(d, dict) and fk in d):
+                continue
             if isinstance(user, _AnonUser):
-                raise HTTPException(status_code=401, detail="設定部門窗口需實際登入")
-            ws = d.get("windows")
+                raise HTTPException(status_code=401, detail="設定%s需實際登入" % lbl)
+            ws = d.get(fk)
             if not isinstance(ws, list) or len(ws) > 20:
-                raise HTTPException(status_code=422, detail="部門窗口格式不符（最多 20 位）")
+                raise HTTPException(status_code=422, detail="%s格式不符（最多 20 位）" % lbl)
             try:
-                d["windows"] = [WindowIn.model_validate(w).model_dump(exclude_none=True) for w in ws]
+                d[fk] = [WindowIn.model_validate(w).model_dump(exclude_none=True) for w in ws]
             except ValidationError:
-                raise HTTPException(status_code=422, detail="部門窗口格式不符")
+                raise HTTPException(status_code=422, detail="%s格式不符" % lbl)
     try:
         cfg = automail.save_settings(db, body or {})
     except ValueError as e:

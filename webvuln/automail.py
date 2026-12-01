@@ -195,13 +195,31 @@ def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
             # 部門窗口（收件人，V2.113）：從名錄挑；跟帳號角色無關。沒帶 windows＝沿用；帶空清單＝清掉
             "windows": (_clean_windows(db, d.get("windows"), prev_map.get(name, {}).get("windows"))
                         if "windows" in d else list(prev_map.get(name, {}).get("windows") or [])),
+            # CC／升級副本從名錄挑（V2.115）：存員編，寄送當下從名錄取信箱；手打欄（cc／escalate_cc）只留群組信箱
+            "cc_people": (_clean_windows(db, d.get("cc_people"), prev_map.get(name, {}).get("cc_people"), "%s 的 CC" % name)
+                          if "cc_people" in d else list(prev_map.get(name, {}).get("cc_people") or [])),
+            "escalate_people": (_clean_windows(db, d.get("escalate_people"), prev_map.get(name, {}).get("escalate_people"),
+                                               "%s 的升級副本" % name)
+                                if "escalate_people" in d else list(prev_map.get(name, {}).get("escalate_people") or [])),
         })
     return out
 
 
-def _clean_windows(db: Session, raw, prev=None) -> list:
+def _clean_windows(db: Session, raw, prev=None, label: str = "部門窗口") -> list:
     from . import directory
-    return directory.clean_windows(db, raw, prev)
+    return directory.clean_windows(db, raw, prev, label)
+
+
+def _people_plus(db: Session, people, typed) -> tuple[list, list]:
+    """名錄挑的人（寄送當下取信箱）＋手打的群組信箱，去重。回 (信箱, 略過說明)。"""
+    from . import directory
+    em, notes = directory.people_emails(db, people)
+    low = {e.lower() for e in em}
+    for e in typed or []:
+        if e.lower() not in low:
+            em.append(e)
+            low.add(e.lower())
+    return em, notes
 
 
 def save_settings(db: Session, patch: dict, now: Optional[dt.datetime] = None) -> dict:
@@ -579,9 +597,9 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
     jobs: list[dict] = []
     for ent in _dept_entries(cfg, departments, force):
         dept = ent["department"]
-        cc_cfg = list(ent.get("cc") or [])
+        cc_cfg, cc_notes = _people_plus(db, ent.get("cc_people"), ent.get("cc"))
         if ent.get("send_inventory"):
-            rep = query.weekly_report(db, department=dept, today=today)
+            rep = query.weekly_report(db, department=dept, today=today, with_apply_stats=False)
             try:   # 與上次匯入比較；失敗不擋寄信（同 send_weekly）
                 from . import changes
                 rep["compare"] = changes.compare(db, department=dept, today=today)
@@ -621,7 +639,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 "label": "%s 部門窗口" % dept, "to": to, "cc": [c for c in cc_cfg if c not in to],
                 "final_to": list(to), "final_cc": [c for c in cc_cfg if c not in to], "to_rule": inv_rule,
                 "final_to_reason": inv_rule + (("（%s）" % "；".join(inv_notes)) if inv_notes else ""),
-                "final_cc_reason": "部門設定的 CC" if cc_cfg else "無",
+                "final_cc_reason": ("部門設定的 CC" if cc_cfg else "無") + (("（%s）" % "；".join(cc_notes)) if cc_notes else ""),
                 "mode": mode, "reason": reason, "count": rep.get("unresolved", 0),
                 "subject": "%s%s 弱點盤點狀態週報（%s）" % (prefix, dept, today.isoformat()),
                 "body": mailer.inventory_body(rep, dept, site_url, today),
@@ -630,7 +648,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
         if ent.get("send_dunning"):
             # 我方待辦＝N 天內到期（含已逾期）＋缺期限・待確認；送審中（等資安處理）一律不催負責人。
             # 同一份未結清單、每列只分一次段（dunning_section），不會同時出現在兩段（GPT 檢核 #5／#8）
-            esc_cc = list(ent.get("escalate_cc") or [])
+            esc_cc, _esc_notes = _people_plus(db, ent.get("escalate_people"), ent.get("escalate_cc"))
             by_owner: dict[str, list] = {}
             for r in query.find(db, department=dept, today=today):
                 sec = dunning_section(r, days)
@@ -644,6 +662,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 for sec, r in rs:
                     try:
                         it = {"host": r.get("host"), "name": r.get("name"), "severity": r.get("severity"),
+                              "sheet_key": r.get("sheet_key"),
                               "effective_due": r.get("effective_due"), "overdue_days": r.get("overdue_days"),
                               "target_date": r.get("target_date"), "section": sec,
                               "due_text": _due_text(r, today) if sec == SEC_DUE else NODUE_TEXT,
@@ -677,7 +696,7 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 if n_esc and not esc_on:
                     esc_note = ESC_OFF_TEXT + ("；且此部門未設定主管" if not owner_esc else "")
                 elif n_esc and not owner_esc:
-                    esc_missing = "應升級但未設定主管"
+                    esc_missing = ("應升級但設定的主管都寄不到（%s）" % "；".join(_esc_notes)) if _esc_notes else "應升級但未設定主管"
                 elif n_esc and (mode == "skip" or not to):
                     esc_missing = "應升級但此信寄不出（%s）" % (reason or "查無信箱")
                 # 最後 To／CC＋原因（預覽用，V2.111）
@@ -691,6 +710,9 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                     cc_why = "開關關閉僅預覽（%s：%s）" % ("AD 主管" if esc_src == "ad" else "部門設定", "、".join(owner_esc))
                 else:
                     cc_why = "AD 主管" if esc_src == "ad" else "部門設定"
+                _cc_skip = cc_notes + (_esc_notes if esc_src == "dept" and n_esc else [])
+                if _cc_skip:   # 名錄挑的 CC／主管停用或查無：寫進原因，不要被當成「沒設定」（審查 #13）
+                    cc_why += "（%s）" % "；".join(_cc_skip)
                 body_args = (owner, items, today, days, site_url, reason if mode == "fallback" else "")
                 djobs.append({
                     "department": dept, "kind": KIND_DUN, "kind_label": KIND_LABEL[KIND_DUN],

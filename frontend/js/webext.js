@@ -3584,7 +3584,7 @@
   }
 
   // 部門窗口（收件人）：名錄挑多位；只存員編（信箱由名錄刷新）；不改任何人的角色
-  function windowsEditor(init) {
+  function windowsEditor(init, ph) {
     var cur = (init || []).map(function (w) { return { employee_id: w.employee_id, name: w.name, email: w.email, enabled: w.enabled !== false, status: w.status }; });
     var el = U.el('div', { style: 'min-width:220px' });
     var chips = U.el('div');
@@ -3597,7 +3597,7 @@
           [U.el('span', { text: (i + 1) + '. ' + (w.name || '') + (w.dir_id ? '（' + (w.department || '新加入') + '）' : '（' + (w.email || '無信箱') + '）') + (w.enabled ? '' : '［' + (w.status || 'AD 已停用') + '，寄信會略過］') }), x]));
       });
     }
-    var pk = dirPicker({ groups: false, placeholder: (_dirStatus || {}).active ? '搜尋名錄加入窗口' : '尚未匯入 AD 名單',
+    var pk = dirPicker({ groups: false, placeholder: (_dirStatus || {}).active ? (ph || '搜尋名錄加入窗口') : '尚未匯入 AD 名單',
       onPick: function (it) {
         var did = parseInt(String(it.pick_id || '').replace('d:', ''), 10);
         if (!cur.some(function (w) { return w.dir_id === did; })) cur.push({ dir_id: did, name: it.name, department: it.department, enabled: true });
@@ -3711,19 +3711,21 @@
         ['項次', function (n, i) { return i + 1; }],
         ['寄送', function (n, i) { return mark(inputs[i].on); }],
         ['部門', function (n) { return n + ((data.departments || []).indexOf(n) < 0 ? '（最新匯入已無此部門）' : ''); }],
-        ['CC（多個用逗號或換行）', function (n, i) { return inputs[i].cc; }],
-        ['升級副本（主管）', function (n, i) { return inputs[i].esc; }],
+        // V2.115：CC、升級副本從名錄挑（寄送當下取信箱）；下面的手打欄只放群組信箱
+        ['CC（從名錄挑；群組信箱手打）', function (n, i) { return U.el('div', {}, [inputs[i].ccp.el, inputs[i].cc]); }],
+        ['升級副本（主管，從名錄挑）', function (n, i) { return U.el('div', {}, [inputs[i].escp.el, inputs[i].esc]); }],
         ['部門窗口（收件人，從名錄挑）', function (n, i) { return inputs[i].win.el; }],
         ['盤點週報', function (n, i) { return mark(inputs[i].inv); }],
         ['到期催辦', function (n, i) { return mark(inputs[i].dun); }],
       ], names.map(function (n) {
         var d = saved[n] || {};
         var on = U.el('input', { type: 'checkbox' }); on.checked = !!d.enabled;
-        var cc = U.el('textarea', { rows: '1', placeholder: '選填' }); cc.value = (d.cc || []).join(', '); cc.style.cssText = FS + ';width:100%;min-width:220px';
-        var esc = U.el('textarea', { rows: '1', placeholder: '選填：只有含升級項目的催辦信才副本' }); esc.value = (d.escalate_cc || []).join(', '); esc.style.cssText = FS + ';width:100%;min-width:200px';
+        var cc = U.el('textarea', { rows: '1', placeholder: '群組信箱，或名錄還查不到的人（選填，逗號分隔）' }); cc.value = (d.cc || []).join(', '); cc.style.cssText = FS + ';width:100%;min-width:220px';
+        var esc = U.el('textarea', { rows: '1', placeholder: '群組信箱，或名錄查不到的人；只有含升級項目的催辦信才副本' }); esc.value = (d.escalate_cc || []).join(', '); esc.style.cssText = FS + ';width:100%;min-width:200px';
         var inv = U.el('input', { type: 'checkbox' }); inv.checked = d.send_inventory !== false;
         var dun = U.el('input', { type: 'checkbox' }); dun.checked = d.send_dunning !== false;
-        inputs.push({ name: n, on: on, cc: cc, esc: esc, inv: inv, dun: dun, win: windowsEditor(d.windows || []) });
+        inputs.push({ name: n, on: on, cc: cc, esc: esc, inv: inv, dun: dun, win: windowsEditor(d.windows || []),
+          ccp: windowsEditor(d.cc_people || [], '搜尋名錄加入 CC'), escp: windowsEditor(d.escalate_people || [], '搜尋名錄加入主管') });
         return n;
       }));
       host.appendChild(tbl);
@@ -3736,8 +3738,8 @@
         inputs.forEach(function (x) {
           var cc = amEmails(x.cc.value); bad = bad.concat(amBadEmails(cc));
           var ec = amEmails(x.esc.value); bad = bad.concat(amBadEmails(ec));
-          var wins = x.win.value();
-          if (x.on.checked || saved[x.name] || cc.length || ec.length || wins.length) deps.push({ department: x.name, enabled: x.on.checked, cc: cc, escalate_cc: ec, windows: wins, send_inventory: x.inv.checked, send_dunning: x.dun.checked });
+          var wins = x.win.value(), ccp = x.ccp.value(), escp = x.escp.value();
+          if (x.on.checked || saved[x.name] || cc.length || ec.length || wins.length || ccp.length || escp.length) deps.push({ department: x.name, enabled: x.on.checked, cc: cc, escalate_cc: ec, windows: wins, cc_people: ccp, escalate_people: escp, send_inventory: x.inv.checked, send_dunning: x.dun.checked });
         });
         var ta = amEmails(taddr.value); bad = bad.concat(amBadEmails(ta));
         var al = amEmails(alr.value); bad = bad.concat(amBadEmails(al));
@@ -4159,6 +4161,98 @@
       draw();
     }
 
+    // 送審中分頁上方的申請統計列（V2.115，使用者 2026-11-26：「沒地方統計我們申請多少筆了」）
+    // 一行數字、每個都能點、點了篩下面的清單。以「弱點」計（同一弱點多列算一次）；
+    // 還在等＝送審中＋已有核准又送續申請；已核准／其他＝操作紀錄回推的歷史（含已不在最新一批的）
+    function applyStatsTab(c, s) {
+      var st = s.apply_stats || {};
+      var wait = s.apply_wait_list || [];
+      var done = (s.approved_list || []).concat(s.apply_other_list || []);
+      var sd = s.submit_stale_days || 14;
+      var SETS = {
+        all: { t: '累計申請（還在等＋已核准＋其他）', rows: wait.concat(done) },
+        wait: { t: '還在等', rows: wait },
+        w7: { t: '還在等・7 天內', rows: wait.filter(function (r) { return r.wait_bucket === 'w7'; }) },
+        w14: { t: '還在等・8～' + sd + ' 天', rows: wait.filter(function (r) { return r.wait_bucket === 'w14'; }) },
+        wov: { t: '還在等・超過 ' + sd + ' 天（送審逾時）', rows: wait.filter(function (r) { return r.wait_bucket === 'wov'; }) },
+        ok: { t: '經送審後資安核准（歷次）', rows: s.approved_list || [] },
+        other: { t: '其他結果（弱點已結案／改標資安已確認／送審中被拿掉）', rows: s.apply_other_list || [] }
+      };
+      var cur = 'wait';
+      var bar = U.el('div', { style: 'background:#fff6dc;border-radius:6px;padding:8px 12px;margin:6px 0 10px;display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center' });
+      var info = U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px' });
+      var box = U.el('div');
+      c.appendChild(bar); c.appendChild(info); c.appendChild(box);
+      function btn(k, label, color) {
+        var b = U.el('button', { type: 'button', style: 'font:inherit;background:none;border:none;cursor:pointer;padding:2px 6px;border-radius:4px' + (cur === k ? ';background:#fff;box-shadow:0 0 0 2px #0c6b37' : '') });
+        b.appendChild(document.createTextNode(label + ' '));
+        b.appendChild(U.el('b', { text: String(SETS[k].rows.length), style: 'font-size:16px;text-decoration:underline;color:' + color }));
+        b.addEventListener('click', function () { cur = k; draw(); });
+        return b;
+      }
+      function sep() { return U.el('span', { text: '｜', style: 'color:#bbb' }); }
+      function draw() {
+        bar.innerHTML = '';
+        bar.appendChild(btn('all', '累計申請', '#1d2a24')); bar.appendChild(sep());
+        bar.appendChild(btn('ok', '資安已核准', '#0c6b37'));
+        bar.appendChild(btn('other', '其他', '#555')); bar.appendChild(sep());
+        bar.appendChild(btn('wait', '還在等', '#1d2a24'));
+        bar.appendChild(document.createTextNode('：'));
+        bar.appendChild(btn('w7', '7天內', '#2f6fb5'));
+        bar.appendChild(btn('w14', '8～' + sd + '天', '#a86400'));
+        bar.appendChild(btn('wov', '超過' + sd + '天', '#b3261e'));
+        info.textContent = '以弱點計（同一弱點 Excel 有多列只算一次，所以可能跟上面分頁標題的列數差一點）。'
+          + '天數從標「送審中」那天算（是你得到消息、改狀態的日子，不一定是承辦真正送出日）。'
+          + (st.renewal ? '還在等含 ' + st.renewal + ' 筆「已有核准又送續申請」。' : '')
+          + (st.avg_days != null ? '資安平均 ' + st.avg_days + ' 天核准、最久 ' + st.max_days + ' 天（起算日不明的不列入）。' : '')
+          + '已核准與其他是從操作紀錄回推；跟總覽「已核准展延／例外」（Excel 現況）口徑不同。';
+        box.innerHTML = '';
+        submitTable(box, SETS[cur].t, SETS[cur].rows);
+      }
+      draw();
+    }
+
+    function submitTable(host, title, rows) {
+      var search = U.el('input', { type: 'search', placeholder: '搜尋：負責人／主機 IP／弱點…（可空格分隔多字）' });
+      search.style.cssText = 'width:100%;max-width:520px;margin:2px 0 8px;padding:8px 10px;border:1px solid #cdd5dd;border-radius:8px;font-size:14px';
+      var box = U.el('div');
+      host.appendChild(search); host.appendChild(box);
+      var RES = { ok: '資安已核准', closed: '弱點已結案', cancel: '送審中被拿掉', confirmed: '改標資安已確認' };
+      function draw() {
+        box.innerHTML = '';
+        var terms = (search.value || '').toLowerCase().split(/\s+/).filter(function (t) { return t; });
+        var list = terms.length ? rows.filter(function (r) { return matchRow(r, terms); }) : rows;
+        if (!list.length) { box.appendChild(U.el('p', { class: 'empty-hint', text: terms.length ? '找不到符合「' + search.value.trim() + '」的項目。' : '目前無項目。' })); return; }
+        box.appendChild(headWithListExport(title + '（' + list.length + '）', function () { return list; }));
+        var heads = ['#', '負責人', '弱點', '嚴重度', '主機', '到期日', '逾期天數', '處理進度', '送審日', '等了／花了幾天', '結果', '結束日', '預計完成日', '追蹤備註', '部門', '操作'];
+        var table = U.el('table', { class: 'tracking-table' });
+        table.appendChild(U.el('thead', {}, [U.el('tr', {}, heads.map(function (h) { return U.el('th', { text: h }); }))]));
+        var tb = U.el('tbody');
+        list.forEach(function (r, i) {
+          var isDone = r.apply_result != null;
+          var days = isDone ? r.apply_days : r.submit_days;
+          var late = !isDone && r.wait_bucket === 'wov';
+          var dTd = U.el('td', { text: days == null ? '—' : String(days) + (late ? '（逾時）' : '') });
+          if (late) { dTd.style.color = '#b3261e'; dTd.style.fontWeight = '700'; }
+          var prog = isDone ? U.el('td', { text: (r.apply_type || '') + '申請' })
+            : paintSubmit(U.el('td', { text: cellVal(r, 'progress') + (r.renewal ? '（續申請）' : '') }), r);
+          var td = r.target_date || '—';
+          if (r.target_overdue) td += '（已過）';
+          tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }),
+            U.el('td', { text: r.name || r.plugin_id || '' }), U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }),
+            U.el('td', { text: r.effective_due || '—' }),
+            U.el('td', { text: (r.overdue_days != null && r.overdue_days > 0) ? String(r.overdue_days) : '—' }),
+            prog, U.el('td', { text: r.submit_at || '—' }), dTd,
+            U.el('td', { text: isDone ? (RES[r.apply_result] || '') : '還在等' }), U.el('td', { text: r.done_at || '' }),
+            U.el('td', { text: td }), U.el('td', { text: r.track_note || '' }), U.el('td', { text: r.department || '' }),
+            opsCell(r, function () { renderReportInto(document.getElementById('webext-view-body')); })]));
+        });
+        table.appendChild(tb); box.appendChild(table); makeSortable(table);
+      }
+      search.addEventListener('input', draw);
+      draw();
+    }
+
     // Excel 式頁籤：總覽(KPI 三表) / 處置落點 / 應申請未申請 / 落後，一次一張、不用長捲
     renderTabs(host, [
       { label: '總覽', render: function (c) {
@@ -4249,7 +4343,7 @@
       { label: '送審中（等核准）（' + (s.submitted_list || []).length + '）', render: function (c) {
           c.appendChild(U.el('p', { class: 'empty-hint', text: '承辦已送出展延／例外申請，資安還沒核准（Excel 未更新）。到期日不變、仍算未結／逾期；資安 Excel 更新後匯入時自動解除。送審超過 '
             + (s.submit_stale_days || 14) + ' 天標「送審逾時」（目前 ' + (s.submitted_stale_count || 0) + ' 筆），並列入待追查。' }));
-          listTab(c, '送審中（等核准）', s.submitted_list || []);
+          applyStatsTab(c, s);
       } },
       // 資安已確認（待更新）（2026-10-28）：系統當已結、Excel 還沒更新；附證據欄
       { label: '資安已確認（待更新）（' + (s.sec_confirmed_list || []).length + '）', render: function (c) {
@@ -4870,6 +4964,7 @@
       + kv('近期到期', s.soon) + kv('高風險未結(不含逾期、近期)', s.high_risk_only) + kv('其中高風險且逾期', s.high_risk_overdue) + '</div>'
       + '<div class="block"><b>申請進度</b><br>'
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
+      + kv('累計送出申請（以弱點計，含已結束）', (s.apply_stats || {}).total || 0) + kv('其中經送審後資安核准（歷次；與下方「已核准展延／例外」現況口徑不同）', (s.apply_stats || {}).approved || 0)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
       + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
       + kv('已核准展延／例外', s.applied_count) + kv('缺期限・待確認', s.no_due_count || 0) + '</div>'
@@ -4926,6 +5021,7 @@
       + kv('近期到期', s.soon) + kv('高風險未結(不含逾期、近期)', s.high_risk_only) + kv('其中高風險且逾期', s.high_risk_overdue) + '</div>'
       + '<div class="block"><b>申請進度</b><br>'
       + kv('需申請母體', s.apply_universe) + kv('應申請未申請', s.need_apply_count)
+      + kv('累計送出申請（以弱點計，含已結束）', (s.apply_stats || {}).total || 0) + kv('其中經送審後資安核准（歷次；與下方「已核准展延／例外」現況口徑不同）', (s.apply_stats || {}).approved || 0)
       + kv('送審中（等核准）', s.submitted_count || 0) + kv('其中送審逾時', s.submitted_stale_count || 0)
       + kv('資安已確認待 Excel 更新（不在上列）', s.sec_confirmed_count || 0) + kv('其中確認逾期未更新', s.sec_confirmed_stale_count || 0)
       + kv('已核准展延／例外', s.applied_count) + kv('缺期限・待確認', s.no_due_count || 0) + '</div>'

@@ -615,7 +615,7 @@ def dept_windows(db: Session, dept: Optional[str], windows: Optional[list] = Non
     return [], "", notes
 
 
-def clean_windows(db: Session, raw, prev: Optional[list] = None) -> list[dict]:
+def clean_windows(db: Session, raw, prev: Optional[list] = None, label: str = "部門窗口") -> list[dict]:
     """部門設定存檔：只存員編＋姓名（信箱寄送時才從名錄取）。
     已存在的窗口就算後來停用也保留（標示，不擋存檔）；新加的才驗證（名錄在職、有信箱）。
     raw 每筆：{employee_id}（既有）或 {dir_id}（新挑的名錄列）。"""
@@ -628,7 +628,7 @@ def clean_windows(db: Session, raw, prev: Optional[list] = None) -> list[dict]:
         if w.get("dir_id") is not None:
             p = by_pick(db, "d:%s" % w.get("dir_id"))
             if p is None or p.kind != KIND_PERSON:
-                raise ValueError("部門窗口須從名錄選擇")
+                raise ValueError("%s須從名錄選擇" % label)
             emp = p.employee_id
         else:
             emp = str(w.get("employee_id") or "").strip()
@@ -637,15 +637,34 @@ def clean_windows(db: Session, raw, prev: Optional[list] = None) -> list[dict]:
             continue
         if emp not in prev_emps:   # 新加的
             if p is None or not p.enabled:
-                raise ValueError("部門窗口須從名錄選擇（不在名錄或已停用）")
+                raise ValueError("%s須從名錄選擇（不在名錄或已停用）" % label)
             if not (p.email or "").strip():
-                raise ValueError("部門窗口 %s 沒有信箱" % p.chinese_name)
+                raise ValueError("%s %s 沒有信箱" % (label, p.chinese_name))
             derr = check_email_domain(db, p.email.strip())
             if derr:
-                raise ValueError("部門窗口 %s：%s" % (p.chinese_name, derr))
+                raise ValueError("%s %s：%s" % (label, p.chinese_name, derr))
         seen.add(emp)
         out.append({"employee_id": emp, "name": (p.chinese_name if p else (w.get("name") or ""))})
     return out
+
+
+def people_emails(db: Session, people: Optional[list]) -> tuple[list, list]:
+    """從名錄挑的人（CC／升級副本，V2.115）→ 寄送當下的信箱；停用／查無／沒信箱的略過並回說明。"""
+    emails, notes = [], []
+    for w in people or []:
+        if not isinstance(w, dict):
+            continue
+        p = person_by_emp(db, w.get("employee_id"))
+        label = (w.get("name") or (p.chinese_name if p else "") or "（未命名）")
+        if p is None:
+            notes.append("%s 名錄查無，略過" % label)
+        elif not p.enabled:
+            notes.append("%s AD 已停用，略過" % label)
+        elif not (p.email or "").strip():
+            notes.append("%s 沒有信箱，略過" % label)
+        elif p.email.strip().lower() not in {e.lower() for e in emails}:
+            emails.append(p.email.strip())
+    return emails, notes
 
 
 def windows_view(db: Session, windows: Optional[list]) -> list[dict]:
