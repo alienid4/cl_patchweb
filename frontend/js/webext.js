@@ -4673,6 +4673,7 @@
     node('sec', '資安已確認', 'n-sec', 'sec', '資安已確認修好、Excel 還沒改成結案；系統已當結案，不算在左邊的未結裡');
     var secN = (s && s.sec_confirmed_count) || 0, secStale = (s && s.sec_confirmed_stale_count) || 0;
     NODES.sec._fixed = true;
+    NODES.sec.appendChild(U.el('div', { class: 'wx-node-note', style: 'color:#0b6e5f;font-weight:600', text: '不在未結內' }));
     set('sec', secN, function () { openFindings('資安已確認結案（待 Excel 更新）', { status: '資安已確認' }); });   // 不等清單載入
     if (secStale) {
       var secSt = U.el('div', { class: 'wx-node-note wx-note-red', text: '逾 ' + (s.confirm_stale_days || 14) + ' 天 ' + secStale, title: '資安確認超過門檻天數，Excel 仍未改成結案' });
@@ -4866,7 +4867,7 @@
       '.wx-hz-chip{border:1px solid #cfdcd5;background:#fff;color:#2a3430;border-radius:999px;padding:3px 12px;font-size:13px;cursor:pointer}' +
       '.wx-hz-chip:hover{border-color:#1a7f4b;color:#0f5f35}.wx-hz-chip.on{background:#c45a1c;border-color:#c45a1c;color:#fff;font-weight:700}' +
       '@media (max-width:1400px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root sec" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "nodue nodue nodue nodue nodue" "not not not not not"}}' +
-      '.n-sec{background:#e3f6f1;border-color:#a9dccd;color:#0b6e5f}';
+      '.n-sec{background:#e3f6f1;border:1px dashed #0b6e5f;color:#0b6e5f}';   // 裁判：虛線框＝不在未結這棵樹裡
     document.head.appendChild(st);
   }
 

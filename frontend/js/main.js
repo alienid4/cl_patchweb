@@ -354,7 +354,8 @@
         U.el('span', { class: 'sheet-name', text: s.name }),
         U.el('span', { class: 'sheet-count', text: U.num(cnt) + ' ' + CLOSE_LABELS[state.closeStatus] }),
       ]);
-      if (isZero) { item.classList.add('nav-zero'); zeroItems.push(item); if (!showZero) item.style.display = 'none'; }
+      item.dataset.idx = String(i);
+      if (isZero) { item.classList.add('nav-zero'); zeroItems.push(item); if (!showZero) item.style.display = 'none'; return; }
       nav.appendChild(item);
     });
     if (zeroItems.length) {
@@ -365,6 +366,7 @@
         zeroItems.forEach(function (it) { it.style.display = showZero ? '' : 'none'; }); paintTg();
       });
       paintTg(); nav.appendChild(tg);
+      zeroItems.forEach(function (it) { nav.appendChild(it); });   // 裁判：展開的表出現在按鈕下方
     }
   }
 
@@ -389,9 +391,9 @@
     var nav = $('sheet-nav'); if (!nav) return;
     var sum = nav.querySelector('.nav-summary');
     if (sum) sum.classList.toggle('active', state.mode === 'summary');
-    var sheetItems = nav.querySelectorAll('.sheet-item:not(.nav-summary)');
-    Array.prototype.forEach.call(sheetItems, function (el, idx) {
-      el.classList.toggle('active', state.mode === 'sheet' && idx === state.activeIdx);
+    var sheetItems = nav.querySelectorAll('.sheet-item[data-idx]');   // 用工作表編號對，不靠畫面順序（0 筆的表排到最後）
+    Array.prototype.forEach.call(sheetItems, function (el) {
+      el.classList.toggle('active', state.mode === 'sheet' && Number(el.dataset.idx) === state.activeIdx);
     });
   }
 

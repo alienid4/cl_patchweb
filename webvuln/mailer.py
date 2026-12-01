@@ -140,43 +140,10 @@ def _resolve_recipient(db: Session, owner: str, dept: Optional[str], cfg: dict) 
 
 
 # ── 清單 ──
-def _in_scope(f: Finding, cfg: dict, today: dt.date) -> bool:
-    od = overdue_days(f.effective_due, today)   # 正值＝逾期；None＝無到期日
-    if cfg.get("include_overdue") and od is not None and od > 0:
-        return True
-    if cfg.get("include_soon") and f.effective_due:
-        d = (f.effective_due - today).days
-        if 0 <= d <= int(cfg.get("soon_days") or 30):
-            return True
-    return False
 
 
-def _common_dept(items: list[Finding]) -> Optional[str]:
-    """該負責人弱點最常出現的部門（跨部門時取眾數），供轉寄窗口。"""
-    tally: dict[str, int] = {}
-    for f in items:
-        d = (f.department or "").strip()
-        if d:
-            tally[d] = tally.get(d, 0) + 1
-    if not tally:
-        return None
-    return max(tally.items(), key=lambda kv: kv[1])[0]
 
 
-def _item(f: Finding, today: dt.date) -> dict:
-    od = overdue_days(f.effective_due, today)
-    if f.effective_due is None:
-        due_text = "無到期日"
-    elif od is not None and od > 0:
-        due_text = "逾期 %d 天" % od
-    else:
-        due_text = "剩 %d 天" % (-od) if od is not None else ""
-    return {
-        "host": display_host(f), "name": f.name, "severity": f.severity,
-        "sheet_key": f.sheet_key,
-        "effective_due": f.effective_due.isoformat() if f.effective_due else None,
-        "due_text": due_text,
-    }
 
 
 def build_plan(db: Session, cfg: dict, department: Optional[str] = None,
@@ -226,16 +193,6 @@ def _subject(cfg: dict, owner: str, count: int, today: dt.date) -> str:
         cfg.get("subject_prefix") or "", owner, count, today.isoformat())
 
 
-def _body(owner: str, items: list[dict], today: dt.date, note: str = "") -> str:
-    lines = ["%s 您好：" % owner, "", "以下弱點待處理（%s）：" % today.isoformat(), ""]
-    for it in items:
-        lines.append("· [%s] %s｜%s｜到期 %s（%s）" % (
-            it.get("sheet_key") or "", it.get("name") or "", it.get("severity") or "",
-            it.get("effective_due") or "—", it.get("due_text") or ""))
-    lines += ["", "請儘速處理或依程序申請展延／例外。", "（本信由弱點彙總系統自動發送）"]
-    if note:
-        lines += ["", note]
-    return "\n".join(lines)
 
 
 def sender_from(cfg: dict, sender) -> Optional[str]:
