@@ -579,7 +579,7 @@ def send_weekly(db: Session, cfg: dict, today: Optional[dt.date] = None,
                 _log(label, email, "weekly", "skip", "無信箱" if not email else "未設部門")
                 continue
             try:
-                rep = query.weekly_report(db, department=dept, today=today)
+                rep = query.weekly_report(db, department=dept, today=today, with_apply_stats=False)
                 try:   # 與上次匯入比較：主管看數字（失敗就不放，不擋寄信）
                     from . import changes
                     rep["compare"] = changes.compare(db, department=dept, today=today)
