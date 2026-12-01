@@ -624,6 +624,22 @@
   function noteNoProgress(r) { return !!(r && String(r.track_note || '').trim() && PROGRESS_SET.indexOf(r.progress) < 0); }
   function isSubmitProg(r) { return !!r && SUBMIT_SET.indexOf(r.progress) >= 0; }
   // 送審中的進度格：琥珀色（跟已核准的綠色分開，一眼看出還在等）；送審逾時加深
+  // 到期日欄紅字（使用者 2026-12-01：「14 天內的要用紅色」「就是 14 天不送就會到期」）
+  function dueTd(r) {
+    var td = U.el('td', { text: r.effective_due || '—' });
+    if (r.effective_due) {
+      var t = new Date(); t.setHours(0, 0, 0, 0);
+      var dd = Math.round((new Date(r.effective_due + 'T00:00:00') - t) / 86400000);
+      // 14 天內＝再不送申請就會逾期；已送審／資安已確認的不催（已經送出去了），已逾期一律紅
+      var sent = isSubmitProg(r) || isConfProg(r);
+      if (dd < 0 || (dd <= 14 && !sent)) {
+        td.style.color = '#c0392b'; td.style.fontWeight = '700';
+        td.title = dd < 0 ? '已逾期 ' + (-dd) + ' 天' : (dd === 0 ? '今天到期' : dd + ' 天內到期') + '，再不送申請就會逾期';
+      }
+    }
+    return td;
+  }
+
   function paintSubmit(td, r) {
     if (isConfProg(r)) {   // 資安已確認：青綠色（跟送審中琥珀、Excel 已結案分開）；確認逾期未更新加深
       var cst = r.progress_state === '確認逾期未更新';
@@ -4240,7 +4256,7 @@
           if (r.target_overdue) td += '（已過）';
           tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }),
             U.el('td', { text: r.name || r.plugin_id || '' }), U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }),
-            U.el('td', { text: r.effective_due || '—' }),
+            dueTd(r),
             U.el('td', { text: (r.overdue_days != null && r.overdue_days > 0) ? String(r.overdue_days) : '—' }),
             prog, U.el('td', { text: r.submit_at || '—' }), dTd,
             U.el('td', { text: isDone ? (RES[r.apply_result] || '') : '還在等' }), U.el('td', { text: r.done_at || '' }),
@@ -4265,7 +4281,7 @@
           var bar = U.el('div', { style: 'margin:4px 0 14px;max-width:760px' });
           bar.appendChild(U.el('div', { class: 'panel-head' }, [U.el('h3', { text: '到期倒數（未結案·真正到期日，以今天為準）' })]));
           // 分段跟下鑽的到期篩選同一套（使用者 2026-10-07）：已逾期／14／30／60／90／120／180／360／360 以上／無到期日
-          var FINE = [['overdue', '已逾期', { band: '已逾期' }, '#c0392b'], ['d14', '14 天內', { due_min: '0', due_max: '14' }, '#d84315'],
+          var FINE = [['overdue', '已逾期', { band: '已逾期' }, '#c0392b'], ['d14', '14 天內', { due_min: '0', due_max: '14' }, '#e53935'],
             ['d30', '15–30 天', { due_min: '15', due_max: '30' }, '#ef6c00'], ['d60', '31–60 天', { due_min: '31', due_max: '60' }, '#f9a825'],
             ['d90', '61–90 天', { due_min: '61', due_max: '90' }, '#c0ca33'], ['d120', '91–120 天', { due_min: '91', due_max: '120' }, '#7cb342'],
             ['d180', '121–180 天', { due_min: '121', due_max: '180' }, '#43a047'], ['d360', '181–360 天', { due_min: '181', due_max: '360' }, '#26a69a'],
@@ -4562,6 +4578,23 @@
     // 應申請未申請的承辦進度細分（送審中的列已不在應申請未申請，所以沒有 pend 這格）
     var KS = PROG_COL_KEYS.filter(function (k) { return k !== 'pend' && k !== 'secok'; });   // 資安已確認的列不在未結裡
     KS.forEach(function (k, i) { node(k, STAT_DEFS[k].label, 'n-leaf' + (k === 'todo' ? ' n-todo' : ''), 'p' + i); });
+    // 每個葉子加紅字「逾期 N」「14天內 N」（以今天為準；使用者 2026-12-01：「14 天不送就會到期，這邊要寫出來」）
+    var LEAF_NOTES = {};
+    function dueNote(host, title, params) {
+      var el = U.el('div', { class: 'wx-node-note wx-note-red', title: '以今天為準，不跟拉霸' });
+      el.addEventListener('click', function (e) { e.stopPropagation(); if (el._v) openFindings(title(), params()); });
+      host.appendChild(el); return el;
+    }
+    KS.forEach(function (k) {
+      LEAF_NOTES[k] = {
+        over: dueNote(NODES[k], function () { return '應申請未申請・' + STAT_DEFS[k].label + '・已逾期'; },
+          function () { return { should_apply: 'true', horizon: String(H), _stat: k, due_max: -1 }; }),
+        soon: dueNote(NODES[k], function () { return '應申請未申請・' + STAT_DEFS[k].label + '・14 天內到期'; },
+          function () { return { should_apply: 'true', horizon: String(H), _stat: k, due_min: '0', due_max: '14' }; })
+      };
+    });
+    var saSoon = dueNote(NODES.sa, function () { return '應申請未申請・14 天內到期（再不送就逾期）'; },
+      function () { return { should_apply: 'true', horizon: String(H), due_min: '0', due_max: '14' }; });
     // 拉霸：0–365 天（使用者 2026-10-07 概念圖），拖拉即時重算上面的分解數字
     var rng = U.el('input', { type: 'range', min: '0', max: '365', step: '1', value: String(H), class: 'wx-hz-range' });
     var hzVal = U.el('b', { class: 'wx-hz-val' });
@@ -4631,6 +4664,16 @@
       saOver._v = c.saOver;
       saOver.textContent = c.saOver ? '其中已逾期 ' + c.saOver + '（今天）' : '';
       saNote.textContent = c.exp ? '其中例外／展延到期 ' + c.exp + (H ? '（到 ' + ds + '）' : '') : '';
+      function dday(r) { return r.effective_due ? Math.round((new Date(r.effective_due + 'T00:00:00') - today) / 86400000) : null; }
+      var soonAll = saRows.filter(function (r) { var d = dday(r); return d != null && d >= 0 && d <= 14; }).length;
+      saSoon._v = soonAll; saSoon.textContent = soonAll ? '14 天內到期 ' + soonAll + '（今天）' : '';
+      KS.forEach(function (k) {
+        var mine = saRows.filter(STAT_DEFS[k].test), o = 0, n = 0;
+        mine.forEach(function (r) { var d = dday(r); if (d == null) return; if (d < 0) o++; else if (d <= 14) n++; });
+        var ln = LEAF_NOTES[k];
+        ln.over._v = o; ln.over.textContent = o ? '逾期 ' + o : '';
+        ln.soon._v = n; ln.soon.textContent = n ? '14天內 ' + n : '';
+      });
       KS.forEach(function (k) {
         set(k, st[k], function () { openFindings('應申請未申請・' + STAT_DEFS[k].label + lb, Object.assign({ should_apply: 'true', _stat: k }, hp)); });
       });
@@ -4873,7 +4916,7 @@
       var tds = [
         U.el('td', { text: r.owner || '未指派' }), U.el('td', { text: r.name || r.plugin_id || '' }),
         U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }),
-        U.el('td', { text: r.effective_due || '—' }),
+        dueTd(r),
         U.el('td', { text: (r.overdue_days != null && r.overdue_days > 0) ? String(r.overdue_days) : '—' }),
         paintSubmit(U.el('td', { text: cellVal(r, 'progress') }), r), U.el('td', { text: r.progress_state || '' }),
         U.el('td', { text: td }), U.el('td', { text: r.track_note || '' }),
@@ -4900,7 +4943,7 @@
       var basis = U.el('td', { text: r.confirm_basis || '', title: r.confirm_basis || '', style: 'max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left' });
       tb.appendChild(U.el('tr', {}, [
         U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }), U.el('td', { text: r.name || r.plugin_id || '' }),
-        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }), U.el('td', { text: r.effective_due || '—' }),
+        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }), dueTd(r),
         U.el('td', { text: r.confirm_by || '' }), U.el('td', { text: r.confirm_date || '' }), basis,
         U.el('td', { text: r.confirm_days == null ? '' : String(r.confirm_days) }), stTd, U.el('td', { text: r.department || '' }),
         opsCell(r, function () { if (refresh) refresh(); })]));
