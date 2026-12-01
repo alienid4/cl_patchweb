@@ -717,7 +717,20 @@
 
   // 表格儲存格：Excel 有填但備註沒有申請紀錄的展延上限／例外核准期限＝不算數，標灰並說明
   // （使用者 2026-10-05：看得出是原始資料的問題，不會誤以為已經展延）
+  // V3.001（U6）：長文字一格最多顯示一行寬度，超過出「…」，滑鼠停上去看全文、點一下展開（跟下鑽清單同一套）
+  function clipTd(text, w) {
+    var td = U.el('td', { text: text || '', title: text || '' });
+    td.style.whiteSpace = 'nowrap'; td.style.maxWidth = (w || 240) + 'px'; td.style.overflow = 'hidden';
+    td.style.textOverflow = 'ellipsis'; td.style.textAlign = 'left'; td.style.cursor = 'pointer';
+    td.addEventListener('click', function () {
+      var full = td.style.whiteSpace === 'nowrap';
+      td.style.whiteSpace = full ? 'normal' : 'nowrap'; td.style.overflow = full ? 'visible' : 'hidden';
+    });
+    return td;
+  }
+
   function cellTd(r, key) {
+    if (key === 'effective_due') { var dtd = dueTd(r); dtd.style.whiteSpace = 'nowrap'; return dtd; }   // 下鑽清單的到期日也套紅字（V3.001）
     var td = U.el('td', { text: cellVal(r, key) });
     var off = (key === 'first_extension_due' && r.first_extension_due && r.ext_applied === false) ||
               (key === 'exception_due' && r.exception_due && r.exc_applied === false);
@@ -840,6 +853,9 @@
     }
     tabs.forEach(function (t, i) {
       var b = U.el('button', { class: 'subtab-btn', text: t.label });
+      // V3.001（U2）：0 筆的分頁變淡；要處理的（逾期、待追查）紅框，一眼看出先點哪個
+      if (t.zero) b.style.opacity = '.5';
+      if (t.hot) { b.style.borderColor = '#c0392b'; b.style.color = '#c0392b'; b.style.fontWeight = '700'; }
       b.addEventListener('click', function () { select(i); });
       btns.push(b); bar.appendChild(b);
     });
@@ -932,7 +948,8 @@
     var _pp = params || {};
     // 這幾類下鑽依定義就是「到期日還遠」（已申請處置中＝展延/例外期限通常在數月後、暫無需申請、高風險未結不含近期），
     // 疊預設 30 天會整批藏掉（2026-10-07：已申請處置中 69 支點進去 0 筆）→ 不疊預設
-    var _farByDef = _pp.applied || _pp.not_apply || _pp.no_due_bucket || _pp.risk === 'high_only' || _pp._src || _pp.horizon != null;   // 比較清單、拉霸範圍也不疊預設
+    var _farByDef = _pp.applied || _pp.not_apply || _pp.no_due_bucket || _pp.risk === 'high_only' || _pp._src || _pp.horizon != null   // 比較清單、拉霸範圍也不疊預設
+      || _pp.status || _pp.submitted;   // 資安已確認、送審中：點的數字就是那幾筆，不能再藏（使用者 2026-12-01：「點 4 怎只有一筆」）
     if (_pp.due_min == null && _pp.due_max == null && !_pp.band && !_farByDef) { dueOn = { overdue: true, 14: true, 30: true }; }
     var dueBar = U.el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:5px' },
       [U.el('span', { text: '到期（可複選）：', style: 'color:#6b7a73;font-size:14px' })]);
@@ -2183,7 +2200,7 @@
       + '.wx-kpi{background:#f6f8f7;border:1px solid #e3e6ea;border-radius:8px;padding:7px 8px;text-align:center}'
       + '.wx-kpi .v{font-size:21px;font-weight:700;line-height:1.1;color:#1a1a1a}'
       + '.wx-kpi .v.danger{color:#c0392b}'
-      + '.wx-kpi .l{font-size:11px;color:#667;margin-top:3px;line-height:1.25}'
+      + '.wx-kpi .l{font-size:12.5px;color:#55625c;margin-top:3px;line-height:1.3}'   // V3.001（U8）：最小 12px
       + '.wx-kpi.clk{cursor:pointer}.wx-kpi.clk .v{color:#1a7f4b}.wx-kpi.clk:hover{border-color:#1a7f4b;background:#eef5f1}'
       + '.wx-kpi.clk.danger .v{color:#c0392b}'
       // 白話總結句
@@ -4276,12 +4293,12 @@
           var td = r.target_date || '—';
           if (r.target_overdue) td += '（已過）';
           tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }),
-            U.el('td', { text: r.name || r.plugin_id || '' }), U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }),
+            clipTd(r.name || r.plugin_id || '', 280), U.el('td', { text: r.severity || '' }), clipTd(r.host || '', 220),
             dueTd(r),
             U.el('td', { text: (r.overdue_days != null && r.overdue_days > 0) ? String(r.overdue_days) : '—' }),
             prog, U.el('td', { text: r.submit_at || '—' }), dTd,
             U.el('td', { text: isDone ? (RES[r.apply_result] || '') : '還在等' }), U.el('td', { text: r.done_at || '' }),
-            U.el('td', { text: td }), U.el('td', { text: r.track_note || '' }), U.el('td', { text: r.department || '' }),
+            U.el('td', { text: td }), clipTd(r.track_note || '', 200), U.el('td', { text: r.department || '' }),
             opsCell(r, function () { renderReportInto(document.getElementById('webext-view-body')); })]));
         });
         table.appendChild(tb); box.appendChild(table); makeSortable(table);
@@ -4313,34 +4330,23 @@
           }));
           c.appendChild(bar);
           jget('/api/compare?' + qd(_cmpPrev ? { prev: _cmpPrev } : {})).then(function (cp) { _lastCompare = cp; }).catch(function () { });   // 列印週報要帶比較數字（不必先點那一頁）
-          // ② 概況 KPI 卡（每個數字可點下鑽）
-          kpiCards(c, '概況', [
-            { label: '未結', value: s.unresolved, drill: function () { openFindings('未結案', {}); } },
+          // V3.001（U3/U4）：總覽只留「分解圖＋到期倒數」，不再一路往下長；分解圖已有的數字不再用卡片重複一次。
+          // 其他統計（高風險、未回報預計完成日、待追查、嚴重度、趨勢）在「統計」分頁。
+          c.appendChild(U.el('p', { class: 'empty-hint', text: '高風險、未回報預計完成日、嚴重度分佈、未結趨勢 → 請看「統計」分頁。' }));
+      } },
+      { label: '統計', render: function (c) {
+          var pg = s.progress || {};
+          kpiCards(c, '風險', [
             // 跟總覽同一套：已逾期／近期到期／高風險未結 三者互斥（使用者 2026-10-06：數字要對得上才有說服力）
-            { label: '已逾期', value: s.overdue, danger: true, drill: function () { openFindings('已逾期', { band: '已逾期' }); } },
-            { label: '近期到期（30 天內）', value: s.soon, drill: function () { openFindings('近期到期（30 天內）', { due_min: '0', due_max: '30' }); } },
             { label: '高風險未結（不含逾期、近期）', value: s.high_risk_only, danger: true, drill: function () { openFindings('高風險未結（不含已逾期、近期到期）', { risk: 'high_only' }); } },
-            { label: '其中高風險且逾期', value: s.high_risk_overdue, danger: true, drill: function () { openFindings('高風險且逾期', { risk: 'high', band: '已逾期' }); } },
+            { label: '高風險且逾期', value: s.high_risk_overdue, danger: true, drill: function () { openFindings('高風險且逾期', { risk: 'high', band: '已逾期' }); } },
           ]);
-          // 需申請／應申請未申請／已核准 已在最上面的分解表，這裡只留表上沒有的
-          kpiCards(c, '申請追蹤', [
-            // 送審中（等核准）（2026-10-19）：承辦已送、資安還沒核准；送審逾時＝超過門檻天數仍沒核准
-            { label: '送審中（等核准）', value: s.submitted_count || 0, drill: function () { openFindings('送審中（等核准）', { submitted: 'true' }); } },
-            { label: '其中送審逾時（超過 ' + (s.submit_stale_days || 14) + ' 天）', value: s.submitted_stale_count || 0, danger: true,
-              drill: function () { openFindings('送審逾時（送審超過 ' + (s.submit_stale_days || 14) + ' 天，資安仍未核准）', { submitted: 'true', _stat: 'pendstale' }); } },
-            // 資安已確認結案（待 Excel 更新）（2026-10-28）：已從上面所有數字扣掉；逾期＝超過門檻天數 Excel 仍未結
-            { label: '資安已確認待更新（逾期 ' + (s.sec_confirmed_stale_count || 0) + '）', value: s.sec_confirmed_count || 0,
-              drill: function () { openFindings('資安已確認結案（待 Excel 更新）', { status: '資安已確認' }); } },
-            { label: '其中確認逾期未更新（超過 ' + (s.confirm_stale_days || 14) + ' 天）', value: s.sec_confirmed_stale_count || 0, danger: true,
-              drill: function () { openFindings('確認逾期未更新（資安確認超過 ' + (s.confirm_stale_days || 14) + ' 天，Excel 仍未結案）', { status: '資安已確認', _stat: 'confstale' }); } },
+          kpiCards(c, '承辦回報', [
             { label: '未回報預計完成日', value: s.target.no_target, danger: true, drill: function () { openFindings('未回報預計完成日', { no_target: 'true' }); } },
             { label: '待追查', value: pg.flagged || 0, danger: true, drill: function () { openFindings('待追查（聲稱申請或完成，來源未反映）', { flagged: 'true' }); } },
-            // 原「處理進度」那排併進來（2026-10-07：展延送審等四格跟分解表重複，拿掉）
-            { label: '⚠ 備註有寫、進度未設', value: pg.note_no_progress || 0, danger: true, drill: function () { openFindings('⚠ 待補處理進度（追蹤備註有寫、處理進度沒設）', { note_no_progress: 'true' }); } },
-            { label: '已回報（進度／預計完成／備註任一）', value: pg.reported || 0, drill: function () { openFindings('已回報的弱點（處理進度／預計完成日／追蹤備註）', { reported: 'true' }); } },
+            { label: '備註有寫、進度沒設', value: pg.note_no_progress || 0, danger: true, drill: function () { openFindings('⚠ 待補處理進度（追蹤備註有寫、處理進度沒設）', { note_no_progress: 'true' }); } },
+            { label: '已回報', value: pg.reported || 0, drill: function () { openFindings('已回報的弱點（處理進度／預計完成日／追蹤備註）', { reported: 'true' }); } },
           ]);
-
-
           // ③ 視覺：嚴重度圓餅（可點下鑽）；到期倒數已搬到分解樹正下方（V2.109）
           var vis = U.el('div', { style: 'display:flex;gap:28px;flex-wrap:wrap;align-items:flex-start;margin:10px 0' });
           var pie = U.el('div', { style: 'flex:1 1 300px;min-width:280px;max-width:520px' });
@@ -4366,35 +4372,35 @@
           }
 
       } },
-      { label: '與上次比較', render: function (c) { compareSection(c); } },   // 2026-10-07：獨立一頁
-      { label: '負責人', render: function (c) { renderOwnerInto(c); } },       // 併入：誰還有幾支＋狀態(每格下鑽)
-      { label: '到期倒數', render: function (c) { renderDueSoonInto(c); } },    // 併入：14/30/60/90 分桶(含 14 天申請行動線)
-      { label: '處置落點', render: function (c) { renderStageLanding(c, s); } },
-      { label: '應申請未申請（' + s.need_apply_list.length + '）', render: function (c) {
+      { label: '逾期（' + s.overdue_list.length + '）', zero: !(s.overdue_list.length), hot: !!(s.overdue_list.length), render: function (c) {
+          listTab(c, '逾期清單（已逾到期日）', s.overdue_list);
+      } },
+      { label: '待追查（' + (s.flagged_list || []).length + '）', zero: !((s.flagged_list || []).length), hot: !!((s.flagged_list || []).length), render: function (c) {
+          listTab(c, '待追查清單（聲稱申請或完成，來源未反映）', s.flagged_list || []);
+      } },
+      { label: '應申請未申請（' + s.need_apply_list.length + '）', zero: !(s.need_apply_list.length), render: function (c) {
           listTab(c, '應申請未申請清單', s.need_apply_list);
       } },
-      { label: '要申請（' + (s.apply_intent_list || []).length + '）', render: function (c) {
+      { label: '要申請（' + (s.apply_intent_list || []).length + '）', zero: !((s.apply_intent_list || []).length), render: function (c) {
           listTab(c, '要申請展延／例外（已標註要申請，來源尚未反映）', s.apply_intent_list || []);
       } },
       // 送審中（等核准）（2026-10-19）：承辦已送資安、Excel 還沒更新；送審逾時的排前面
-      { label: '送審中（等核准）（' + ((s.apply_stats || {}).waiting != null ? s.apply_stats.waiting : (s.submitted_list || []).length) + '）', render: function (c) {
+      { label: '送審中（等核准）（' + ((s.apply_stats || {}).waiting != null ? s.apply_stats.waiting : (s.submitted_list || []).length) + '）', zero: !(((s.apply_stats || {}).waiting != null ? s.apply_stats.waiting : (s.submitted_list || []).length)), render: function (c) {
           c.appendChild(U.el('p', { class: 'empty-hint', text: '承辦已送出展延／例外申請，資安還沒核准（Excel 未更新）。到期日不變、仍算未結／逾期；資安 Excel 更新後匯入時自動解除。送審超過 '
             + (s.submit_stale_days || 14) + ' 天標「送審逾時」，並列入待追查。' }));
           applyStatsTab(c, s);
       } },
       // 資安已確認（待更新）（2026-10-28）：系統當已結、Excel 還沒更新；附證據欄
-      { label: '資安已確認（待更新）（' + (s.sec_confirmed_list || []).length + '）', render: function (c) {
+      { label: '資安已確認（待更新）（' + (s.sec_confirmed_list || []).length + '）', zero: !((s.sec_confirmed_list || []).length), render: function (c) {
           c.appendChild(U.el('p', { class: 'empty-hint', text: '資安已確認修好／結案、來源 Excel 還沒更新。系統已把這些當已結案（不算未結、逾期、需申請）；Excel 原資料沒改。'
             + 'Excel 改為結案後匯入時自動解除。Excel 未結 ' + (s.excel_unresolved != null ? s.excel_unresolved : '—') + ' ＝ 系統未結 ' + s.unresolved + ' ＋ 資安已確認 ' + (s.sec_confirmed_count || 0)
             + '。確認超過 ' + (s.confirm_stale_days || 14) + ' 天 Excel 仍未結標「確認逾期未更新」（目前 ' + (s.sec_confirmed_stale_count || 0) + ' 筆），並列入待追查。' }));
           confirmedTable(c, s.sec_confirmed_list || [], function () { renderReportInto(host); });
       } },
-      { label: '待追查（' + (s.flagged_list || []).length + '）', render: function (c) {
-          listTab(c, '待追查清單（聲稱申請或完成，來源未反映）', s.flagged_list || []);
-      } },
-      { label: '逾期（' + s.overdue_list.length + '）', render: function (c) {
-          listTab(c, '逾期清單（已逾到期日）', s.overdue_list);
-      } },
+      { label: '負責人', render: function (c) { renderOwnerInto(c); } },       // 併入：誰還有幾支＋狀態(每格下鑽)
+      { label: '到期倒數', render: function (c) { renderDueSoonInto(c); } },    // 併入：14/30/60/90 分桶(含 14 天申請行動線)
+      { label: '處置落點', render: function (c) { renderStageLanding(c, s); } },
+      { label: '與上次比較', render: function (c) { compareSection(c); } },   // 2026-10-07：獨立一頁
     ], 'report');
   }
 
@@ -4590,7 +4596,11 @@
     // 不能當「期限內」不管，算在需申請裡、要人去確認期限（同後端 query.apply_bucket 的 nodue）
     node('nodue', '缺期限・待確認', 'n-nodue', 'nodue', '未結但沒有可用的到期日（Excel 日期欄空白或看不懂），請確認期限');
     // 應申請未申請底下註明「其中例外／展延已到期」：時間推過例外期限，就失去例外管理
-    var saOver = U.el('div', { class: 'wx-node-note wx-note-red', title: '以今天為準，不跟拉霸' }); NODES.sa.appendChild(saOver);
+    // 資安已確認待 Excel 更新：系統當已結、不在「未結」裡，放在「未結」右邊一小格（使用者 2026-12-01：「要放小格」）
+    node('sec', '資安已確認', 'n-sec', 'sec', '資安已確認修好、Excel 還沒改成結案；系統已當結案，不算在左邊的未結裡');
+    var secN = (s && s.sec_confirmed_count) || 0, secStale = (s && s.sec_confirmed_stale_count) || 0;
+    if (secStale) NODES.sec.appendChild(U.el('div', { class: 'wx-node-note wx-note-red', text: '逾 ' + (s.confirm_stale_days || 14) + ' 天 ' + secStale }));
+    var saOver = U.el('div', { class: 'wx-node-note wx-badge-red', title: '以今天為準，不跟拉霸' }); NODES.sa.appendChild(saOver);
     saOver.addEventListener('click', function (e) {   // 點「其中已逾期」只列這幾筆（別觸發整格下鑽）
       e.stopPropagation();
       if (saOver._v) openFindings('應申請未申請・其中已逾期', { should_apply: 'true', horizon: '0', due_max: -1 });
@@ -4601,15 +4611,15 @@
     KS.forEach(function (k, i) { node(k, STAT_DEFS[k].label, 'n-leaf' + (k === 'todo' ? ' n-todo' : ''), 'p' + i); });
     // 每個葉子加紅字「逾期 N」「14天內 N」（以今天為準；使用者 2026-12-01：「14 天不送就會到期，這邊要寫出來」）
     var LEAF_NOTES = {};
-    function dueNote(host, title, params) {
-      var el = U.el('div', { class: 'wx-node-note wx-note-red', title: '以今天為準，不跟拉霸' });
+    function dueNote(host, title, params, badge) {
+      var el = U.el('div', { class: 'wx-node-note ' + (badge ? 'wx-badge-red' : 'wx-note-red'), title: '以今天為準，不跟拉霸' });
       el.addEventListener('click', function (e) { e.stopPropagation(); if (el._v) openFindings(title(), params()); });
       host.appendChild(el); return el;
     }
     KS.forEach(function (k) {
       LEAF_NOTES[k] = {
         over: dueNote(NODES[k], function () { return '應申請未申請・' + STAT_DEFS[k].label + '・已逾期'; },
-          function () { return { should_apply: 'true', horizon: '0', _stat: k, due_max: -1 }; }),
+          function () { return { should_apply: 'true', horizon: '0', _stat: k, due_max: -1 }; }, true),
         soon: dueNote(NODES[k], function () { return '應申請未申請・' + STAT_DEFS[k].label + '・14 天內到期'; },
           function () { return { should_apply: 'true', horizon: '0', _stat: k, due_min: '0', due_max: '14' }; })
       };
@@ -4635,10 +4645,21 @@
       b.addEventListener('click', function () { rng.value = String(x[0]); upd(); });
       chips.appendChild(b); chipEls.push(b);
     });
+    // V3.001（U9）：平常看「今天」，拉霸收成一行；點開才出現（推過天數時自動展開，免得忘了自己在看未來）
+    var hzBody = U.el('div', {}, [rng, ticks, chips]);
+    var hzOpen = H !== 0; try { hzOpen = hzOpen || localStorage.getItem('wx_hz_open') === '1'; } catch (e) {}
+    var hzTgl = U.el('button', { class: 'btn btn-secondary btn-sm', style: 'margin-left:8px' });
+    function hzPaint() { hzBody.style.display = hzOpen ? '' : 'none'; hzTgl.textContent = hzOpen ? '收起 ▴' : '看未來 ▾'; }
+    hzTgl.addEventListener('click', function () {
+      hzOpen = !hzOpen; try { localStorage.setItem('wx_hz_open', hzOpen ? '1' : '0'); } catch (e) {}
+      if (!hzOpen && H !== 0) { rng.value = '0'; upd(); }   // 收起＝回到今天
+      hzPaint();
+    });
     wrap.appendChild(U.el('div', { class: 'wx-hz' }, [
       U.el('div', { class: 'wx-hz-head' }, [U.el('span', { text: '時間推進：' }), hzVal, dateLb,
-        U.el('span', { text: ' 天後的狀態（拖拉或點下面的按鈕）。例外／展延過了期限就失去例外管理，會移到「應申請未申請」' })]),
-      rng, ticks, chips]));
+        U.el('span', { text: ' 天後的狀態。例外／展延過了期限會移到「應申請未申請」' }), hzTgl]),
+      hzBody]));
+    hzPaint();
     var rows = null;
     function set(id, v, drill) {
       var n = NODES[id]; n._v = v; n._drill = drill;
@@ -4678,6 +4699,7 @@
       dateLb.textContent = H ? '（' + ds + '）' : '（今天）';
       var hp = { horizon: String(H) }, lb = H ? '（推算到 ' + ds + '）' : '';
       set('root', c.root, function () { openFindings('未結案', {}); });
+      set('sec', secN, function () { openFindings('資安已確認結案（待 Excel 更新）', { status: '資安已確認' }); });
       set('need', c.need, function () { openFindings('需申請' + lb, Object.assign({ apply_universe: 'true' }, hp)); });
       set('not', c.not, function () { openFindings('暫無需申請' + lb, Object.assign({ not_apply: 'true' }, hp)); });
       set('sa', c.sa, function () { openFindings('應申請未申請' + lb, Object.assign({ should_apply: 'true' }, hp)); });
@@ -4732,20 +4754,22 @@
       '.wx-tree-wrap{margin:6px 0 16px}' +
       '.wx-tree-cap{font-weight:700;color:#0f5f35;font-size:15px;margin:0 0 8px;padding-left:8px;border-left:4px solid #1a7f4b}' +
       '.wx-tree{display:grid;gap:8px;grid-template-columns:repeat(5,minmax(84px,1fr)) minmax(120px,1.1fr) minmax(120px,1.1fr) minmax(120px,1.1fr) minmax(130px,1.2fr);' +
-      'grid-template-areas:"root root root root root root root root root" "need need need need need need need need not" "sa sa sa sa sa sub app nodue not" "p0 p1 p2 p3 p4 sub app nodue not"}' +
+      'grid-template-areas:"root root root root root root root root sec" "need need need need need need need need not" "sa sa sa sa sa sub app nodue not" "p0 p1 p2 p3 p4 sub app nodue not"}' +
       '.wx-node{border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;' +
       'border:1px solid transparent;transition:transform .12s,box-shadow .12s}' +
       '.wx-node.clk{cursor:pointer}.wx-node.clk:hover{transform:translateY(-2px);box-shadow:0 6px 14px -6px rgba(0,0,0,.35)}' +
+      '.n-leaf .wx-node-lb{white-space:nowrap;font-size:12.5px;letter-spacing:-.01em}' +   // V3.001（U1）：小格標題不折行
       '.wx-node-lb{font-size:13px;font-weight:600;opacity:.9}.wx-node-n{font-size:26px;font-weight:800;line-height:1.2;margin-top:2px}' +
       '.n-root{background:linear-gradient(135deg,#0f5f35,#1a7f4b);color:#fff}.n-root .wx-node-n{font-size:32px}' +
       '.n-need{background:#e3f1e8;border-color:#b7d9c4;color:#0f5f35}' +
       '.n-not{background:#eef1f3;border-color:#d3dade;color:#55625c}' +
-      '.n-sa{background:#fdecea;border-color:#f3c3bd;color:#a3342d}' +
+      '.n-sa{background:#fff7f5;border-color:#f3c3bd;color:#5a2a26}' +   // V3.001（U5）：大框不再整片紅，紅色留給逾期／14 天內
+      '.wx-node-note.wx-badge-red{background:#a8281d;color:#fff;border-radius:9px;padding:0 8px;text-decoration:none;display:inline-block;margin-top:3px}' +
       '.n-app{background:#e6f2fb;border-color:#bcd9ef;color:#1d5f8f}' +
       '.n-sub{background:#fff4e0;border-color:#f0c27b;color:#9a5b00}' +   // 送審中（等核准）：琥珀色，跟已核准(藍)分開
       '.n-nodue{background:#f3eefa;border-color:#cdbde3;color:#5b3f86}' +   // 缺期限・待確認（V2.108）：紫，跟其他類分開
       '.n-leaf{background:#fff;border-color:#e3d9ec;color:#4a3d57}.n-leaf .wx-node-n{font-size:22px}' +
-      '.n-leaf.n-todo{background:#fff5f4;border-color:#f3c3bd;color:#c0392b}' +
+      '.n-leaf.n-todo{background:#fff;border-color:#f3c3bd;color:#5a2a26}' +
       '.n-leaf.zero{opacity:.55}' +
       '.wx-node-note{font-size:12.5px;font-weight:700;color:#b9620e;margin-top:2px}.wx-node-note:empty{display:none}' +
       '.wx-node-note.wx-note-red{color:#c0392b;cursor:pointer;text-decoration:underline dotted}' +
@@ -4762,7 +4786,8 @@
       '.wx-hz-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}' +
       '.wx-hz-chip{border:1px solid #cfdcd5;background:#fff;color:#2a3430;border-radius:999px;padding:3px 12px;font-size:13px;cursor:pointer}' +
       '.wx-hz-chip:hover{border-color:#1a7f4b;color:#0f5f35}.wx-hz-chip.on{background:#c45a1c;border-color:#c45a1c;color:#fff;font-weight:700}' +
-      '@media (max-width:1200px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root root" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "nodue nodue nodue nodue nodue" "not not not not not"}}';
+      '@media (max-width:1200px){.wx-tree{grid-template-columns:repeat(5,1fr);grid-template-areas:"root root root root sec" "need need need need need" "sa sa sa sa sa" "p0 p1 p2 p3 p4" "sub sub app app app" "nodue nodue nodue nodue nodue" "not not not not not"}}' +
+      '.n-sec{background:#e3f6f1;border-color:#a9dccd;color:#0b6e5f}';
     document.head.appendChild(st);
   }
 
@@ -4948,12 +4973,12 @@
       var td = r.target_date || '—';
       if (r.target_overdue) td += '（已過）';
       var tds = [
-        U.el('td', { text: r.owner || '未指派' }), U.el('td', { text: r.name || r.plugin_id || '' }),
-        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }),
+        U.el('td', { text: r.owner || '未指派' }), clipTd(r.name || r.plugin_id || '', 280),
+        U.el('td', { text: r.severity || '' }), clipTd(r.host || '', 220),
         dueTd(r),
         U.el('td', { text: (r.overdue_days != null && r.overdue_days > 0) ? String(r.overdue_days) : '—' }),
         paintSubmit(U.el('td', { text: cellVal(r, 'progress') }), r), U.el('td', { text: r.progress_state || '' }),
-        U.el('td', { text: td }), U.el('td', { text: r.track_note || '' }),
+        U.el('td', { text: td }), clipTd(r.track_note || '', 200),
       ];
       if (showDept) tds.push(U.el('td', { text: r.department || '' }));
       tds.push(opsCell(r, function () { if (refresh) refresh(document.getElementById('webext-view-body')); }));
@@ -4976,8 +5001,8 @@
       if (r.progress_state === '確認逾期未更新') { stTd.style.color = '#a04a00'; stTd.style.fontWeight = '700'; }
       var basis = U.el('td', { text: r.confirm_basis || '', title: r.confirm_basis || '', style: 'max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left' });
       tb.appendChild(U.el('tr', {}, [
-        U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }), U.el('td', { text: r.name || r.plugin_id || '' }),
-        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.host || '' }), dueTd(r),
+        U.el('td', { text: String(i + 1) }), U.el('td', { text: r.owner || '未指派' }), clipTd(r.name || r.plugin_id || '', 280),
+        U.el('td', { text: r.severity || '' }), clipTd(r.host || '', 220), dueTd(r),
         U.el('td', { text: r.confirm_by || '' }), U.el('td', { text: r.confirm_date || '' }), basis,
         U.el('td', { text: r.confirm_days == null ? '' : String(r.confirm_days) }), stTd, U.el('td', { text: r.department || '' }),
         opsCell(r, function () { if (refresh) refresh(); })]));

@@ -1156,15 +1156,30 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         else:
             q = select(AuditLog).where(AuditLog.username == uname).order_by(AuditLog.at.desc()).limit(max(1, min(2000, limit)))
     rows = db.execute(q).scalars().all()
+    # V3.001（U13）：對象顯示「主機／弱點」、內容顯示白話（不再給內部代碼與程式格式）
+    from .changes import audit_text
+    from .models import Case
+    keys = {(a.target or "")[5:] for a in rows if (a.target or "").startswith("vuln:")}
+    names: dict = {}
+    if keys:
+        lb = query.latest_batch(db)
+        if lb is not None:
+            for f in db.execute(select(Finding).where(Finding.batch_id == lb.id)).scalars().all():
+                k = cases.key_str(f)
+                if k in keys and k not in names:
+                    names[k] = "%s／%s" % (query.display_host(f) or "", f.name or f.plugin_id or "")
+        for c in db.execute(select(Case).where(Case.vuln_key.in_(list(keys - set(names))))).scalars().all():
+            names[c.vuln_key] = "%s／%s（已不在最新一批）" % (c.host or "", c.plugin_id or "")
     out = []
     for a in rows:
         tgt = (a.target or "")
-        if tgt.startswith("vuln:"):
-            tgt = tgt[5:]
+        vuln = tgt.startswith("vuln:")
+        if vuln:
+            tgt = names.get(tgt[5:], tgt[5:])
         out.append({"at": a.at.isoformat(timespec="seconds") if a.at else None,
                     "username": a.username, "action": a.action,
                     "action_label": _ACTION_LABEL.get(a.action, a.action),
-                    "target": tgt, "detail": a.detail})
+                    "target": tgt, "detail": audit_text(a.detail) if vuln else a.detail})
     return {"scope": "全部" if (is_open or role == config.ROLE_SUPER) else
             ("本部門" if role == config.ROLE_DEPT_ADMIN else "本人"), "items": out}
 

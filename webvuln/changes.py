@@ -534,6 +534,13 @@ _AUDIT_LABEL = {"progress": "處理進度", "note": "追蹤備註", "target_date
                 "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據"}
 
 
+_AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link"}   # 內部欄位，不給人看（V3.001）
+
+
+def audit_text(detail: Optional[str]) -> str:
+    return _audit_text(detail)
+
+
 def _audit_text(detail: Optional[str]) -> str:
     """操作紀錄的 detail 是 dict 字串，轉成人看得懂的「處理進度 → 等複掃」。解析不了就原樣。"""
     import ast
@@ -550,7 +557,7 @@ def _audit_text(detail: Optional[str]) -> str:
                     a, b = v.split("→", 1)
                     return f"{lb}：{show(a)} → {b}"
                 return f"{lb} → {show(v)}"
-            return "；".join(part(k, v) for k, v in d.items())
+            return "；".join(part(k, v) for k, v in d.items() if k not in _AUDIT_SKIP)
     except (ValueError, SyntaxError):
         pass
     return detail or ""
