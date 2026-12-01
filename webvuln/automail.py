@@ -188,8 +188,10 @@ def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
         out.append({
             "department": name,
             "enabled": _to_bool(d.get("enabled")),
-            "cc": check_emails(split_emails(d.get("cc")), "%s 的 CC " % name),
-            "escalate_cc": check_emails(split_emails(d.get("escalate_cc")), "%s 的升級副本（主管）" % name),
+            "cc": _check_domain(db, check_emails(split_emails(d.get("cc")), "%s 的 CC " % name),
+                                prev_map.get(name, {}).get("cc"), "%s 的 CC" % name),
+            "escalate_cc": _check_domain(db, check_emails(split_emails(d.get("escalate_cc")), "%s 的升級副本（主管）" % name),
+                                         prev_map.get(name, {}).get("escalate_cc"), "%s 的升級副本" % name),
             "send_inventory": _to_bool(d.get("send_inventory", True)),
             "send_dunning": _to_bool(d.get("send_dunning", True)),
             # 部門窗口（收件人，V2.113）：從名錄挑；跟帳號角色無關。沒帶 windows＝沿用；帶空清單＝清掉
@@ -205,6 +207,19 @@ def _clean_departments(db: Session, raw, prev: list) -> list[dict]:
     return out
 
 
+def _check_domain(db: Session, lst: list, prev, label: str) -> list:
+    """手打信箱也要符合「允許的公司網域」（有設才檢查；V2.116，Antigravity 檢核）。已存過的舊值放行，只擋新加的。"""
+    from . import directory
+    old = {str(x).lower() for x in (prev or [])}
+    for e in lst:
+        if e.lower() in old:
+            continue
+        err = directory.check_email_domain(db, e)
+        if err:
+            raise ValueError("%s %s：%s" % (label, e, err))
+    return lst
+
+
 def _clean_windows(db: Session, raw, prev=None, label: str = "部門窗口") -> list:
     from . import directory
     return directory.clean_windows(db, raw, prev, label)
@@ -216,6 +231,9 @@ def _people_plus(db: Session, people, typed) -> tuple[list, list]:
     em, notes = directory.people_emails(db, people)
     low = {e.lower() for e in em}
     for e in typed or []:
+        if not isinstance(e, str) or not e.strip():
+            continue
+        e = e.strip()
         if e.lower() not in low:
             em.append(e)
             low.add(e.lower())
@@ -680,21 +698,24 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                 to, mode, reason, ident, to_rule = list(rr["to"]), rr["mode"], rr["reason"], rr["ident"], rr["rule"]
                 if rr["notes"]:
                     reason = "；".join(([reason] if reason else []) + rr["notes"])
-                cc = [c for c in cc_cfg if c not in to]
+                _to_low = {x.lower() for x in to}
+                cc = [c for c in cc_cfg if c.lower() not in _to_low]
                 # 升級副本對象（V2.111）：負責人自己的 AD 主管優先；沒有才用部門設定的升級副本。
                 # 主管只取「收件人本人那一筆帳號」上的（To 轉窗口時不用名字去猜主管）
                 mgr_name, mgr_mail = ((ident["manager_name"], ident["manager_email"])
                                       if mode == "send" and owner != "（未指定）" else (None, None))
                 owner_esc = [mgr_mail] if mgr_mail else esc_cc
                 esc_src = "ad" if mgr_mail else "dept"
-                esc_would = [c for c in owner_esc if c not in to and c not in cc] if n_esc else []   # 開關打開時會副本的主管
+                _cc_low = {x.lower() for x in cc}
+                esc_would = [c for c in owner_esc if c.lower() not in _to_low and c.lower() not in _cc_low] if n_esc else []   # 開關打開時會副本的主管
                 esc_applied = esc_would if esc_on else []
                 cc += esc_applied
                 # 應升級但沒人收：部門沒設主管、或這封根本寄不出（查無信箱）→ 預覽標示、告警列出（GPT 檢核 #6）
                 # 主管副本總開關還沒開 → 只在預覽標示，不告警（使用者刻意還沒開）
                 esc_missing, esc_note = "", ""
                 if n_esc and not esc_on:
-                    esc_note = ESC_OFF_TEXT + ("；且此部門未設定主管" if not owner_esc else "")
+                    esc_note = ESC_OFF_TEXT + (("；且設定的主管都寄不到（%s）" % "；".join(_esc_notes)) if (not owner_esc and _esc_notes)
+                                               else ("；且此部門未設定主管" if not owner_esc else ""))
                 elif n_esc and not owner_esc:
                     esc_missing = ("應升級但設定的主管都寄不到（%s）" % "；".join(_esc_notes)) if _esc_notes else "應升級但未設定主管"
                 elif n_esc and (mode == "skip" or not to):
