@@ -718,7 +718,8 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
     security.log_audit(db, username=user.username, action="set_overlay",   # log_audit 的 commit＝整筆一起進
-                       target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if k in fields or k.startswith("confirm_")}),
+                       target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if (k in fields or k.startswith("confirm_"))
+                                   and not (k == "progress" and r.get("progress_changed") is False)}),
                        ip=_client_ip(request))
     return r
 
@@ -794,7 +795,8 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             else:
                 changed += 1
             security.log_audit(db, username=getattr(user, "username", None), action="set_overlay",
-                               target=f"vuln:{r1['vuln_key']}", detail=str({k2: v for k2, v in r1.items() if k2 in fields or k2.startswith("confirm_")}),
+                               target=f"vuln:{r1['vuln_key']}", detail=str({k2: v for k2, v in r1.items() if (k2 in fields or k2.startswith("confirm_"))
+                                                 and not (k2 == "progress" and r1.get("progress_changed") is False)}),
                                ip=_client_ip(request))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
@@ -1550,11 +1552,20 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
                       user: User = Depends(require_super)):
     # 部門窗口（收件人）設定：要真的登入的最高管理員；型別與長度檢查（每部門最多 20 位）
     # V2.115：CC、升級副本（主管）也可從名錄挑（cc_people／escalate_people，同窗口格式）
-    for d in (body or {}).get("departments") or []:
+    deps_in = (body or {}).get("departments")
+    if deps_in is not None and not isinstance(deps_in, list):
+        raise HTTPException(status_code=422, detail="部門設定格式不符")
+    _saved = {x.get("department"): x for x in (automail.get_settings(db).get("departments") or []) if isinstance(x, dict)}
+
+    def _same(fk, dep, ws) -> bool:   # 名單沒變（只有既有員編、跟存檔一致）就不算「設定名單」
+        old = [w.get("employee_id") for w in ((_saved.get(dep) or {}).get(fk) or []) if isinstance(w, dict)]
+        return (isinstance(ws, list) and all(isinstance(w, dict) and "dir_id" not in w for w in ws)
+                and [w.get("employee_id") for w in ws] == old)
+    for d in deps_in or []:
         for fk, lbl in (("windows", "部門窗口"), ("cc_people", "CC"), ("escalate_people", "升級副本")):
             if not (isinstance(d, dict) and fk in d):
                 continue
-            if isinstance(user, _AnonUser):
+            if isinstance(user, _AnonUser) and not _same(fk, d.get("department"), d.get(fk)):
                 raise HTTPException(status_code=401, detail="設定%s需實際登入" % lbl)
             ws = d.get(fk)
             if not isinstance(ws, list) or len(ws) > 20:
@@ -1571,7 +1582,12 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
                        detail="enabled=%s weekday=%d %s～%s 催辦%d天 升級%d天 告警收件人%d 測試模式=%s 部門=%s" % (
                            cfg["enabled"], cfg["weekday"], cfg["time"], cfg["catchup_until"],
                            cfg["dunning_days"], cfg["escalate_days"], len(cfg["alert_recipients"]), cfg["test_mode"],
-                           ",".join(d["department"] for d in cfg["departments"] if d["enabled"]) or "（無）"),
+                           ",".join(d["department"] for d in cfg["departments"] if d["enabled"]) or "（無）")
+                       + " 名單=" + ";".join("%s:窗口%s/CC%s+%s/主管%s+%s" % (
+                           d["department"], ",".join(w.get("employee_id", "") for w in d.get("windows") or []),
+                           ",".join(w.get("employee_id", "") for w in d.get("cc_people") or []), len(d.get("cc") or []),
+                           ",".join(w.get("employee_id", "") for w in d.get("escalate_people") or []), len(d.get("escalate_cc") or []))
+                           for d in cfg["departments"]),
                        ip=_client_ip(request))
     return _auto_mail_view(db, user)
 

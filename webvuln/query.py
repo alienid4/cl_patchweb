@@ -1149,7 +1149,7 @@ def row_sig(rows) -> int:
 def apply_history(session: Session, keys: set) -> dict:
     """展延／例外申請歷程（V2.115，使用者 2026-11-26：「沒地方統計我們申請多少筆了」）。
     不新增資料表：從操作紀錄回推。每筆弱點依時間走一遍——
-      - set_overlay 的 progress 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型跟著改）
+      - set_overlay 的 progress 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型與起算日跟著改）
       - auto_resolve_submit「資安已核准」＝核准；「已結案」＝結案；沒有開著的申請（還原或早於紀錄）也補記一筆、開始時間留空
       - 送審中被人工改成別的：改「資安已確認」記 confirmed，其他記 cancel
     回 {key: [{type, start, end, result}]}；result None＝還開著。"""
@@ -1160,11 +1160,12 @@ def apply_history(session: Session, keys: set) -> dict:
     if not keys:
         return {}
     tg = sorted("vuln:" + k for k in keys)
-    logs = []
-    for n in range(0, len(tg), 500):   # 只讀要的弱點，不整張操作紀錄掃
-        logs += session.execute(
-            select(AuditLog).where(AuditLog.action.in_(("set_overlay", AUTO_RESOLVE_ACTION)),
-                                   AuditLog.target.in_(tg[n:n + 500]))).scalars().all()
+    base = select(AuditLog).where(AuditLog.action.in_(("set_overlay", AUTO_RESOLVE_ACTION)))
+    if len(tg) <= 500:   # 鍵少：只讀要的；鍵多：一次讀完再用集合過濾（target 沒索引，分批反而重掃多次）
+        logs = session.execute(base.where(AuditLog.target.in_(tg))).scalars().all()
+    else:
+        want = set(tg)
+        logs = [a for a in session.execute(base).scalars().all() if a.target in want]
     logs.sort(key=lambda a: (a.at or dt.datetime.min, a.id))
     out: dict = {}
     for a in logs:
@@ -1191,8 +1192,10 @@ def apply_history(session: Session, keys: set) -> dict:
             t = "展延" if "展延" in p else "例外"
             if opened is None:
                 apps.append({"type": t, "start": a.at, "end": None, "result": None})
-            else:
+            elif opened["type"] != t:
+                # 展延↔例外改送：算同一次申請，但起算日跟著改（同畫面上的等待天數，既有規則：改進度就重算）
                 opened["type"] = t
+                opened["start"] = a.at
         elif opened is not None:
             opened["end"] = a.at
             opened["result"] = "confirmed" if p == PROGRESS_SEC_CONFIRMED else "cancel"
@@ -1407,23 +1410,38 @@ def weekly_report(session: Session, department: Optional[str] = None,
     # 累計不會因資安把結案列移走而變少。寄信路徑不需要（with_apply_stats=False）。
     apply_stats, approved_rows, other_rows, wait_rows = None, [], [], []
     if with_apply_stats:
-        cq = select(Case)
-        if department and department != "全部":
-            cq = cq.where(Case.department == department)
-        if owner:
-            cq = cq.where(Case.owner == owner)
-        _cases = {c.vuln_key: c for c in session.execute(cq).scalars().all()}
         _kf: dict = {}
         for f in fs:
             _kf.setdefault("|".join(vuln_key(f)), f)
+        _sc, _sheet = VIEW_SCOPE.get(), SHEET_SCOPE.get()
+
+        def _case_ok(c) -> bool:
+            # 不在最新一批的歷史案：用承辦紀錄上的部門／負責人（覆蓋優先）判斷看得到看不到（Antigravity 檢核 #1/#2/#17）
+            dep = (c.department_override or c.department or "")
+            own = (c.owner_override or c.owner or "").strip()
+            if _sc:
+                kind, val = _sc
+                if kind == "owner" and not (val and own == val):
+                    return False
+                if kind == "dept" and not (val and dep == val):
+                    return False
+                if kind not in ("owner", "dept"):
+                    return False
+            if department and department != "全部" and dep != department:
+                return False
+            if owner and own != owner.strip():
+                return False
+            if _sheet and (c.sheet_key or "") != _sheet:
+                return False
+            return True
+        _cases = {c.vuln_key: c for c in session.execute(select(Case)).scalars().all()
+                  if c.vuln_key in _kf or _case_ok(c)}
         _hist = apply_history(session, set(_cases) | set(_kf))
 
         def _light(k):
             f = _kf.get(k)
             if f is not None:
-                d = _detail(f)
-                d.pop("raw", None)
-                return d
+                return _detail(f)
             c = _cases.get(k)
             return {"id": None, "readonly": True, "host": (c.host if c else None), "owner": (c.owner if c else None),
                     "department": (c.department if c else None), "name": None, "plugin_id": (c.plugin_id if c else None),
@@ -1434,7 +1452,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
             if k in seen:
                 continue
             seen.add(k)
-            d = _detail(f); d.pop("raw", None); d["_k"] = k
+            d = _detail(f); d["_k"] = k
             wait_rows.append(d)
         # 已有有效核准、又送續申請：不在送審中清單（已反映），但申請還開著 → 也算還在等（審查意見 #1）
         for k, apps in _hist.items():
@@ -1443,16 +1461,21 @@ def weekly_report(session: Session, department: Optional[str] = None,
                     or c is None or c.status not in PROGRESS_SUBMITTED or not effectively_open(_kf[k], _pm)):
                 continue
             seen.add(k)
-            d = _detail(_kf[k]); d.pop("raw", None); d["_k"] = k; d["renewal"] = True
+            d = _detail(_kf[k]); d["_k"] = k; d["renewal"] = True
             wait_rows.append(d)
         for d in wait_rows:
             c = ov.get(d.pop("_k"))
             sd_ = d.get("submit_days")
-            stale = d["progress_state"] == SUBMIT_STALE or bool(d.get("renewal") and sd_ is not None and sd_ > _sd)
+            # 續申請（已反映）也用同一把尺：標記後超過 N×24 小時＝逾時（同 logic.classify_submit）
+            stale = d["progress_state"] == SUBMIT_STALE or bool(
+                d.get("renewal") and c is not None and c.status_changed_at is not None
+                and dt.datetime.now() - c.status_changed_at > dt.timedelta(days=_sd))
             d["wait_bucket"] = "wov" if stale else ("w14" if (sd_ is not None and sd_ > 7) else "w7")
             d["submit_at"] = c.status_changed_at.date().isoformat() if (c and c.status_changed_at) else None
         done_rows = []
         for k, apps in _hist.items():
+            if apps and apps[-1]["result"] is None and k not in seen:
+                apps[-1]["result"] = "gone"   # 只在這份報告裡當「其他」，不寫回
             for ap in apps:
                 if ap["result"] is None:
                     continue
@@ -1460,7 +1483,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
                 d.update({"apply_type": ap["type"], "apply_result": ap["result"],
                           "submit_at": ap["start"].date().isoformat() if ap["start"] else None,
                           "done_at": ap["end"].date().isoformat() if ap["end"] else None,
-                          "apply_days": (ap["end"] - ap["start"]).days if (ap["start"] and ap["end"]) else None})
+                          "apply_days": (max(0, (ap["end"].date() - ap["start"].date()).days)
+                                         if (ap["start"] and ap["end"]) else None)})
                 done_rows.append(d)
         done_rows.sort(key=lambda r: r["done_at"] or "", reverse=True)
         approved_rows = [d for d in done_rows if d["apply_result"] == "ok"]
@@ -1477,8 +1501,10 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "closed": sum(1 for d in other_rows if d["apply_result"] == "closed"),
             "cancelled": sum(1 for d in other_rows if d["apply_result"] == "cancel"),
             "confirmed": sum(1 for d in other_rows if d["apply_result"] == "confirmed"),
+            "gone": sum(1 for d in other_rows if d["apply_result"] == "gone"),
             "avg_days": round(sum(_okd) / len(_okd), 1) if _okd else None,
             "max_days": max(_okd) if _okd else None,
+            "days_n": len(_okd),
         }
 
     return {

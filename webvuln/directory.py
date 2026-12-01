@@ -671,6 +671,8 @@ def windows_view(db: Session, windows: Optional[list]) -> list[dict]:
     """設定畫面顯示：姓名、信箱與狀態都從名錄現取。"""
     out = []
     for w in windows or []:
+        if not isinstance(w, dict):
+            continue
         p = person_by_emp(db, w.get("employee_id"))
         out.append({"employee_id": w.get("employee_id"), "name": (p.chinese_name if p else w.get("name") or ""),
                     "email": (p.email if p else "") or "", "enabled": bool(p and p.enabled),

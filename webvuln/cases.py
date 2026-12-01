@@ -115,6 +115,15 @@ def auto_resolve_submitted(session: Session, batch: ImportBatch) -> int:
                              .order_by(Finding.id)).scalars().all():
         first.setdefault(key_str(f), f)   # 同鍵多列取第一列（同 reconcile：一鍵一案）
     now = dt.datetime.now()
+    # 上一批（續申請判斷用，V2.116）：標送審中時已在有效核准期內（送的是續申請），
+    # 這批的處置階段與到期日跟上一批一模一樣＝資安還沒動，不能當成核准（Antigravity 檢核 #4）
+    prev_b = session.execute(select(ImportBatch).where(ImportBatch.id != batch.id)
+                             .order_by(ImportBatch.imported_at.desc(), ImportBatch.id.desc()).limit(1)).scalars().first()
+    prev: dict = {}
+    if prev_b is not None:
+        for pf in session.execute(select(Finding).where(Finding.batch_id == prev_b.id)
+                                  .order_by(Finding.id)).scalars().all():
+            prev.setdefault(key_str(pf), pf)
     n = 0
     for c in cs:
         f = first.get(c.vuln_key)
@@ -125,6 +134,11 @@ def auto_resolve_submitted(session: Session, batch: ImportBatch) -> int:
         valid = f.effective_due is None or f.effective_due >= now.date()
         if not closed and not (logic.submit_reflected(c.status, f.stage) and valid):
             continue
+        pf = prev.get(c.vuln_key)
+        if (not closed and pf is not None and prev_b is not None and c.status_changed_at is not None
+                and prev_b.imported_at is not None and c.status_changed_at >= prev_b.imported_at
+                and pf.stage == f.stage and pf.effective_due == f.effective_due):
+            continue   # 續申請：Excel 沒變，資安還沒核准，標記留著
         old = c.status
         if closed:
             detail = {"progress": f"{old}→（已結案，自動解除）", "close_status": f.close_status}
@@ -257,6 +271,8 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
         new = new_prog   # 已在最前面驗證過
         # 進度沒變就不動標記時間（2026-10-19）：編輯視窗每次存檔都會帶進度，
         # 只改備註就重設時間，「送審逾時」永遠不會到。
+        # 進度真的有變才記進操作紀錄（裁判判定：只改備註也帶同一個進度，不能讓申請統計多出一個假的送審日）
+        out["progress_changed"] = new != (c.status or "")
         if new != (c.status or "") or c.status_changed_at is None:
             c.status_changed_at = dt.datetime.now()
         c.status = new

@@ -124,3 +124,49 @@ def test_switch_type_while_pending_is_one_application(client):
 def test_mail_path_skips_stats(session):
     from webvuln import query
     assert query.weekly_report(session, with_apply_stats=False)["apply_stats"] is None
+
+
+def test_view_scope_does_not_leak_other_department_history(client, session):
+    """部門窗口只看得到自己部門的歷史申請（Antigravity 檢核 #1）。"""
+    from webvuln import query
+    fs = _batch1() + [_f(9, department="應用系統部", remediation_due=d(10))]
+    _imp(client, fs, "a.xlsx")
+    _mark(client, _ids(client)["10.40.0.9"], "展延送審中")
+    _imp(client, [x for x in fs if x["host"] != "10.40.0.9"], "b.xlsx")   # 那列從 Excel 消失（只剩歷史）
+    tok = query.VIEW_SCOPE.set(("dept", "資訊架構部"))
+    try:
+        st = query.weekly_report(session)["apply_stats"]
+    finally:
+        query.VIEW_SCOPE.reset(tok)
+    assert st["total"] == 0
+    tok = query.VIEW_SCOPE.set(("dept", "應用系統部"))
+    try:
+        st = query.weekly_report(session)["apply_stats"]
+    finally:
+        query.VIEW_SCOPE.reset(tok)
+    assert st["total"] == 1 and st["gone"] == 1
+
+
+def test_renewal_not_auto_resolved_when_excel_unchanged(client, session):
+    """有效例外期內送續申請，下一批 Excel 沒變＝資安還沒核准，不能自動解除（Antigravity 檢核 #4）。"""
+    _imp(client, _batch1(), "a.xlsx")
+    _mark(client, _ids(client)["10.40.0.4"], "例外送審中")
+    _imp(client, _batch1(), "b.xlsx")
+    r = _rep(client)
+    assert r["apply_stats"]["waiting"] == 1 and r["apply_stats"]["approved"] == 0
+    b3 = _batch1()
+    b3[3] = _f(4, remediation_due=d(-10), exception_due=d(200), remark="例外管理(iForm_9)")   # 資安核准、到期日延長
+    _imp(client, b3, "c.xlsx")
+    r = _rep(client)
+    assert r["apply_stats"]["waiting"] == 0 and r["apply_stats"]["approved"] == 1
+
+
+def test_resave_same_progress_does_not_log_progress(client, session):
+    """只改備註、進度沒變：操作紀錄不記 progress（裁判判定），申請統計不會多出假的送審日。"""
+    _imp(client, _batch1(), "a.xlsx")
+    fid = _ids(client)["10.40.0.1"]
+    _mark(client, fid, "展延送審中")
+    n0 = len([a for a in session.execute(select(AuditLog)).scalars().all() if "progress" in (a.detail or "")])
+    _mark(client, fid, "展延送審中", set_note=True, note="只改備註")
+    n1 = len([a for a in session.execute(select(AuditLog)).scalars().all() if "progress" in (a.detail or "")])
+    assert n1 == n0
