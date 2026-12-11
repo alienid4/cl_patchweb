@@ -375,12 +375,29 @@ def summary(session: Session, department: Optional[str] = None,
     }
 
 
+_PORT_COLS = ("port", "destinationport")   # 1、2 工作表的 Port；3 工作表的 Destination Port
+
+
+def _raw_port(raw: dict) -> str:
+    """從原始列取埠號（欄名去空白、不分大小寫）；空、0、非數字都當沒有。"""
+    for k, v in (raw or {}).items():
+        if re.sub(r"\s+", "", str(k)).lower() in _PORT_COLS and v not in (None, ""):
+            s = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v).strip()
+            if s.isdigit() and int(s) > 0:
+                return s
+    return ""
+
+
 def display_host(f) -> Optional[str]:
     """畫面顯示用的主機：Excel 沒有主機/IP 的列（如 10-外部威脅情資）退回顯示「資產名稱」。
     只影響顯示；DB 的 host 與承辦疊加層的鍵(sheet|plugin|host)不動，避免重匯後承辦進度對不上。"""
-    if f.host:
-        return f.host
     raw = f.raw or {}
+    if f.host:
+        # V3.002：同一台主機同一個弱點開在不同埠會變成兩列，只顯示 IP 使用者分不出來 → 帶上埠號
+        port = _raw_port(raw)
+        if port:
+            return ("%s port %s" if ":" in f.host else "%s:%s") % (f.host, port)
+        return f.host
     a = raw.get("資產名稱")
     return str(a).strip() if a not in (None, "") and str(a).strip() else f.host
 
