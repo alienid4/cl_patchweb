@@ -93,6 +93,16 @@
     return { unit: unit, owner: owner };
   }
 
+  // V3.003：從原始列取埠號（Port／Destination Port，欄名去空白不分大小寫）；空、0、非數字都當沒有
+  function rowPort(row) {
+    for (var k in row) {
+      var n = String(k).replace(/\s+/g, '').toLowerCase();
+      if (n !== 'port' && n !== 'destinationport') continue;
+      var v = String(row[k] == null ? '' : row[k]).trim().replace(/\.0+$/, '');
+      if (/^\d+$/.test(v) && +v > 0) return v;
+    }
+    return '';
+  }
   /* ---- 一列 → 一或多筆標準紀錄 ---- */
   function buildRecords(row, map, sheetName) {
     // 期限欄：文字格內有多個日期（如「DMZ 2026/9/27\nintranet 2027/2/27」）取最早那天（V2.108）
@@ -133,6 +143,7 @@
       host: U.normStr(pick(row, map.host)) || U.normStr(pick(row, map.assetName)),
       hostRaw: U.normStr(pick(row, map.host)),
       assetName: U.normStr(pick(row, map.assetName)),
+      port: rowPort(row),   // V3.003：Host 欄顯示 IP:埠（同主機同弱點不同埠才分得出來）；host 本身不動（鍵與比對都用它）
       name: U.normStr(pick(row, map.name)),
       pluginId: U.normStr(pick(row, map.pluginId)),
       unit: unit,

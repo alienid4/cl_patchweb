@@ -114,7 +114,7 @@
     return r.daysLeft < 0 ? r.overdueDays : 0;
   }
   var DETAIL_COLUMNS = [
-    { h: 'Host', cls: 'col-host', disp: function (r) { return r.host; }, sortVal: function (r) { return (r.host || '').toLowerCase(); } },
+    { h: 'Host', cls: 'col-host', disp: function (r) { return r.port && r.hostRaw ? r.host + (r.host.indexOf(':') >= 0 ? ' port ' : ':') + r.port : r.host; }, sortVal: function (r) { return (r.host || '').toLowerCase(); } },
     { h: '負責人', cls: '', disp: function (r) { return r.owner; }, sortVal: function (r) { return (r.owner || '').toLowerCase(); } },
     { h: 'Name', cls: 'col-name', disp: function (r) { return r.name; }, sortVal: function (r) { return (r.name || '').toLowerCase(); } },
     { h: 'Risk', cls: '', disp: function (r) { return r.risk; }, sortVal: function (r) { return (r.risk || '').toLowerCase(); } },
