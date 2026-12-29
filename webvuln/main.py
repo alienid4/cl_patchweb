@@ -2463,6 +2463,179 @@ def api_export_rows(body: ExportRowsIn, db: Session = Depends(get_db)):
                     headers={"Content-Disposition": disp})
 
 
+# ── Bug 回報與許願池（W22）：一定要實際登入（要記是誰提的）；管理員＝super_admin。不寄信 ──
+from . import feedback
+
+
+class FeedbackIn(BaseModel):
+    kind: str
+    title: str
+    body: str | None = None
+    page: str | None = None
+    app_version: str | None = None
+    browser: str | None = None
+    confidential: bool = False
+
+
+class FeedbackCommentIn(BaseModel):
+    body: str
+
+
+class FeedbackVoteIn(BaseModel):
+    vote: bool
+
+
+class FeedbackHandleIn(BaseModel):
+    status: str | None = None
+    reply: str | None = None
+    expected: str | None = None
+
+
+def _fb_who(user) -> tuple:
+    """(帳號, 顯示名, 是否管理員)。先取成一般值：之後 rollback 會讓 ORM 物件過期。"""
+    return user.username, (user.display_name or user.username), _is_super(user)
+
+
+def _fb_writer(user: User = Depends(require_real_user)) -> tuple:
+    if config.DISABLE_WRITE:
+        raise HTTPException(status_code=503, detail="寫入維護中（暫停）")
+    return _fb_who(user)
+
+
+@contextmanager
+def _fb_errors():
+    try:
+        yield
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except feedback.Forbidden as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except feedback.Conflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+def _fb_write(db: Session, who: tuple, request: Request, fn, action: str = ""):
+    """鎖內執行一次寫入；action 有給就同一個交易寫操作紀錄。fn 回傳 (結果, 紀錄對象, 紀錄說明)。"""
+    db.rollback()
+    with _fb_errors(), _one_write(db):
+        batchedit.lock_for_write(db)
+        db.expire_all()
+        out, target, detail = fn()
+        if action:
+            security.log_audit(db, username=who[0], action=action, target=target, detail=detail,
+                               ip=_client_ip(request))
+        else:
+            db.commit()
+    return out
+
+
+@app.get("/api/feedback")
+def api_feedback_list(db: Session = Depends(get_db), user: User = Depends(require_real_user)):
+    uname, _, admin = _fb_who(user)
+    return {"items": feedback.listing(db, uname, admin), "me": uname, "admin": admin, "kinds": feedback.KINDS,
+            "status_text": feedback.STATUS_TEXT, "settings": feedback.get_settings(db),
+            "max_mb_limit": config.UPLOAD_MAX_BYTES // (1024 * 1024)}
+
+
+@app.post("/api/feedback-settings")
+def api_feedback_settings(body: dict, request: Request, db: Session = Depends(get_db),
+                          who: tuple = Depends(_fb_writer)):
+    if not who[2]:
+        raise HTTPException(status_code=403, detail="需最高權限（Super Admin）")
+
+    def run():
+        cfg = feedback.set_settings(db, body or {})
+        return cfg, "feedback:settings", " ".join("%s=%s" % kv for kv in cfg.items())
+    return _fb_write(db, who, request, run, "feedback_settings")
+
+
+@app.get("/api/feedback/{item_id}")
+def api_feedback_detail(item_id: int, db: Session = Depends(get_db), user: User = Depends(require_real_user)):
+    uname, _, admin = _fb_who(user)
+    with _fb_errors():
+        return feedback.detail(db, item_id, uname, admin)
+
+
+@app.post("/api/feedback")
+def api_feedback_create(body: FeedbackIn, request: Request, db: Session = Depends(get_db),
+                        who: tuple = Depends(_fb_writer)):
+    def run():
+        it = feedback.create(db, who[0], who[1], body.model_dump())
+        return feedback.detail(db, it.id, who[0], who[2]), "feedback:%d" % it.id, feedback.KINDS[it.kind]
+    return _fb_write(db, who, request, run, "feedback_add")
+
+
+@app.post("/api/feedback/{item_id}/images")
+async def api_feedback_image_add(item_id: int, request: Request, name: str = "", db: Session = Depends(get_db),
+                                 who: tuple = Depends(_fb_writer)):
+    """一次一張：raw body＝圖檔位元組（同弱點附件的上傳方式，不靠 python-multipart）。"""
+    clen = request.headers.get("content-length")
+    if clen and clen.isdigit() and int(clen) > config.UPLOAD_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="檔案過大（上限 %d MB）" % (config.UPLOAD_MAX_BYTES // (1024 * 1024)))
+    data = await request.body()
+
+    def save():
+        written: list = []
+
+        def run():
+            feedback.add_image(db, item_id, who[0], who[2], data, name, written)
+            return feedback.detail(db, item_id, who[0], who[2]), "", ""
+        try:
+            return _fb_write(db, who, request, run)
+        except Exception:
+            for p in written:   # 沒寫進資料庫：清掉這次自己寫出的檔
+                p.unlink(missing_ok=True)
+            raise
+    return await run_in_threadpool(save)
+
+
+@app.get("/api/feedback/{item_id}/images/{position}")
+def api_feedback_image(item_id: int, position: int, db: Session = Depends(get_db),
+                       user: User = Depends(require_real_user)):
+    uname, _, admin = _fb_who(user)
+    with _fb_errors():
+        path, mime = feedback.image_path(db, item_id, position, uname, admin)
+    return FileResponse(str(path), media_type=mime, headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; img-src 'self'; sandbox"})
+
+
+@app.post("/api/feedback/{item_id}/comments")
+def api_feedback_comment(item_id: int, body: FeedbackCommentIn, request: Request, db: Session = Depends(get_db),
+                         who: tuple = Depends(_fb_writer)):
+    def run():
+        feedback.comment(db, item_id, who[0], who[1], who[2], body.body)
+        return feedback.detail(db, item_id, who[0], who[2]), "", ""
+    return _fb_write(db, who, request, run)
+
+
+@app.post("/api/feedback/{item_id}/vote")
+def api_feedback_vote(item_id: int, body: FeedbackVoteIn, request: Request, db: Session = Depends(get_db),
+                      who: tuple = Depends(_fb_writer)):
+    def run():
+        feedback.vote(db, item_id, who[0], who[2], body.vote)
+        return feedback.detail(db, item_id, who[0], who[2]), "", ""
+    return _fb_write(db, who, request, run)
+
+
+@app.post("/api/feedback/{item_id}/confidential")
+def api_feedback_confidential(item_id: int, request: Request, db: Session = Depends(get_db),
+                              who: tuple = Depends(_fb_writer)):
+    def run():
+        feedback.mark_confidential(db, item_id, who[0], who[2])
+        return feedback.detail(db, item_id, who[0], who[2]), "feedback:%d" % item_id, "設為含機密畫面"
+    return _fb_write(db, who, request, run, "feedback_confidential")
+
+
+@app.put("/api/feedback/{item_id}")
+def api_feedback_handle(item_id: int, body: FeedbackHandleIn, request: Request, db: Session = Depends(get_db),
+                        who: tuple = Depends(_fb_writer)):
+    def run():
+        what = feedback.handle(db, item_id, who[0], who[2], body.status, body.reply, body.expected)
+        return feedback.detail(db, item_id, who[0], who[2]), "feedback:%d" % item_id, what
+    return _fb_write(db, who, request, run, "feedback_handle")
+
+
 # 靜態前端掛在最後（/api/* 先比對到，其餘落到這裡）
 if _FRONTEND.exists():
     app.mount("/", StaticFiles(directory=str(_FRONTEND), html=True), name="frontend")

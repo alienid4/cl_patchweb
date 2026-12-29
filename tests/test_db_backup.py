@@ -31,6 +31,8 @@ APP = Path(__file__).resolve().parents[1]
 ALLOWED: dict[tuple[str, str, str], str] = {
     ("main.py", "api_download_attachment", "FileResponse"):
         "下載佐證附件：路徑是上傳資料夾裡的附件實體檔（attachments 產生的檔名），不是資料庫",
+    ("main.py", "api_feedback_image", "FileResponse"):
+        "看回報截圖：路徑是上傳資料夾裡的 fb_ 開頭截圖檔（feedback.image_path 限定在該資料夾內），不是資料庫",
     ("seedtest.py", "_password", "open"):
         "讀 WEBVULN_TEST_PASSWORD_FILE 指到的密碼檔；是獨立的建帳號行程，且不是資料庫",
 }

@@ -3,6 +3,11 @@ import tempfile
 
 import pytest
 
+# 從 pre-commit hook 跑測試時 git 會帶 GIT_DIR／GIT_INDEX_FILE；不拿掉的話，測試裡對暫存 repo 下的 git 指令
+# 會改到本專案的版控（2026-12-30 實際發生：共用設定變成 core.bare=true、暫存區被蓋掉）
+for _k in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"):
+    os.environ.pop(_k, None)
+
 # 測試一律用暫存資料夾：預設 DB、附件、刪批次前的備份都不落在 APP/data（要在 import webvuln 之前設）
 _TMP_DATA = tempfile.mkdtemp(prefix="webvuln_test_")
 os.environ["WEBVULN_DB_URL"] = "sqlite:///" + os.path.join(_TMP_DATA, "vuln.db").replace("\\", "/")

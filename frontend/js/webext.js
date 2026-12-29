@@ -5758,4 +5758,288 @@
   } else {
     start();
   }
+
+  /* ===================== Bug 回報與許願池（W22）：獨立區塊，左側自己一個大項 =====================
+   * 移植自 WEBITv3「意見回饋」。所有使用者輸入一律用 text / textContent 放進畫面（不用 innerHTML）。 */
+  var fbScreen = '';          // 點進來之前停在哪個畫面（新增時預填）
+  var FB_INPUT = 'display:block;width:100%;box-sizing:border-box;margin:4px 0 10px;padding:8px 10px;border:1px solid #cdd5dd;border-radius:6px;font-size:15px;font-family:inherit';
+
+  async function fbCall(url, method, body, isFile) {
+    var o = { method: method || 'GET', cache: 'no-store' };
+    if (body !== undefined && body !== null) {
+      o.headers = { 'Content-Type': isFile ? 'application/octet-stream' : 'application/json' };
+      o.body = isFile ? body : JSON.stringify(body);
+    }
+    var r = await fetch(url, o);
+    var j = await r.json().catch(function () { return null; });
+    if (!r.ok) throw new Error((j && typeof j.detail === 'string') ? j.detail : ('連線失敗（' + r.status + '）'));
+    return j;
+  }
+  function fbLine(label, value) {
+    return U.el('div', { style: 'margin:2px 0' }, [U.el('b', { text: label + '：' }), U.el('span', { text: value || '—' })]);
+  }
+  function fbHead(text) { return U.el('div', { style: 'margin:14px 0 4px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: text })]); }
+  function fbTable(cols, rows, empty) {
+    if (!rows.length) return U.el('p', { class: 'empty-hint', text: empty });
+    var t = U.el('table', { class: 'data-table', style: 'width:100%' });
+    t.appendChild(U.el('thead', {}, [U.el('tr', {}, cols.map(function (c) { return U.el('th', { text: c[0] }); }))]));
+    t.appendChild(U.el('tbody', {}, rows.map(function (r) {
+      return U.el('tr', {}, cols.map(function (c) {
+        var v = c[1](r);
+        return U.el('td', { style: 'vertical-align:top;' + (c[2] ? 'white-space:pre-wrap;word-break:break-word;min-width:220px' : 'white-space:nowrap') }, [typeof v === 'object' && v ? v : String(v == null ? '' : v)]);
+      }));
+    })));
+    makeSortable(t);
+    return U.el('div', { style: 'overflow-x:auto' }, [t]);
+  }
+
+  async function fbRender(host) {
+    if (!host) return;
+    host.innerHTML = ''; host.classList.remove('webext-rpt');
+    if (!me.authenticated) {
+      host.appendChild(U.el('p', { class: 'empty-hint', text: '請先按右上角「登入」，才能看和提出回報（要記是誰提的）。' }));
+      return;
+    }
+    var data;
+    try { data = await fbCall('/api/feedback'); }
+    catch (e) { host.innerHTML = ''; host.appendChild(U.el('p', { class: 'empty-hint', style: 'color:#c0392b', text: '讀取失敗：' + e.message })); return; }
+    host.innerHTML = '';
+    var reload = function () { if (host.isConnected && currentGov && currentGov.render === fbRender) fbRender(host); };
+    var bar = U.el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 10px' });
+    var add = U.el('button', { class: 'btn btn-primary btn-sm', text: '新增回報／許願' });
+    add.addEventListener('click', function () { fbOpenNew(data, reload); });
+    if (data.settings.enabled) bar.appendChild(add);
+    else bar.appendChild(U.el('span', { style: 'color:#c0392b;font-weight:700', text: '管理員目前關閉了新增回報（仍可查看、留言、+1）' }));
+    if (data.admin) {
+      var set = U.el('button', { class: 'btn btn-secondary btn-sm', text: '回報設定' });
+      set.addEventListener('click', function () { fbOpenSettings(data, reload); });
+      bar.appendChild(set);
+    }
+    bar.appendChild(U.el('span', { class: 'empty-hint', style: 'margin:0', text: '點標題看內容；同樣的問題請按 +1，不用重複提。' }));
+    host.appendChild(bar);
+
+    var cols = [
+      ['編號', function (r) { return r.code; }],
+      ['類型', function (r) { return r.kind_text; }],
+      ['標題', function (r) {
+        var b = U.el('button', { class: 'btn btn-secondary btn-sm', text: r.title, style: 'text-align:left;white-space:normal' });
+        b.addEventListener('click', function () { fbOpenDetail(r.id, reload); });
+        return r.confidential ? U.el('span', {}, [b, U.el('span', { text: '　機密', style: 'color:#c0392b' })]) : b;
+      }, true],
+      ['畫面', function (r) { return r.page; }],
+      ['提出人', function (r) { return r.reporter_name; }],
+      ['狀態', function (r) { return r.status_text; }],
+      ['+1', function (r) { return r.votes; }],
+      ['留言', function (r) { return r.comments; }],
+      ['最後更新', function (r) { return r.updated_at.slice(0, 16); }],
+    ];
+    function tab(label, keep) {
+      var rows = data.items.filter(keep);
+      return { label: label + ' ' + rows.length, zero: !rows.length,
+        render: function (body) { body.appendChild(fbTable(cols, rows, '這一頁沒有項目')); } };
+    }
+    var box = U.el('div'); host.appendChild(box);
+    renderTabs(box, [
+      tab('全部', function () { return true; }),
+      tab('Bug 回報', function (r) { return r.kind === 'bug'; }),
+      tab('許願', function (r) { return r.kind === 'wish'; }),
+      tab('新＋處理中', function (r) { return r.status === 'new' || r.status === 'doing'; }),
+      tab('已修＋不做', function (r) { return r.status === 'fixed' || r.status === 'wontfix'; }),
+      tab('我提的', function (r) { return r.reporter === data.me; }),
+    ], 'feedback');
+  }
+
+  // 一次一張上傳；回傳失敗訊息清單
+  async function fbUpload(id, files) {
+    var bad = [];
+    for (var i = 0; i < files.length; i++) {
+      try { await fbCall('/api/feedback/' + id + '/images?name=' + encodeURIComponent(files[i].name || '截圖.png'), 'POST', files[i], true); }
+      catch (e) { bad.push((files[i].name || '截圖') + '：' + e.message); }
+    }
+    return bad;
+  }
+
+  function fbOpenNew(data, reload) {
+    var files = [];
+    var kind = U.el('select', {}, Object.keys(data.kinds).map(function (k) { return U.el('option', { value: k, text: data.kinds[k] }); }));
+    var title = U.el('input', { type: 'text', maxlength: '200', placeholder: '一句話講是什麼' });
+    var page = U.el('input', { type: 'text', maxlength: '100', value: fbScreen });
+    var text = U.el('textarea', { rows: '5', maxlength: '5000', placeholder: '做了什麼、看到什麼、希望怎樣；可以直接 Ctrl+V 貼截圖' });
+    [kind, title, page, text].forEach(function (n) { n.style.cssText = FB_INPUT; });
+    var list = U.el('div', { style: 'margin:4px 0' });
+    var pick = U.el('input', { type: 'file', accept: 'image/png,image/jpeg', multiple: 'multiple' });
+    var secret = U.el('input', { type: 'checkbox' });
+    var err = U.el('p', { style: 'color:#c0392b;margin:6px 0 0' });
+    var max = data.settings.max_images, mb = data.settings.max_image_mb;
+    function draw() {
+      list.innerHTML = '';
+      files.forEach(function (f, i) {
+        var x = U.el('button', { class: 'btn btn-secondary btn-sm', text: '移除' });
+        x.addEventListener('click', function () { files.splice(i, 1); draw(); });
+        list.appendChild(U.el('div', { style: 'display:flex;gap:8px;align-items:center;margin:2px 0' }, [U.el('span', { text: f.name || '貼上的截圖' }), x]));
+      });
+    }
+    function take(picked) {
+      err.textContent = '';
+      Array.prototype.forEach.call(picked, function (f) {
+        if (f.type !== 'image/png' && f.type !== 'image/jpeg') err.textContent = '截圖只收 PNG、JPG';
+        else if (f.size > mb * 1024 * 1024) err.textContent = '每張截圖最大 ' + mb + ' MB';
+        else if (files.length >= max) err.textContent = '每筆截圖最多 ' + max + ' 張';
+        else files.push(f);
+      });
+      draw();
+    }
+    pick.addEventListener('change', function () { take(pick.files); pick.value = ''; });
+    text.addEventListener('paste', function (e) {
+      var got = Array.prototype.filter.call((e.clipboardData && e.clipboardData.items) || [], function (i) { return i.kind === 'file'; })
+        .map(function (i) { return i.getAsFile(); }).filter(Boolean);
+      if (got.length) { e.preventDefault(); take(got); }
+    });
+    var body = U.el('div', {}, [
+      U.el('label', { text: '類型' }), kind, U.el('label', { text: '標題' }), title,
+      U.el('label', { text: '發生在哪個畫面' }), page, U.el('label', { text: '說明' }), text,
+      U.el('label', { text: '截圖（PNG、JPG；每張 ' + mb + ' MB 以內，最多 ' + max + ' 張）' }), U.el('div', {}, [pick]), list,
+      U.el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:8px' }, [secret, U.el('span', { text: '含機密畫面（只有你與管理員看得到，設了不能改回公開）' })]),
+      err]);
+    var send = U.el('button', { class: 'btn btn-primary', text: '送出' });
+    send.addEventListener('click', async function () {
+      if (!title.value.trim()) { err.textContent = '請填標題'; return; }
+      send.disabled = true; send.textContent = '送出中…';
+      try {
+        var ver = (document.getElementById('app-version') || {}).textContent || '';
+        var made = await fbCall('/api/feedback', 'POST', { kind: kind.value, title: title.value, body: text.value, page: page.value,
+          confidential: secret.checked, app_version: ver.trim().slice(0, 40), browser: navigator.userAgent.slice(0, 300) });
+        var bad = await fbUpload(made.id, files);
+        UI.closeModal(); reload();
+        UI.toast(bad.length ? (made.code + ' 已建立，但截圖沒傳上去：' + bad.join('；')) : ('已送出 ' + made.code), bad.length ? 'error' : 'success');
+        if (bad.length) fbOpenDetail(made.id, reload);
+      } catch (e) { err.textContent = '送出失敗：' + e.message; send.disabled = false; send.textContent = '送出'; }
+    });
+    UI.openModal('新增回報／許願', body, { footer: send, sticky: true, noBackdropClose: true });
+  }
+
+  async function fbOpenDetail(id, reload) {
+    var d;
+    try { d = await fbCall('/api/feedback/' + id); }
+    catch (e) { UI.toast('打不開：' + e.message, 'error'); return; }
+    fbShow(d, reload);
+  }
+  function fbShow(d, reload) {
+    var box = U.el('div');
+    var base = '/api/feedback/' + d.id;
+    async function act(fn, ok) {
+      try { var n = await fn(); UI.toast(ok, 'success'); reload(); fbShow(n, reload); }
+      catch (e) { UI.toast(e.message, 'error'); }
+    }
+    function button(label, onClick, cls) {
+      var b = U.el('button', { class: 'btn btn-sm ' + (cls || 'btn-secondary'), text: label });
+      b.addEventListener('click', onClick); return b;
+    }
+    box.appendChild(fbLine('類型', d.kind_text));
+    box.appendChild(fbLine('提出人', d.reporter_name + '（' + d.created_at.slice(0, 16) + '）' + (d.confidential ? '　含機密畫面' : '')));
+    box.appendChild(fbLine('狀態', d.status_text));
+    if (d.resolution) box.appendChild(fbLine('管理員回覆', d.resolution));
+    box.appendChild(fbLine('發生畫面', d.page));
+    box.appendChild(fbLine('版本', d.app_version));
+    box.appendChild(fbHead('說明'));
+    box.appendChild(U.el('div', { style: 'white-space:pre-wrap;word-break:break-word', text: d.body || '（沒寫）' }));
+    if (d.image_list.length) {
+      box.appendChild(fbHead('截圖'));
+      box.appendChild(U.el('div', { style: 'display:flex;flex-wrap:wrap;gap:8px' }, d.image_list.map(function (im) {
+        var src = base + '/images/' + im.position;
+        return U.el('a', { href: src, target: '_blank', rel: 'noopener', title: im.filename },
+          [U.el('img', { src: src, alt: im.filename, style: 'max-width:280px;max-height:200px;border:1px solid #cdd5dd;border-radius:6px' })]);
+      })));
+    }
+    var ops = U.el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px' });
+    ops.appendChild(button(d.voted ? '已 +1（點了收回）' : '+1 我也要', function () {
+      if (d.voted && d.reporter === me.username) { UI.toast('提出人自己的那一票不能收回', 'error'); return; }
+      act(function () { return fbCall(base + '/vote', 'POST', { vote: !d.voted }); }, d.voted ? '已收回' : '已 +1');
+    }, d.voted ? 'btn-secondary' : 'btn-primary'));
+    ops.appendChild(U.el('span', { text: '共 ' + d.votes + ' 人' }));
+    if (d.can_attach) {
+      var pick = U.el('input', { type: 'file', accept: 'image/png,image/jpeg', multiple: 'multiple' });
+      pick.addEventListener('change', async function () {
+        var bad = await fbUpload(d.id, pick.files);
+        if (bad.length) UI.toast('截圖沒傳上去：' + bad.join('；'), 'error');
+        reload(); fbOpenDetail(d.id, reload);
+      });
+      ops.appendChild(U.el('label', {}, [U.el('span', { text: '補附截圖 ' }), pick]));
+    }
+    if (d.can_mark_confidential) ops.appendChild(button('設為含機密畫面', function () {
+      if (!window.confirm('設了之後只有提出人與管理員看得到，而且不能改回公開。確定？')) return;
+      act(function () { return fbCall(base + '/confidential', 'POST'); }, '已設為含機密畫面');
+    }));
+    box.appendChild(ops);
+
+    if (d.next.length) {   // 只有管理員拿得到下一步
+      box.appendChild(fbHead('管理員處理'));
+      var sel = U.el('select', {}, [U.el('option', { value: '', text: '狀態不變（只回覆）' })].concat(
+        d.next.map(function (n) { return U.el('option', { value: n.status, text: '改成「' + n.text + '」' + (n.needs_reason ? '（要填理由）' : '') }); })));
+      var reply = U.el('textarea', { rows: '2', maxlength: '2000', placeholder: '回覆／理由（提出人看得到）' });
+      sel.style.cssText = FB_INPUT; reply.style.cssText = FB_INPUT;
+      box.appendChild(sel); box.appendChild(reply);
+      box.appendChild(button('儲存', function () {
+        act(function () { return fbCall(base, 'PUT', { status: sel.value || null, reply: reply.value, expected: d.status }); }, '已儲存');
+      }, 'btn-primary'));
+    }
+
+    box.appendChild(fbHead('留言'));
+    box.appendChild(fbTable([['項次', function (r) { return r.no; }], ['留言者', function (r) { return r.author; }],
+      ['時間', function (r) { return r.at.slice(0, 16); }], ['內容', function (r) { return r.body; }, true]], d.comment_list, '還沒有留言'));
+    var say = U.el('textarea', { rows: '2', maxlength: '2000', placeholder: '留言' }); say.style.cssText = FB_INPUT;
+    box.appendChild(say);
+    box.appendChild(button('送出留言', function () {
+      if (!say.value.trim()) return;
+      act(function () { return fbCall(base + '/comments', 'POST', { body: say.value }); }, '已留言');
+    }, 'btn-primary'));
+
+    box.appendChild(fbHead('處理紀錄'));
+    box.appendChild(fbTable([['項次', function (r) { return r.no; }], ['時間', function (r) { return r.at.slice(0, 16); }],
+      ['誰', function (r) { return r.actor; }], ['做了什麼', function (r) { return r.action; }],
+      ['理由／內容', function (r) { return r.reason; }, true]], d.history, '沒有紀錄'));
+    UI.openModal(d.code + '　' + d.title, box, { sticky: true, wide: true, noBackdropClose: true });
+  }
+
+  function fbOpenSettings(data, reload) {
+    var s = data.settings;
+    var on = U.el('input', { type: 'checkbox' }); on.checked = s.enabled;
+    function num(v, lo, hi) { var n = U.el('input', { type: 'number', min: String(lo), max: String(hi), value: String(v) }); n.style.cssText = FB_INPUT + ';max-width:160px'; return n; }
+    var cnt = num(s.max_images, 0, 20), mb = num(s.max_image_mb, 1, data.max_mb_limit), total = num(s.total_mb, 10, 10000);
+    var body = U.el('div', {}, [
+      U.el('label', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px' }, [on, U.el('span', { text: '開放新增回報／許願' })]),
+      U.el('label', { text: '每筆最多幾張截圖（0～20，0＝不收截圖）' }), cnt,
+      U.el('label', { text: '每張截圖上限 MB（1～' + data.max_mb_limit + '，不超過附件上限）' }), mb,
+      U.el('label', { text: '全部截圖合計上限 MB（10～10000）' }), total]);
+    var save = U.el('button', { class: 'btn btn-primary', text: '儲存' });
+    save.addEventListener('click', async function () {
+      try {
+        await fbCall('/api/feedback-settings', 'POST', { enabled: on.checked, max_images: Number(cnt.value), max_image_mb: Number(mb.value), total_mb: Number(total.value) });
+        UI.closeModal(); UI.toast('已儲存', 'success'); reload();
+      } catch (e) { UI.toast('儲存失敗：' + e.message, 'error'); }
+    });
+    UI.openModal('回報設定', body, { footer: save, sticky: true, narrow: true });
+  }
+
+  function fbInjectNav() {
+    var nav = document.getElementById('sheet-nav');
+    if (!nav || nav.querySelector('.wx-fb-nav') || !nav.querySelector('.webext-navgroup')) return;   // 等承辦作業大項先注入
+    var b = U.el('button', { class: 'sheet-item nav-summary webext-navitem wx-fb-nav', title: 'Bug 回報與許願池' },
+      [U.el('span', { class: 'sheet-name', text: 'Bug 回報與許願池' })]);
+    b._webextHooked = true;   // 不要被掛上「點了就收起承辦檢視」
+    b.addEventListener('click', function () {
+      var cur = nav.querySelector('.sheet-item.active:not(.wx-fb-nav) .sheet-name');
+      if (cur) fbScreen = cur.textContent.replace(/[•　]/g, '').trim();
+      showWebextView({ label: 'Bug 回報與許願池', render: fbRender }, b);
+    });
+    nav.appendChild(b);
+  }
+  function fbStart() {
+    var nav = document.getElementById('sheet-nav');
+    if (!nav || !window.MutationObserver) return;
+    new MutationObserver(fbInjectNav).observe(nav, { childList: true });
+    fbInjectNav();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fbStart);
+  else fbStart();
 })(window);
