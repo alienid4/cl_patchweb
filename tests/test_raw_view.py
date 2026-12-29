@@ -1,4 +1,4 @@
-"""查詢分頁點一列看原始資料（W21）：本人看全部、同部門別人只看清單欄位、其他 403。"""
+"""查詢分頁點一列看原始資料（W21）：本人／部門窗口／管理員看全部、其他 403（同部門遮罩等 W23）。"""
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -53,15 +53,17 @@ def test_own_row_all_fields(client, data):
 
 
 def test_same_dept_other_owner_masked(client, data):
+    """W23 上線前：同部門別人名下一律 403。遮罩函式先保留（W23 接），這裡順便守住它的結果。"""
     _login(client, "u1")
     r = _get(client, data["弱點1"])
-    j = r.json()
-    got = dict(j["fields"])
-    assert j["masked"] == SECRET_COLS
-    assert not set(SECRET_COLS) & set(got)
-    assert got["Host"] == "10.30.169.114" and got["Port"] == "443" and got["負責人"] == "喬峰"
-    for leak in ("描述1", "輸出1", "解法1", "參考1", "備註1", "自訂1"):
+    assert r.status_code == 403
+    for leak in ("描述1", "輸出1", "解法1", "參考1", "備註1", "自訂1", "10.30.169.114"):
         assert leak not in r.text
+
+
+def test_peer_mask_kept_for_w23():
+    from webvuln import main as m
+    assert m._raw_peer_cols(COLS) == [c for c in COLS if c not in SECRET_COLS]
 
 
 def test_no_permission_403(client, data):
