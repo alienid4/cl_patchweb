@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
-from webvuln import batchedit, config, query, security
+from sqlalchemy.exc import OperationalError
+
+from webvuln import batchedit, cases, config, query, security
 from webvuln.models import Attachment, AuditLog, BatchEdit, Case, Finding
 
 _JS = Path(__file__).resolve().parents[1] / "frontend" / "js" / "iprange.js"
@@ -429,7 +431,7 @@ def test_excel_person_table8_and_unknown(session):
     assert batchedit.excel_person(session, f) == {"department": "甲部", "owner": "王大明"}
     f = Finding(batch_id=1, sheet_key="t", raw={"部門": "甲部", "負責人": "(未指定)"})
     assert batchedit.excel_person(session, f) == {"department": "甲部", "owner": None}
-    assert batchedit.excel_person(session, Finding(batch_id=1, sheet_key="t", raw={"Host": "h"})) is None
+    assert batchedit.excel_person(session, Finding(batch_id=1, sheet_key="t", raw={"Host": "h"})) == {}
     assert batchedit.excel_person(session, Finding(batch_id=1, sheet_key="t", raw=None)) is None
 
 
@@ -587,3 +589,81 @@ def test_preview_matches_what_apply_does(client, body):
                for it in client.get("/api/batch-edits/%d" % j["batch_no"]).json()["items"]]
         said = [sorted((c["label"], c["old"], c["new"]) for c in it["changes"]) for it in pv["items"] if it["changes"]]
         assert did == said
+
+
+# ── 獨立檢查第 2 輪（W24-修2）──
+# N1：套用／復原每隔一段讓出，別人的單筆存檔才插得進來
+def test_batch_yields_to_other_writers(client, monkeypatch):
+    naps = []
+    monkeypatch.setattr(batchedit, "YIELD_EVERY", 2)
+    monkeypatch.setattr(batchedit.time, "sleep", naps.append)
+    _import(client, [_row("h%d" % i) for i in range(5)])
+    no = _bulk(client, _ids(client), set_progress=True, progress="處理中")["batch_no"]
+    assert naps == [batchedit.YIELD_SECONDS] * 2
+    _undo(client, no)
+    assert naps == [batchedit.YIELD_SECONDS] * 4
+
+
+# 低2：兩個人同時按復原，後到的不可把紀錄改寫成沒復原
+def test_second_concurrent_undo_keeps_record(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("h2")])
+    no = _bulk(client, _ids(client), set_progress=True, progress="處理中")["batch_no"]
+    other = _db(engine)
+    stale = batchedit.items_of(other, no)      # 第二個人在第一個做完前就讀到清單
+    other.commit()
+    assert _undo(client, no)["reverted"] == 2
+    first = client.get("/api/batch-edits/%d" % no).json()
+    rows = {}
+    for f in other.query(Finding).all():
+        rows.setdefault(cases.key_str(f), []).append(f)
+    monkeypatch.setattr(batchedit, "items_of", lambda db, i: stale)
+    got = batchedit.undo(other, other.get(BatchEdit, no), "late", rows, lambda f: True, None)
+    other.close()
+    monkeypatch.undo()
+    assert got["reverted"] == 0 and got["kept"] == []
+    now = client.get("/api/batch-edits/%d" % no).json()
+    assert now["status"] == "已復原" and [i["status"] for i in now["items"]] == ["已復原"] * 2
+    assert now["reverted_by"] == first["reverted_by"]
+
+
+# 低3：套用到一半資料庫忙碌，要講清楚寫了幾筆、批次號，並留總稽核
+@pytest.mark.parametrize("fail_at, done", [(3, 2), (1, 0)])
+def test_apply_stops_midway_reports_partial(client, engine, monkeypatch, fail_at, done):
+    _import(client, [_row("h1"), _row("h2"), _row("h3")])
+    ids, real, n = _ids(client), cases.set_overlay, []
+
+    def boom(*a, **kw):
+        n.append(1)
+        if len(n) == fail_at:
+            raise OperationalError("x", {}, Exception("database is locked"))
+        return real(*a, **kw)
+    monkeypatch.setattr(cases, "set_overlay", boom)
+    r = client.post("/api/findings/bulk-overlay", json={"ids": ids, "set_progress": True, "progress": "處理中"})
+    monkeypatch.setattr(cases, "set_overlay", real)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["partial"] is True and j["changed"] == done and len(j["failed"]) == 3 - done
+    assert [f["progress"] for f in _find(client)].count("處理中") == done
+    with _db(engine) as s:
+        log = s.query(AuditLog).filter(AuditLog.action == "bulk_overlay").one().detail
+    assert "partial" in log
+    if done:
+        assert "部分套用" in j["message"] and "整批復原" in j["message"]
+        assert _undo(client, j["batch_no"])["reverted"] == done
+        assert all(not f["progress"] for f in _find(client))
+    else:
+        assert j["batch_no"] is None and client.get("/api/batch-edits").json()["items"] == []
+
+
+# 低4：Excel 只認得部門欄、認不得負責人欄時，復原不可把負責人清空
+@pytest.mark.parametrize("head, kept, field, other_field", [
+    ({"部門": "甲部", "承辦人": "王大明"}, "王大明", "owner", "department"),
+    ({"承辦單位": "甲部", "負責人": "王大明"}, "甲部", "department", "owner"),
+    ({"承辦單位": "甲部", "承辦人": "王大明"}, "王大明", "owner", "department"),
+])
+def test_unknown_column_is_not_blanked_by_undo(client, head, kept, field, other_field):
+    _import(client, [_row("h1", raw=head)])
+    no = _bulk(client, _ids(client), set_owner=True, owner="李小華", set_department=True, department="丙部")["batch_no"]
+    assert _undo(client, no)["reverted"] == 1
+    f = _find(client)[0]
+    assert f[field] == kept and f[other_field]

@@ -9,6 +9,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+import time
 from typing import Callable, Optional
 
 from sqlalchemy import select, text
@@ -18,6 +19,9 @@ from . import cases, logic, query
 from .models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding, ImportBatch, SheetColumns
 
 MAX_ITEMS = 1000
+# 批次套用／復原每筆都要拿寫入鎖；連續搶鎖時，別人的單筆存檔會等到逾時（database is locked）。
+YIELD_EVERY = 50       # 每處理這麼多筆（都已 commit、手上沒有鎖）
+YIELD_SECONDS = 0.1    # 就停這麼久（秒），讓排隊中的寫入插進來
 
 FIELD_LABEL = {"owner": "負責人", "department": "部門", "note": "追蹤備註",
                "target_date": "預計完成日", "progress": "處理進度"}
@@ -146,6 +150,12 @@ def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
         by, date, basis = evidence
         after.update(confirm_by=by, confirm_date=date.isoformat() if date else None, confirm_basis=basis)
     return after
+
+
+def yield_to_others(done: int) -> None:
+    """done：已經處理完幾筆。只能在上一筆 commit／rollback 之後呼叫。"""
+    if done and done % YIELD_EVERY == 0:
+        time.sleep(YIELD_SECONDS)
 
 
 def lock_for_write(db: Session) -> None:
@@ -281,7 +291,7 @@ def _column(columns: list, aliases) -> Optional[str]:
 
 def excel_person(db: Session, f: Finding) -> Optional[dict]:
     """這一列在 Excel 裡原本寫的負責人／部門（從整列原始資料取，不受系統指定值影響）。
-    沒有原始資料、或表裡認不出這兩欄＝None（呼叫端退回用系統記的原值）。"""
+    沒有原始資料＝None。認不出的那一欄不放進結果（呼叫端保留原值，不可當成 Excel 寫空白）。"""
     raw = f.raw or {}
     if not raw:
         return None
@@ -290,16 +300,19 @@ def excel_person(db: Session, f: Finding) -> Optional[dict]:
     columns = columns or list(raw)
     unit_col, owner_col = _column(columns, _UNIT_ALIASES), _column(columns, _OWNER_ALIASES)
     if unit_col is None and owner_col is None:
-        return None
+        return {}
     unit = _cell(raw.get(unit_col)) if unit_col else ""
     owner = _cell(raw.get(owner_col)) if owner_col else ""
     if owner_col is None:   # 「部門-人名」寫在同一格
         m = _DASH.search(unit)
         if m:
             unit, owner = unit[:m.start()].strip(), re.sub("[（(].*$", "", unit[m.start() + 1:]).strip()
-    out = {"department": (unit or None) if unit_col else _UNSET,
-           "owner": owner if owner and owner != "(未指定)" else None}
-    return {k: v for k, v in out.items() if v is not _UNSET}
+    out = {}
+    if unit_col:
+        out["department"] = unit or None
+    if owner_col or (unit_col and _DASH.search(_cell(raw.get(unit_col)))):   # 沒有負責人欄、格子裡也沒寫＝認不得
+        out["owner"] = owner if owner and owner != "(未指定)" else None
+    return out
 
 
 def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict, same_import: bool):
@@ -310,6 +323,9 @@ def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict, 
         got = excel_person(db, f)
         if got is not None and field in got:
             return got[field]
+        if got is not None:             # 有原始資料但認不出這一欄：保留原值，不寫空白
+            old = getattr(c, excel_col) if getattr(c, over) else getattr(f, field)
+            return before[field] if old is None else old
         if getattr(c, over):            # 沒有原始資料可查：有指定值時，原值記在 *_excel
             old = getattr(c, excel_col)
             return before[field] if old is None and same_import and not before[over] else old
@@ -357,12 +373,20 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
          scope_ok: Callable[[Finding], bool], ip: Optional[str]) -> dict:
     """整批復原。之後又被改過、沒權限、已不在最新一批的不動，列出來由人處理；逐筆一個交易（含稽核）。"""
     reverted, kept = 0, []
+    skipped_done = done = 0
     for item in items_of(db, b.id):
         if item.status == "reverted":
             continue
+        yield_to_others(done)
+        done += 1
         rows = rows_by_key.get(item.vuln_key)
         att, touched, why = None, [], None
         lock_for_write(db)
+        db.refresh(item)
+        if item.status == "reverted":   # 另一個復原剛做完這筆：不改它的紀錄
+            skipped_done += 1
+            db.commit()
+            continue
         for f in rows or []:
             db.refresh(f)
         if not rows or latest_batch_id(db) != rows[0].batch_id:
@@ -402,6 +426,8 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
         item.status, item.reason = "reverted", None
         reverted += 1
         db.commit()
+    if skipped_done and not reverted and not kept:   # 整批都被別人先復原了：時間與復原人維持原樣
+        return {"no": b.id, "reverted": 0, "kept": []}
     b.reverted_at, b.reverted_by = dt.datetime.now(), username
     db.add(AuditLog(username=username, action="bulk_undo", target="batch:%d" % b.id,
                     detail="復原批次修改第 %d 號：復原 %d 筆、沒復原 %d 筆" % (b.id, reverted, len(kept)), ip=ip))

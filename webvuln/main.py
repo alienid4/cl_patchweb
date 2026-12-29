@@ -1,6 +1,7 @@
 """FastAPI 進入點。查詢免登入；寫入需登入+稽核（W4，本地帳號，決策 writable-with-overlay）。"""
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
@@ -846,11 +848,14 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
     changed, unchanged = 0, 0
     link = ""
     rec = None   # 有東西真的改到才建批次號
+    rec_no = None    # 已經 commit 進資料庫的批次號
+    stopped = 0      # 資料庫忙碌而沒處理到的筆數
     hosts: set = set()
     summary = "、".join(batchedit.FIELD_LABEL[k] for k in batchedit.FIELD_LABEL if k in fields)
     if "note" in fields:
         summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
-    for fid, tgt in plan["ok"]:
+    for done, (fid, tgt) in enumerate(plan["ok"]):
+        batchedit.yield_to_others(done)
         try:
             # 一筆一個交易：拿寫入鎖 → 重讀 → 再比一次指紋 → 寫 → commit
             batchedit.lock_for_write(db)
@@ -867,40 +872,64 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
                 continue
             mine = batchedit.item_fields(fields, before, body.note_mode)
             r1 = cases.set_overlay(db, tgt.id, mine, commit=False, rows_by_key=rows_by_key) if mine else None
+            linked = ""
             if chk and chk.get("person") is not None and not link:
-                link = directory.link_account(db, chk["person"], uname)
+                linked = directory.link_account(db, chk["person"], uname)
             db.flush()
             after = batchedit.state(db, tgt)
             differs = batchedit.sig(after) != batchedit.sig(before)
             if differs:
-                changed += 1
                 if rec is None:
                     rec = batchedit.new_batch(db, uname, "overlay", summary)
                 batchedit.add_item(db, rec, tgt, before, after)
-            else:
-                unchanged += 1
-            hosts.update(batchedit.host_names(host))
-            if r1 is None:
+            no = rec.id if rec is not None else None
+            log = None
+            if r1 is not None:
+                log = {k2: v for k2, v in r1.items() if (k2 in mine or k2.startswith("confirm_"))
+                       and not (k2 == "progress" and r1.get("progress_changed") is False)}
+                if differs:
+                    log["batch_no"] = no   # 整批復原時，申請統計靠這個號把原變更與復原一起略過
+            if log is None:
                 db.commit()
-                continue
-            log = {k2: v for k2, v in r1.items() if (k2 in mine or k2.startswith("confirm_"))
-                   and not (k2 == "progress" and r1.get("progress_changed") is False)}
-            if differs:
-                log["batch_no"] = rec.id   # 整批復原時，申請統計靠這個號把原變更與復原一起略過
-            security.log_audit(db, username=uname, action="set_overlay", target=f"vuln:{r1['vuln_key']}",
-                               detail=str(log), ip=_client_ip(request))
+            else:
+                security.log_audit(db, username=uname, action="set_overlay", target=f"vuln:{r1['vuln_key']}",
+                                   detail=str(log), ip=_client_ip(request))
+            # commit 成功才算數
+            changed += differs
+            unchanged += not differs
+            rec_no = no
+            link = link or linked
+            hosts.update(batchedit.host_names(host))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
+            if rec_no is None:
+                rec = None
             failed.append({"id": fid, "error": str(e)})
+        except OperationalError:
+            db.rollback()
+            logging.getLogger(__name__).exception("批次套用中途停止")
+            rest = plan["ok"][done:]
+            stopped = len(rest)
+            failed += [{"id": i, "error": "資料庫忙碌，沒有寫入"} for i, _ in rest]
+            break
     applied = changed + unchanged
-    security.log_audit(db, username=uname, action="bulk_overlay",
-                       target=f"count:{applied}", detail="fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d batch=%s" % (
-                           list(fields.keys()), len(body.ids), plan["unique"], changed, unchanged, len(skipped), len(failed),
-                           rec.id if rec else "-"),
-                       ip=_client_ip(request))
+    detail = "fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d batch=%s" % (
+        list(fields.keys()), len(body.ids), plan["unique"], changed, unchanged, len(skipped), len(failed),
+        rec_no if rec_no is not None else "-")
+    message = ""
+    if stopped:
+        detail += " partial=%d" % stopped
+        message = ("部分套用：已寫入 %d 筆（批次號 %d，可到「批次修改紀錄」整批復原），其餘 %d 筆沒有寫入" % (changed, rec_no, stopped)
+                   if rec_no is not None else "資料庫忙碌，%d 筆沒有寫入，請稍後再試" % stopped)
+    try:   # 總稽核寫不進去也要把結果（寫了幾筆、批次號）回給使用者
+        security.log_audit(db, username=uname, action="bulk_overlay", target=f"count:{applied}",
+                           detail=detail, ip=_client_ip(request))
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("批次總稽核寫入失敗：%s", detail)
     return {"requested": len(body.ids), "unique": plan["unique"], "changed": changed, "unchanged": unchanged,
             "applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids), "owner_link": link,
-            "hosts": len(hosts), "batch_no": rec.id if rec else None}
+            "hosts": len(hosts), "batch_no": rec_no, "partial": bool(stopped), "message": message}
 
 
 # ── 批次修改紀錄與整批復原（W24）──

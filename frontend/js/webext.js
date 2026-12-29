@@ -1710,6 +1710,7 @@
         var res = await post('/api/findings/bulk-overlay', Object.assign({ expect: checked.expect }, c.body));
         var j = res.data;
         if (!res.ok) { UI.toast(j.detail || '失敗', 'error'); reset(); return; }
+        if (j.partial) { UI.toast(j.message, 'error'); UI.closeModal(); if (onDone) onDone(); return; }
         UI.toast((j.batch_no ? ('批次號 ' + j.batch_no + '（改錯可到「批次修改紀錄」整批復原）。') : '') +
           '送出 ' + j.requested + ' 筆（弱點 ' + j.unique + '）：有變更 ' + j.changed + '、沒變 ' + j.unchanged + (j.skipped.length ? ('、略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('、失敗 ' + j.failed.length + '：' + (j.failed[0].error || '')) : ''), j.failed.length ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
