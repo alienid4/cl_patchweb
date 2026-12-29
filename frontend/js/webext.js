@@ -1168,13 +1168,17 @@
       bAttach.addEventListener('click', function () { start(openBatchAttach); });
       var bHist = U.el('button', { class: 'btn btn-secondary btn-sm', text: '批次修改紀錄' });
       bHist.addEventListener('click', function () { openBatchEdits(onDone); });
+      var bTransfer = U.el('button', { class: 'btn btn-secondary btn-sm', text: '轉單', title: '負責人和部門一起換' });
+      bTransfer.addEventListener('click', function () { start(openTransfer); });
+      var bTransfers = U.el('button', { class: 'btn btn-secondary btn-sm', text: '轉單紀錄' });
+      bTransfers.addEventListener('click', function () { openTransfers(onDone); });
       var bSelAll = U.el('button', { class: 'btn btn-secondary btn-sm', text: '全選全部（' + shown.length + ' 筆）',
         title: '選目前畫面上全部負責人的 ' + shown.length + ' 筆。只要選某一個人的：展開他，勾明細表頭的「選」' });
       var bSelNone = U.el('button', { class: 'btn btn-secondary btn-sm', text: '全不選' });
       bSelAll.addEventListener('click', function () { shown.forEach(function (r) { selected[r.id] = true; }); draw(); });
       bSelNone.addEventListener('click', function () { selected = {}; draw(); });
       return U.el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:nowrap;overflow-x:auto;padding:6px 12px;background:#f0f6f3;border:1px solid #cfe3d8;border-radius:8px', title: '三種檢視都能勾（勾「弱點」或「負責人」＝選到其底下全部）→ 一次改狀態或掛同一份佐證' }, [
-        bSelAll, bSelNone, cntEl, bStatus, bAttach, bHist,
+        bSelAll, bSelNone, cntEl, bStatus, canTransfer() ? bTransfer : null, bAttach, bHist, bTransfers,
         U.el('span', { class: 'empty-hint', style: 'margin:0;white-space:nowrap', text: '勾負責人／弱點＝選其底下全部' }),
       ]);
     }
@@ -1611,7 +1615,7 @@
     fOwner.el = bOwnerP.input;
     var bDeptC = deptChooser('');
     var fDept = rowField('部門', bDeptC.el);
-    box.appendChild(U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px;text-align:left', text: '改負責人或部門：改給別人後，你可能無法自行復原，請找管理員。' }));
+    box.appendChild(U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px;text-align:left', text: '這裡只能換同部門的負責人。要換到別部門請用清單上的「轉單」（負責人和部門一起換）。' }));
     var progSel = U.el('select'); PROGRESS_OPTS.forEach(function (o) { progSel.appendChild(U.el('option', { value: o[0], text: o[1] })); });
     var fProg = rowField('處理進度', progSel);
     // 選「資安已確認結案」→ 證據欄出現一次，套到全部勾選的列（2026-10-28）
@@ -1769,6 +1773,170 @@
       opts.footer = btn;
     }
     UI.openModal('批次修改第 ' + no + ' 號', box, opts);
+  }
+
+  /* ---- 整批轉單（W26）：負責人與部門一起換、轉單紀錄、整批收回 ---- */
+  // 管理員與部門窗口可以轉（免登入模式比照管理員）；真正的權限由後端檢查
+  function canTransfer() { return !!(me.is_super || me.role === 'dept_admin' || (me.open_write && !me.authenticated)); }
+
+  async function postJson(url, body) {
+    var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+    var j = await r.json().catch(function () { return {}; });
+    return { ok: r.ok, status: r.status, data: j };
+  }
+
+  async function openTransfer(ids, onDone, info) {
+    await ensureLists();
+    var box = U.el('div');
+    var acked = selectionNotice(box, ids, info);
+    box.appendChild(U.el('p', { class: 'empty-hint', style: 'text-align:left', text: '負責人和部門會一起換，立即生效，不需要對方按接受。處理進度、預計完成日、追蹤備註、附件都會跟著走。系統不會自動寄信。' }));
+    var FS = 'display:block;width:100%;padding:8px;border:1px solid #cdd5dd;border-radius:6px;font-size:14px;box-sizing:border-box;margin:4px 0 12px';
+    var dept = deptChooser('');
+    dept.el.style.cssText = FS;
+    if (dept.el.tagName === 'SELECT') dept.el.options[0].textContent = '（請選新部門）';
+    var owner = dirPicker({ initial: '', onPick: function (it) {
+      if (it.department) { dept.el.value = it.department; reset(); }
+    } });
+    if (!(_dirStatus || {}).active) owner.input.setAttribute('list', 'webext-owners');
+    var reason = U.el('textarea', { rows: '2', maxlength: '300' });
+    reason.style.cssText = FS + ';font-family:inherit';
+    var clearT = U.el('input', { type: 'checkbox' });
+    box.appendChild(U.el('b', { text: '新負責人' })); box.appendChild(owner.wrap);
+    box.appendChild(U.el('b', { text: '新部門（挑了名錄的人會自動帶入，可以改）' })); box.appendChild(dept.el);
+    box.appendChild(U.el('b', { text: '轉單原因（必填，會附加到追蹤備註）' })); box.appendChild(reason);
+    box.appendChild(U.el('label', { style: 'display:flex;gap:8px;align-items:center;margin:0 0 8px' }, [clearT, U.el('span', { text: '預計完成日清空，請新負責人重填' })]));
+    box.appendChild(_datalist('webext-owners', _ownerList));
+    box.appendChild(_datalist('webext-depts', _deptList));
+    var result = U.el('div'); box.appendChild(result);
+    var apply = U.el('button', { class: 'btn btn-primary', text: '預覽（先看會改什麼）' });
+    var checked = null, checkedKey = '', sameAck = null;
+    function body() {
+      return { ids: ids, owner: owner.value(), owner_pick: owner.pick(), department: dept.value(),
+        reason: reason.value.trim(), clear_target: clearT.checked };
+    }
+    function reset() { checked = null; sameAck = null; result.innerHTML = ''; apply.disabled = false; apply.textContent = '預覽（先看會改什麼）'; }
+    ['input', 'change', 'click'].forEach(function (ev) {
+      box.addEventListener(ev, function () { setTimeout(function () { if (checked && JSON.stringify(body()) !== checkedKey) reset(); }, 0); });
+    });
+    function show(p) {
+      result.innerHTML = '';
+      result.appendChild(U.el('div', { style: 'font-weight:700;color:#1a7f4b;margin:10px 0 4px', text: '預覽（還沒有改任何資料）：會轉 ' + p.will_change + ' 筆／' + p.hosts + ' 台' }));
+      result.appendChild(U.el('div', { text: '本來就是這位負責人與部門 ' + p.unchanged + ' 筆、沒權限 ' + p.no_permission + ' 筆、找不到 ' + p.failed.length + ' 筆。' }));
+      result.appendChild(U.el('div', { style: 'background:#fff4e5;border:1px solid #f0a33a;color:#8a4b00;border-radius:6px;padding:6px 10px;margin:8px 0;text-align:left', text: p.notice }));
+      if (p.same_name_warning) {
+        sameAck = U.el('input', { type: 'checkbox' });
+        result.appendChild(U.el('label', { style: 'display:flex;gap:8px;align-items:center;color:#c0392b;font-weight:700;margin:0 0 8px' },
+          [sameAck, U.el('span', { text: p.same_name_warning + '。我確認要轉' })]));
+      }
+      if (p.items.length) result.appendChild(plainTable(['項次', '主機', '弱點', '原部門／原負責人', '新部門／新負責人', '處理進度', '預計完成日'],
+        p.items.map(function (it, i) { return [i + 1, it.host, it.name, it.from, it.to, it.progress, it.target_date || '']; })));
+    }
+    apply.addEventListener('click', async function () {
+      var b = body();
+      if (!b.owner || !owner.valid()) { UI.toast('請選新負責人（名錄啟用時要從清單點選）', 'error'); return; }
+      if (!b.department) { UI.toast('請選新部門', 'error'); return; }
+      if (!b.reason) { UI.toast('轉單原因必填', 'error'); return; }
+      if (!acked()) return;
+      apply.disabled = true;
+      try {
+        if (!checked) {
+          var pv = await postJson('/api/transfers/preview', b);
+          if (!pv.ok) { UI.toast(pv.data.detail || '預覽失敗', 'error'); reset(); return; }
+          checked = pv.data; checkedKey = JSON.stringify(b);
+          show(checked);
+          apply.textContent = '確定轉單（' + checked.will_change + ' 筆）';
+          apply.disabled = !checked.will_change;
+          return;
+        }
+        if (JSON.stringify(b) !== checkedKey) { reset(); UI.toast('欄位改過了，請重新預覽', 'error'); return; }
+        if (sameAck && !sameAck.checked) { UI.toast('請先勾選同名確認', 'error'); apply.disabled = false; return; }
+        if (!window.confirm('把 ' + checked.will_change + ' 筆轉給 ' + b.department + '／' + b.owner + '？')) { apply.disabled = false; return; }
+        apply.textContent = '轉單中…';
+        var res = await postJson('/api/transfers', Object.assign({ expect: checked.expect, confirm_same_name: !!(sameAck && sameAck.checked) }, b));
+        var j = res.data;
+        if (!res.ok) { UI.toast(j.detail || '轉單失敗', 'error'); reset(); return; }
+        if (j.partial) UI.toast(j.message, 'error');
+        else UI.toast((j.transfer_no ? '轉單第 ' + j.transfer_no + ' 號：' : '') + '已轉 ' + j.changed + ' 筆' +
+          (j.failed.length ? ('，沒轉 ' + j.failed.length + ' 筆：' + (j.failed[0].error || '')) : '') + '。' + j.notice, j.failed.length ? 'error' : 'success');
+        UI.closeModal(); if (onDone) onDone();
+      } catch (e) { UI.toast('轉單時發生錯誤', 'error'); reset(); }
+    });
+    UI.openModal('轉單（負責人和部門一起換）', box, { footer: apply, stack: true, sticky: true, wide: true });
+  }
+
+  // 轉單紀錄：可排序、點轉單號看逐筆、可整批收回；與 Excel 不一致的在最上面由人選
+  async function openTransfers(onDone) {
+    var data, cf;
+    try { data = await jget('/api/transfers'); cf = await jget('/api/transfers/conflicts'); }
+    catch (e) { UI.toast('讀取轉單紀錄失敗', 'error'); return; }
+    var box = U.el('div');
+    if (cf.items.length) {
+      box.appendChild(U.el('p', { style: 'color:#c0392b;font-weight:700;text-align:left', text: '有 ' + cf.items.length + ' 筆跟資安 Excel 不一致（目前維持系統的值），請勾選後選用哪一個：' }));
+      var picks = [];
+      box.appendChild(plainTable(['選', '項次', '轉單號', '主機', '弱點', '系統的部門／負責人', 'Excel 的部門／負責人'], cf.items.map(function (x) {
+        var cb = U.el('input', { type: 'checkbox' }); picks.push([cb, x.item_id]);
+        return [cb, x.seq, x.no, x.host, x.name, x.system, x.excel];
+      })));
+      var choose = function (choice, label) {
+        var b = U.el('button', { class: 'btn btn-secondary btn-sm', text: label, style: 'margin:0 8px 14px 0' });
+        b.addEventListener('click', async function () {
+          var idsSel = picks.filter(function (p) { return p[0].checked; }).map(function (p) { return p[1]; });
+          if (!idsSel.length) { UI.toast('請先勾選項目', 'error'); return; }
+          if (!window.confirm(label + '：' + idsSel.length + ' 筆，確定？')) return;
+          b.disabled = true;
+          var r = await postJson('/api/transfers/conflicts/resolve', { item_ids: idsSel, choice: choice });
+          if (!r.ok) { UI.toast(r.data.detail || '處理失敗', 'error'); b.disabled = false; return; }
+          UI.toast('已處理 ' + r.data.done + ' 筆' + (r.data.failed.length ? '，失敗 ' + r.data.failed.length + ' 筆' : ''), r.data.failed.length ? 'error' : 'success');
+          UI.closeModal(); if (onDone) onDone(); openTransfers(onDone);
+        });
+        return b;
+      };
+      box.appendChild(choose('system', '維持系統的'));
+      box.appendChild(choose('excel', '改用 Excel 的'));
+    }
+    box.appendChild(U.el('p', { class: 'empty-hint', text: '範圍：' + data.scope + '　·　共 ' + data.items.length + ' 次。點轉單號看逐筆、或整批收回。' }));
+    if (!data.items.length) box.appendChild(U.el('p', { class: 'empty-hint', text: '還沒有轉單紀錄。' }));
+    else box.appendChild(plainTable(['轉單號', '時間', '誰', '原部門／原負責人', '新部門／新負責人', '原因', '筆數', '台數', '狀態'], data.items.map(function (t) {
+      var a = U.el('button', { class: 'btn btn-sm btn-secondary', text: String(t.no) });
+      a.addEventListener('click', function () { openTransferDetail(t.no, onDone); });
+      return [a, fmtMin(t.at), t.by, t.from, t.to, t.reason, t.count, t.hosts, t.status + (t.conflicts ? '（' + t.conflicts + ' 筆與 Excel 不一致）' : '')];
+    })));
+    UI.openModal('轉單紀錄', box, { stack: true, sticky: true, wide: true });
+  }
+
+  async function openTransferDetail(no, onDone) {
+    var d;
+    try { d = await jget('/api/transfers/' + no); }
+    catch (e) { UI.toast('讀取轉單明細失敗', 'error'); return; }
+    var box = U.el('div');
+    box.appendChild(U.el('p', { style: 'text-align:left', text: fmtMin(d.at) + '　' + (d.by || '') + '　轉給 ' + d.to + '　原因：' + d.reason }));
+    box.appendChild(U.el('p', { class: 'empty-hint', style: 'text-align:left', text: d.notice }));
+    box.appendChild(plainTable(['項次', '主機', '弱點', '原部門／原負責人', '新部門／新負責人', '狀態'],
+      d.items.map(function (it) { return [it.seq, it.host, it.name, it.from, it.to, it.status]; })));
+    var opts = { stack: true, sticky: true, wide: true };
+    if (d.status !== '已收回' && d.can_undo) {
+      var btn = U.el('button', { class: 'btn btn-primary', text: '整批收回' });
+      btn.addEventListener('click', async function () {
+        if (!window.confirm('把轉單第 ' + no + ' 號收回？\n轉單後被動過的不會收回，會列出來。')) return;
+        btn.disabled = true; btn.textContent = '收回中…';
+        var r = await postJson('/api/transfers/' + no + '/undo');
+        var j = r.data;
+        if (!r.ok) { UI.toast(j.detail || '收回失敗', 'error'); btn.disabled = false; btn.textContent = '整批收回'; return; }
+        if (j.partial) UI.toast(j.message, 'error');
+        else UI.toast('轉單第 ' + no + ' 號：收回 ' + j.reverted + ' 筆、沒收回 ' + j.kept.length + ' 筆', j.kept.length ? 'error' : 'success');
+        UI.closeModal(); UI.closeModal();
+        if (onDone) onDone();
+        if (j.kept.length) {
+          var left = U.el('div', {}, [U.el('p', { text: '下面這幾筆沒有收回，請最高管理員處理：' }),
+            plainTable(['項次', '主機', '弱點', '原因'], j.kept.map(function (k, i) { return [i + 1, k.host, k.name, k.reason]; }))]);
+          UI.openModal('沒收回的項目（轉單第 ' + no + ' 號）', left, { stack: true, sticky: true, wide: true });
+        }
+      });
+      opts.footer = btn;
+    } else if (d.status !== '已收回') {
+      box.appendChild(U.el('p', { class: 'empty-hint', style: 'text-align:left', text: '不能在這裡收回：' + d.undo_blocked }));
+    }
+    UI.openModal('轉單第 ' + no + ' 號', box, opts);
   }
 
   // 批次上傳佐證：一份檔案掛已勾選的 N 筆（實體檔去重只存一份）。
@@ -4320,6 +4488,7 @@
     var cMine = card('我的');
     item(cMine, '我的操作紀錄', '查我何時申請／上傳／變更了什麼', openMyActivity);
     if (canWrite()) item(cMine, '批次修改紀錄', '查批次改過什麼、改錯整批復原', function () { openBatchEdits(null); });
+    if (canWrite()) item(cMine, '轉單紀錄', '誰把弱點轉給誰、整批收回、跟 Excel 不一致的確認', function () { openTransfers(null); });
     if (me.authenticated && me.role === 'dept_admin') {
       var wcb = U.el('input', { type: 'checkbox' }); wcb.checked = !!me.weekly_report;
       wcb.addEventListener('change', async function () {

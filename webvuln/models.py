@@ -334,3 +334,46 @@ class ProgressSnap(Base):
     batch_id: Mapped[int] = mapped_column(Integer, index=True)
     vuln_key: Mapped[str] = mapped_column(String(500))
     progress: Mapped[str | None] = mapped_column(String(30))
+
+
+class Transfer(Base):
+    """一次整批轉單（W26）：id＝畫面上的轉單號；負責人與部門一起換、可整批收回。紀錄不自動清除。"""
+    __tablename__ = "transfer"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
+    username: Mapped[str | None] = mapped_column(String(100))       # 轉出人帳號
+    user_id: Mapped[int | None] = mapped_column(Integer)            # 轉出人帳號編號（收回時比對）
+    by_name: Mapped[str | None] = mapped_column(String(100))
+    reason: Mapped[str] = mapped_column(Text)
+    to_owner: Mapped[str] = mapped_column(String(100))
+    to_department: Mapped[str] = mapped_column(String(200))
+    to_employee_id: Mapped[str | None] = mapped_column(String(50))
+    clear_target: Mapped[bool] = mapped_column(Boolean, default=False)
+    reverted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    reverted_by: Mapped[str | None] = mapped_column(String(100))
+
+
+class TransferItem(Base):
+    """轉單裡的一筆（以 vuln_key 對應）。"""
+    __tablename__ = "transfer_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    transfer_id: Mapped[int] = mapped_column(ForeignKey("transfer.id", ondelete="CASCADE"), index=True)
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    host: Mapped[str | None] = mapped_column(String(200))
+    name: Mapped[str | None] = mapped_column(Text)
+    import_batch_id: Mapped[int | None] = mapped_column(Integer)
+    before: Mapped[dict | None] = mapped_column(JSON)          # 轉單前
+    after: Mapped[dict | None] = mapped_column(JSON)           # 轉單後（判斷之後有沒有被動過）
+    attach_sig: Mapped[list | None] = mapped_column(JSON)      # 轉單當下的附件清單
+    audit_id: Mapped[int | None] = mapped_column(Integer)      # 本次轉單的操作紀錄編號（之後的紀錄＝被動過）
+    from_owner: Mapped[str | None] = mapped_column(String(100))
+    from_department: Mapped[str | None] = mapped_column(String(200))
+    excel_owner: Mapped[str | None] = mapped_column(String(100))        # 轉單當下資安 Excel 寫的
+    excel_department: Mapped[str | None] = mapped_column(String(200))
+    conflict_batch_id: Mapped[int | None] = mapped_column(Integer)      # 有值＝那一批 Excel 寫成第三人
+    conflict_owner: Mapped[str | None] = mapped_column(String(100))
+    conflict_department: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(10), default="applied")  # applied／reverted／synced／excel
+    reason: Mapped[str | None] = mapped_column(String(200))             # 沒收回的原因

@@ -589,3 +589,75 @@ def test_script_rejects_utf16_password_file(tmp_path, encoding):
     assert not list(inst.db.parent.glob("vuln.db.bak-*"))             # 備份之前就停
     with closing(sqlite3.connect(inst.db)) as c:
         assert c.execute("SELECT count(*) FROM app_user").fetchone()[0] == 0
+
+
+# ── 保留最近 20 份：只算本腳本自己產生的 <db>.bak-YYYYMMDD_HHMMSS ──
+def _put(path: Path, mtime: int) -> Path:
+    path.write_bytes(path.name.encode())
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+@needs_root
+def test_rotation_prunes_only_own_backups(tmp_path):
+    inst = _Install(tmp_path)
+    _empty_schema(inst.db)
+    data = inst.db.parent
+    # 自己那類 24 份（加這次新建的 1 份＝25）；修改時間故意與檔名時間相反
+    own = [_put(data / f"vuln.db.bak-20200101_0000{i:02d}", 1_700_000_000 - i) for i in range(24)]
+    # 其他類別與名稱相近的檔：修改時間有新有舊，一律不准動
+    names = [f"vuln.db.bak-before-delete-batch{i}-20200101_000000" for i in range(3)]
+    names += [f"vuln.db.bak-before-rowkey-2020010{i}_000000" for i in (1, 2)]
+    names += ["vuln.db.bak-before-case-restore-20200101_000000", "vuln.db.bak-manual",
+              "vuln.db.bak-20190101_000000.keep", "vuln.db.bak-20190101_000000-wal",
+              "vuln.db.bak-20190101_000000-shm", "vuln.db.bak-20190101_0000",
+              "vuln.db-wal.bak-20190101_000000", "other.db.bak-20190101_000000"]
+    others = [_put(data / n, 1_600_000_000 + i * 50_000_000) for i, n in enumerate(names)]
+    # 名稱完全符合樣式但不是普通檔：指向資料夾外的符號連結、資料夾
+    outside = _put(tmp_path / "outside.db", 1_500_000_000)
+    link = data / "vuln.db.bak-20180101_000000"
+    link.symlink_to(outside)
+    os.utime(link, (1_500_000_000, 1_500_000_000), follow_symlinks=False)
+    folder = data / "vuln.db.bak-20180101_000001"
+    folder.mkdir()
+
+    r = inst.run(pw="Keep-pw-1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [p.name for p in others if not p.exists() or p.read_bytes() != p.name.encode()] == []
+    assert link.is_symlink() and outside.read_bytes() == b"outside.db" and folder.is_dir()
+    left = sorted(p.name for p in data.glob("vuln.db.bak-*")
+                  if re.fullmatch(r"vuln\.db\.bak-\d{8}_\d{6}", p.name) and p.is_file() and not p.is_symlink())
+    assert len(left) == 20
+    assert left[:19] == [p.name for p in own[5:]]                     # 舊的 5 份清掉，留檔名時間最新的
+    assert left[19] > own[-1].name                                    # 第 20 份是這次新建的
+
+
+@needs_root
+def test_rotation_keeps_backup_just_made_when_clock_went_back(tmp_path):
+    inst = _Install(tmp_path)
+    _empty_schema(inst.db)
+    data = inst.db.parent
+    future = [_put(data / f"vuln.db.bak-20990101_0000{i:02d}", 1_700_000_000 + i) for i in range(20)]
+    r = inst.run(pw="Clock-pw-1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    made = re.search(r"已備份： (\S+)", r.stdout).group(1)
+    assert Path(made).is_file(), r.stdout
+    assert [p.name for p in future if not p.exists()] == []
+
+
+@needs_root
+def test_rotation_warns_when_old_backup_cannot_be_removed(tmp_path):
+    inst = _Install(tmp_path)
+    _empty_schema(inst.db)
+    data = inst.db.parent
+    own = [_put(data / f"vuln.db.bak-20200101_0000{i:02d}", 1_700_000_000 + i) for i in range(21)]   # 加新的＝22，清 2 份
+    shim = tmp_path / "bin" / "rm"                                  # 假的 rm：只有最舊那份刪不掉（root 不受權限擋）
+    shim.parent.mkdir()
+    shim.write_text(f'#!/bin/sh\nfor a; do case "$a" in *{own[0].name}) exit 1;; esac; done\nexec "{shutil.which("rm")}" "$@"\n')
+    shim.chmod(0o755)
+    inst.env["PATH"] = f"{shim.parent}:{inst.env['PATH']}"
+    r = inst.run(pw="Warn-pw-1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "舊備份刪不掉" in r.stdout and own[0].name in r.stdout, r.stdout
+    assert own[0].exists() and not own[1].exists()                   # 警告後繼續清下一份
+    assert inst.can_login("Warn-pw-1")

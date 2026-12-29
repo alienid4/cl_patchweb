@@ -116,6 +116,18 @@ if [ -z "$PW" ] && [ -t 0 ]; then
   clean_pw
 fi
 
+# 只清本腳本自己產生的 <db>.bak-YYYYMMDD_HHMMSS；別類備份（.bak-before-* 等）一律不碰。
+# 新舊看檔名時間（不看修改時間）；只刪普通檔、不碰符號連結；$2＝剛做好的這份，時鐘被往回調也不刪。
+prune_backups() {
+  local LC_ALL=C f i mine=()                      # LC_ALL=C：萬用字元展開固定依檔名由舊到新
+  for f in "$1".bak-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]; do
+    if [ -f "$f" ] && [ ! -L "$f" ]; then mine+=("$f"); fi
+  done
+  for ((i = 0; i < ${#mine[@]} - 20; i++)); do
+    [ "${mine[i]}" = "$2" ] || rm -f -- "${mine[i]}" || echo "  !! 警告：舊備份刪不掉（不影響本次作業），請手動處理： ${mine[i]}"
+  done
+}
+
 # 動 DB 前先備份（鐵則）：SQLite 線上備份到 <db>.bak-時間戳；保留最近 20 份
 # 不可用 cp：服務還在寫的資料在 -wal，只拷主檔會漏掉
 case "$DB_URL" in
@@ -125,7 +137,7 @@ case "$DB_URL" in
       BAK="${DBFILE}.bak-$(date +%Y%m%d_%H%M%S)"
       as_svc "$PY" -m webvuln.dbbackup "$DBFILE" "$BAK" && echo "  ✓ 已備份： $BAK" || die "備份失敗，為安全起見中止（沒動到帳號）"
       # 只留最近 20 份備份
-      ls -1t "${DBFILE}".bak-* 2>/dev/null | tail -n +21 | while read -r old; do rm -f "$old"; done
+      prune_backups "$DBFILE" "$BAK"
     else
       echo "  （資料庫尚不存在，第一次建立，略過備份）"
     fi ;;

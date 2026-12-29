@@ -99,3 +99,11 @@ def super_login(client, engine):
         security.create_user(s, "su_fixture", "pw12345", role="super_admin", display_name="測試管理員")
     assert client.post("/api/login", json={"username": "su_fixture", "password": "pw12345"}).status_code == 200
     return client
+
+
+@pytest.fixture
+def legacy_cross_dept(monkeypatch):
+    """W26 起批次修改／單筆編輯不能改到別部門（一律走轉單）。掛這個的測試是在驗「改過部門的資料」之後的
+    還原／快照行為（W26 之前做的批次仍要能復原），所以暫時拿掉那道擋。擋本身在 test_transfer.py 驗。"""
+    from webvuln import transfers
+    monkeypatch.setattr(transfers, "cross_department_error", lambda *a, **k: None)

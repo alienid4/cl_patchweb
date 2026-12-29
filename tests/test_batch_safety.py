@@ -251,6 +251,7 @@ def _findings_all(engine):
 
 
 # ── 整批復原 ──
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_full_undo_restores_everything(client, engine):
     _import(client, [_row("h1"), _row("h2", owner="陳甲", dept="乙部")])
     ids = _ids(client)
@@ -308,6 +309,7 @@ def test_stacked_batches_undo_in_reverse(client):
     assert not _find(client)[0]["progress"]
 
 
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_reimport_keeps_overlay_and_undo_uses_new_excel_value(client, engine):
     _import(client, [_row("h1")])
     no = _bulk(client, _ids(client), set_owner=True, owner="李小華", set_department=True, department="丙部",
@@ -412,6 +414,7 @@ def _ximport(client, rows):
 
 
 # M1：Excel 後來改成跟批次同值，復原要回「最新 Excel 寫的值」，不是舊的
+@pytest.mark.usefixtures("legacy_cross_dept")
 @pytest.mark.parametrize("start", ["王大明", ""])
 def test_excel_caught_up_then_undo(client, engine, start):
     _ximport(client, [_xrow("h1", start)])
@@ -436,6 +439,7 @@ def test_excel_person_table8_and_unknown(session):
 
 
 # M2：預檢後資料變動，一筆都不能套
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_preview_then_moved_out_of_scope(client, engine, monkeypatch):
     _import(client, [_row("h1"), _row("h2")])
     ids = _ids(client)
@@ -661,6 +665,7 @@ def test_apply_stops_midway_reports_partial(client, engine, monkeypatch, fail_at
     ({"承辦單位": "甲部", "負責人": "王大明"}, "甲部", "department", "owner"),
     ({"承辦單位": "甲部", "承辦人": "王大明"}, "王大明", "owner", "department"),
 ])
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_unknown_column_is_not_blanked_by_undo(client, head, kept, field, other_field):
     _import(client, [_row("h1", raw=head)])
     no = _bulk(client, _ids(client), set_owner=True, owner="李小華", set_department=True, department="丙部")["batch_no"]

@@ -22,10 +22,10 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from . import ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
 from .dbbackup import backup_sqlite
-from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, User, UserSession
+from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, Transfer, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
@@ -748,6 +748,9 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
             err = directory.check_department(db, body.department, tgt.department)
             if err:
                 raise HTTPException(status_code=400, detail=err)
+        err = transfers.cross_department_error(db, rows, fields, chk)   # 換部門一律走轉單（W26）
+        if err:
+            raise HTTPException(status_code=400, detail=err)
         r = cases.set_overlay(db, tgt.id, fields, commit=False, rows_by_key={key: rows})
         if chk and chk.get("person") is not None:
             r["owner_link"] = directory.link_account(db, chk["person"], getattr(user, "username", None))
@@ -817,6 +820,10 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
             failed.append({"id": fid, "error": chk["error"]}); continue
         if derr and directory.check_department(db, body.department, tgt.department):
             failed.append({"id": fid, "error": derr}); continue
+        mine = None if chk is None else directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
+        cross = transfers.cross_department_error(db, rows_by_key[k], fields, mine)
+        if cross:
+            failed.append({"id": fid, "error": cross}); continue
         ok.append((fid, tgt))
     return {"fields": fields, "chk": chk, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen),
             "rows_by_key": rows_by_key}
@@ -908,6 +915,12 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             if not _rows_scope_ok(user, rows, db):
                 db.rollback()
                 failed.append({"id": fid, "error": "沒有權限，這筆沒有寫入"})
+                continue
+            mine_chk = None if chk is None else directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
+            cross = transfers.cross_department_error(db, rows, fields, mine_chk)
+            if cross:
+                db.rollback()
+                failed.append({"id": fid, "error": cross})
                 continue
             host = query.display_host(tgt)
             before = batchedit.state(db, tgt)
@@ -1010,6 +1023,184 @@ def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(g
     rows = _latest_rows(db)
     return batchedit.undo(db, b, getattr(user, "username", None), rows,
                           lambda f: _scope_ok(user, f, db), _client_ip(request))
+
+
+# ── 整批轉單（W26）：負責人與部門一起換、轉單紀錄、整批收回。不寄任何信 ──
+class TransferIn(BaseModel):
+    ids: list[int]
+    owner: str | None = None
+    owner_pick: str | None = None
+    department: str | None = None
+    reason: str | None = None
+    clear_target: bool = False
+    expect: dict[str, str] | None = None      # 預覽回傳的指紋；送出時必帶
+    confirm_same_name: bool = False
+
+
+class TransferResolveIn(BaseModel):
+    item_ids: list[int]
+    choice: str
+
+
+def _require_transfer_role(user, db) -> None:
+    """管理員全部、部門窗口限自己部門（可轉到別部門）；負責人本人與一般使用者不能轉。"""
+    if _open_mode(db):
+        return
+    role = config.canon_role(getattr(user, "role", ""))
+    if role == config.ROLE_SUPER or (role == config.ROLE_DEPT_ADMIN and getattr(user, "department", None)):
+        return
+    raise HTTPException(status_code=403, detail="轉單限最高管理員或部門窗口")
+
+
+def _transfer_plan(db: Session, user, body: TransferIn) -> dict:
+    _require_transfer_role(user, db)
+    if not body.ids:
+        raise HTTPException(status_code=400, detail="未選取任何弱點")
+    if len(body.ids) > batchedit.MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.ids)))
+    try:
+        target = transfers.check_target(db, body.owner, body.department, body.owner_pick, body.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    rows_by_key = _latest_rows(db)
+    ok, skipped, failed, seen = [], [], [], set()
+    for fid in body.ids:
+        f = db.get(Finding, fid)
+        if f is None:
+            failed.append({"id": fid, "error": "不存在"}); continue
+        k = cases.key_str(f)
+        if k in seen:
+            continue
+        seen.add(k)
+        if k not in rows_by_key:
+            failed.append({"id": fid, "error": "不在最新一批資料裡"}); continue
+        if not _rows_scope_ok(user, rows_by_key[k], db):
+            skipped.append({"id": fid, "error": "無權限"}); continue
+        ok.append((fid, k, rows_by_key[k][0]))
+    return {"target": target, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen),
+            "rows_by_key": rows_by_key}
+
+
+def _same_person(before: dict, target: dict) -> bool:
+    return (names.collapse(before["owner"]) == target["owner"]
+            and names.collapse(before["department"]) == target["department"])
+
+
+@app.post("/api/transfers/preview")
+def api_transfer_preview(body: TransferIn, db: Session = Depends(get_db),
+                         user: User = Depends(require_write_role)):
+    """轉單預覽（只讀）：每筆「原負責人／原部門 → 新負責人／新部門」。"""
+    plan = _transfer_plan(db, user, body)
+    t = plan["target"]
+    items, expect, hosts = [], {}, set()
+    unchanged = 0
+    for fid, _key, tgt in plan["ok"]:
+        before = batchedit.state(db, tgt)
+        if _same_person(before, t):
+            unchanged += 1
+            continue
+        expect[str(fid)] = batchedit.sig(before)
+        host = query.display_host(tgt)
+        hosts.update(batchedit.host_names(host))
+        items.append({"id": fid, "host": host, "name": tgt.name or tgt.plugin_id,
+                      "from": transfers.who(before["department"], before["owner"]),
+                      "to": transfers.who(t["department"], t["owner"]),
+                      "progress": transfers.progress_text(before), "target_date": before["target_date"]})
+    return {"requested": len(body.ids), "unique": plan["unique"], "will_change": len(items),
+            "unchanged": unchanged, "hosts": len(hosts), "no_permission": len(plan["skipped"]),
+            "skipped": plan["skipped"], "failed": plan["failed"], "items": items, "expect": expect,
+            "same_name_warning": t["warning"], "notice": transfers.EXCEL_NOTICE}
+
+
+@app.post("/api/transfers")
+def api_transfer(body: TransferIn, request: Request, db: Session = Depends(get_db),
+                 user: User = Depends(require_write_role)):
+    if body.expect is None:
+        raise HTTPException(status_code=400, detail="請先預覽再送出")
+    plan = _transfer_plan(db, user, body)
+    target = plan["target"]
+    if target["warning"] and not body.confirm_same_name:
+        raise HTTPException(status_code=409, detail=target["warning"] + "；確認後才能轉")
+    now_ok = {str(fid): (fid, key, tgt) for fid, key, tgt in plan["ok"]}
+    stale, todo = [], []
+    for k, sig in body.expect.items():
+        row = now_ok.get(k)
+        if row is None or batchedit.sig(batchedit.state(db, row[2])) != sig:
+            stale.append((query.display_host(row[2]) if row else None) or "#%s" % k[:12])
+        else:
+            todo.append((row[0], row[1]))
+    # 預覽後才變成「可以轉」的（原本就一樣、後來被改掉）也算改過
+    stale += [query.display_host(tgt) for k, (_f, _k, tgt) in now_ok.items()
+              if k not in body.expect and not _same_person(batchedit.state(db, tgt), target)]
+    if stale:
+        raise HTTPException(status_code=409, detail="預覽之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有轉；請重新預覽" % (
+            len(stale), "、".join(str(x) for x in stale[:10]) + (" 等" if len(stale) > 10 else "")))
+    if not todo:
+        raise HTTPException(status_code=400, detail="沒有可以轉的弱點（已經是這位負責人，或沒有權限）")
+    r = transfers.apply(db, user, target, todo, plan["rows_by_key"], body.expect, body.clear_target,
+                        lambda f: _scope_ok(user, f, db), _client_ip(request))
+    r["skipped"] = plan["skipped"]
+    r["failed"] = plan["failed"] + r["failed"]
+    r["notice"] = transfers.EXCEL_NOTICE
+    if r["transfer_no"] is not None:
+        try:
+            security.log_audit(db, username=getattr(user, "username", None), action="transfer_bulk",
+                               target="transfer:%d" % r["transfer_no"], ip=_client_ip(request),
+                               detail="轉單第 %d 號：%d 筆 → %s" % (
+                                   r["transfer_no"], r["changed"],
+                                   transfers.who(target["department"], target["owner"])))
+        except OperationalError:
+            db.rollback()
+            logging.getLogger(__name__).exception("轉單總稽核寫入失敗")
+    return r
+
+
+@app.get("/api/transfers")
+def api_transfers(db: Session = Depends(get_db), user: User = Depends(require_view)):
+    everyone = _see_all_batches(user, db)
+    return {"scope": "全部" if everyone else "跟我（我部門）有關的",
+            "items": transfers.list_transfers(db, user, everyone)}
+
+
+@app.get("/api/transfers/conflicts")
+def api_transfer_conflicts(db: Session = Depends(get_db), user: User = Depends(require_view)):
+    return {"items": transfers.conflicts(db, user, _see_all_batches(user, db))}
+
+
+@app.post("/api/transfers/conflicts/resolve")
+def api_transfer_resolve(body: TransferResolveIn, request: Request, db: Session = Depends(get_db),
+                         user: User = Depends(require_write_role)):
+    _require_transfer_role(user, db)
+    if len(body.item_ids) > batchedit.MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.item_ids)))
+    see_all = _see_all_batches(user, db)
+    try:
+        return transfers.resolve(db, user, body.item_ids, body.choice, _latest_rows(db),
+                                 lambda f: _scope_ok(user, f, db), see_all, _client_ip(request))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/transfers/{transfer_no}")
+def api_transfer_detail(transfer_no: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
+    t = db.get(Transfer, transfer_no)
+    d = None if t is None else transfers.detail(db, user, _see_all_batches(user, db), t, _open_mode(db))
+    if d is None:
+        raise HTTPException(status_code=404, detail="沒有這個轉單號，或跟你無關")
+    return d
+
+
+@app.post("/api/transfers/{transfer_no}/undo")
+def api_transfer_undo(transfer_no: int, request: Request, db: Session = Depends(get_db),
+                      user: User = Depends(require_write_role)):
+    """整批收回：轉出人（以帳號判斷）與最高管理員。免登入模式只有已登入的管理員能收回。"""
+    t = db.get(Transfer, transfer_no)
+    if t is None:
+        raise HTTPException(status_code=404, detail="沒有這個轉單號")
+    why = transfers.undo_block_reason(user, t, _open_mode(db))
+    if why:
+        raise HTTPException(status_code=403, detail=why)
+    return transfers.undo(db, t, user, _latest_rows(db), _client_ip(request))
 
 
 @app.post("/api/attachments/bulk")
@@ -1423,6 +1614,11 @@ _ACTION_LABEL = {
     "set_overlay": "變更弱點（負責人／備註／預計完成／進度）",
     "bulk_overlay": "批次變更弱點",
     "bulk_undo": "復原批次修改",
+    "transfer": "轉單（負責人與部門一起換）",
+    "transfer_bulk": "整批轉單",
+    "transfer_undo": "收回轉單",
+    "transfer_resolve": "處理與 Excel 不一致",
+    "transfer_synced": "資安 Excel 已更新，轉單值改跟 Excel",
     "attach_add": "上傳佐證文件",
     "attach_bulk": "批次上傳佐證文件",
     "attach_del": "刪除佐證文件",

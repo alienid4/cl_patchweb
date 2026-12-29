@@ -107,7 +107,7 @@ def create_batch(session: Session, data: ImportIn, older: dict | None = None,
     from . import cases
     cases.reconcile(session, batch)
     # 管理員改過的負責人（owner_override）在重匯時套回本批 finding（Excel 值被覆蓋，不被洗掉）
-    cases.apply_owner_overrides(session, batch)
+    cases.apply_owner_overrides(session, batch, fresh=True)
     # 送審中（等核准）自動解除：資安已核准(階段已反映)或已結案的，清掉標記並留紀錄（2026-10-19）
     cases.auto_resolve_submitted(session, batch)
     # 資安已確認結案自動解除：Excel 這次已不是未結案（終於更新了）→ 清狀態與證據並留紀錄（2026-10-28）

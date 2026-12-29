@@ -65,9 +65,14 @@ def reconcile(session: Session, batch: ImportBatch) -> dict:
     return {"created": created, "updated": updated, "orphaned": orphaned}
 
 
-def apply_owner_overrides(session: Session, batch: ImportBatch) -> int:
+def apply_owner_overrides(session: Session, batch: ImportBatch, fresh: bool = False) -> int:
     """把管理員改過的負責人/部門(Case.owner_override/department_override)套回本批 finding。
-    重匯後呼叫→不被 Excel 洗掉。回傳套用筆數(欄位計)。"""
+    重匯後呼叫→不被 Excel 洗掉。回傳套用筆數(欄位計)。
+    fresh＝剛匯入、finding 還是 Excel 原值：轉過單的弱點先跟 Excel 比對（W26，見 transfers.judge_excel）。"""
+    if fresh:
+        from . import transfers
+        transfers.judge_excel(session, batch)
+        session.commit()
     cs = session.execute(select(Case).where(
         (Case.owner_override.isnot(None)) | (Case.department_override.isnot(None)))).scalars().all()
     owners = {c.vuln_key: c.owner_override for c in cs if c.owner_override}

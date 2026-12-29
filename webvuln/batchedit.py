@@ -201,9 +201,10 @@ def add_item(db: Session, batch: BatchEdit, f: Finding, before: Optional[dict], 
 
 
 def _is_transferred(db: Session, item: BatchEditItem) -> bool:
-    """已轉單的筆不能用批次復原，只能依 W26 收回。
-    W26（整批轉單）尚未做，目前沒有「已轉單」狀態；W26 做的時候在這裡判斷。"""
-    return False
+    """批次修改之後又轉過單（還沒收回）的筆不能用批次復原，只能依轉單收回（W26）。"""
+    from . import transfers
+    head = db.get(BatchEdit, item.batch_edit_id)
+    return head is not None and transfers.transferred_after(db, item.vuln_key, head.at)
 
 
 def _status_text(total: int, reverted: int) -> str:
