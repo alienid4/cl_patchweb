@@ -258,6 +258,13 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
     f0 = session.get(Finding, finding_id)
     if f0 is None:
         raise ValueError("弱點不存在")
+    if fields.get("rescan_sent"):   # 已送複掃只能勾在結案申請中（W15）
+        if "progress" in fields:
+            after_prog = (fields["progress"] or "").strip()
+        else:
+            after_prog = session.execute(select(Case.status).where(Case.vuln_key == key_str(f0))).scalars().first()
+        if after_prog != logic.PROGRESS_RESCAN:
+            raise ValueError("處理進度是「結案申請中」才能勾「已送複掃」")
     # 先驗證、再動任何欄位（2026-10-19）：驗不過就整筆不改，批次迴圈接著 commit 也不會把別的欄位偷偷寫進去
     new_prog = None
     evidence = None   # 資安已確認結案的證據 (by, date, basis)；None＝不動
@@ -334,6 +341,12 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
                 out["confirm_by"] = c.confirm_by
                 out["confirm_date"] = c.confirm_date.isoformat()
                 out["confirm_basis"] = c.confirm_basis
+    if "rescan_sent" in fields:   # 放在進度之後：勾的時間要不早於標記時間
+        was = logic.rescan_sent(c.status, c.rescan_sent_at, c.status_changed_at)
+        want = bool(fields["rescan_sent"])
+        if want != was:
+            c.rescan_sent_at = dt.datetime.now() if want else None
+            out["rescan_sent"] = want   # 只有真的變了才回傳／記操作紀錄
     if commit:
         session.commit()
     else:

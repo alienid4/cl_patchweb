@@ -163,6 +163,8 @@ class Case(Base):
     target_date: Mapped[dt.date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(30), default="未申請", index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    # 結案申請中(等複掃)時勾「已送複掃」的時間（W15）；是否有效一律看 logic.rescan_sent
+    rescan_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
     # reconcile 用
     last_seen_batch_id: Mapped[int | None] = mapped_column(Integer, index=True)
     is_orphan: Mapped[bool] = mapped_column(Boolean, default=False, index=True)  # 不在最新快照

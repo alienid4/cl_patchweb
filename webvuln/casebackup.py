@@ -21,14 +21,14 @@ from sqlalchemy.orm import Session
 
 from . import rowkey
 from .dbbackup import backup_sqlite
-from .logic import CLOSE_OPEN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
+from .logic import CLOSE_OPEN, PROGRESS_RESCAN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
 
 FORMAT = "webvuln-case-backup"
 # confirm_*：資安已確認結案的證據（2026-10-28），跟處理進度一起搬；衝突規則同其他欄
 FIELDS = ("status", "track_note", "note", "target_date", "owner_override", "department_override",
-          "confirm_by", "confirm_date", "confirm_basis")
+          "confirm_by", "confirm_date", "confirm_basis", "rescan_sent_at")
 _TEXT = ("track_note", "note", "owner_override", "department_override", "confirm_by", "confirm_basis")
 
 
@@ -75,6 +75,11 @@ def _norm_item(it: dict) -> dict:
         out[k] = v if (v is not None and str(v).strip()) else None
     if out["status"] != PROGRESS_SEC_CONFIRMED:   # 證據只跟著資安已確認結案走（舊備份檔沒有這三欄＝None）
         out["confirm_by"] = out["confirm_date"] = out["confirm_basis"] = None
+    if "rescan_sent_at" not in it:     # 舊版備份檔沒這欄＝不動現有的勾
+        del out["rescan_sent_at"]
+    else:
+        rs = out["rescan_sent_at"]
+        out["rescan_sent_at"] = dt.datetime.fromisoformat(rs) if (rs and out["status"] == PROGRESS_RESCAN) else None
     return out
 
 
@@ -87,6 +92,8 @@ def _same(c: Case, new: dict) -> bool:
             cur[k] = None
     if cur["status"] != PROGRESS_SEC_CONFIRMED:
         cur["confirm_by"] = cur["confirm_date"] = cur["confirm_basis"] = None
+    if cur["status"] != PROGRESS_RESCAN:
+        cur["rescan_sent_at"] = None
     return all(cur[k] == new[k] for k in new)   # 只比要寫的欄（略過的狀態欄不算）
 
 

@@ -3,6 +3,11 @@ import tempfile
 
 import pytest
 
+# git 掛勾裡跑測試時（worktree commit）會帶 GIT_DIR／GIT_INDEX_FILE，測試裡的 git 指令就會打到真的 repo
+# （2026-12-30 實際發生：core.bare 被改成 true、索引被換掉）。一律清掉。
+for _k in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_k]
+
 # 測試一律用暫存資料夾：預設 DB、附件、刪批次前的備份都不落在 APP/data（要在 import webvuln 之前設）
 _TMP_DATA = tempfile.mkdtemp(prefix="webvuln_test_")
 os.environ["WEBVULN_DB_URL"] = "sqlite:///" + os.path.join(_TMP_DATA, "vuln.db").replace("\\", "/")

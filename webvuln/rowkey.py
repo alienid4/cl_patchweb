@@ -150,7 +150,7 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
               "backup": backup, "at": datetime.now().isoformat(timespec="seconds")}
     COPY_FIELDS = ("sheet_key", "plugin_id", "host", "department", "owner", "owner_override",
                    "department_override", "track_note", "target_date", "status", "note",
-                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at")
+                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at", "rescan_sent_at")
 
     # 2) 承辦記錄
     for c in session.execute(select(Case)).scalars().all():

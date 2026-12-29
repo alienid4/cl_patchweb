@@ -745,6 +745,7 @@ class OverlayIn(BaseModel):
     set_note: bool = False      # 是否要改追蹤備註
     set_target: bool = False    # 是否要改預計完成日
     set_progress: bool = False  # 是否要改處理進度
+    rescan_sent: bool | None = None   # 已送複掃（W15）；沒帶＝不動
 
 
 def _latest_rows(db: Session) -> dict:
@@ -770,6 +771,8 @@ def _overlay_fields(body) -> dict:
     if body.set_progress:
         fields["progress"] = body.progress
         fields.update(_confirm_fields(body))
+    if getattr(body, "rescan_sent", None) is not None:   # 批次端點沒有這欄
+        fields["rescan_sent"] = body.rescan_sent
     return fields
 
 

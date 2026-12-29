@@ -18,7 +18,8 @@ from collections import defaultdict
 
 from .config import SLA_POLICY_DAYS, lead_days
 from .logic import (CLOSE_DONE, CLOSE_OPEN, SEVERITIES, STAGE_EXCEPTION,
-                    STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days)
+                    STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days,
+                    rescan_sent)
 from .models import Finding, ImportBatch, SheetColumns
 
 BANDS = ("已逾期", "30天內", "31–90天", "91–180天", "180天以上", "無到期日")
@@ -606,6 +607,7 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
             "confirm_basis": c.confirm_basis if (c and _conf) else None,
             "confirm_days": (confirm_age_days(c.confirm_date, today) if (c and _conf and c.confirm_date) else None),
             "track_note": c.track_note if c else None,
+            "rescan_sent": bool(c and rescan_sent(progress, c.rescan_sent_at, c.status_changed_at)),   # W15
             "target_date": (c.target_date.isoformat() if (c and c.target_date) else None),
             "progress": progress,          # 管理人手動標(處理中/要申請展延/要申請例外/等複掃/展延送審中/例外送審中/'')
             "progress_state": pstate,      # 進度對帳(等複掃→複掃三態；要申請→申請三態；送審中→等核准/送審逾時/已反映；否則 None)
@@ -968,11 +970,13 @@ def owner_summary(session: Session, department: Optional[str] = None,
     fs = _open_findings(session, department)
     if due_max is not None:
         fs = [f for f in fs if f.effective_due and (f.effective_due - today).days - lead <= due_max]
-    prog = {c.vuln_key: c.status for c in session.execute(
-        select(Case).where(Case.status.in_(PROGRESS_VALUES))).scalars().all()}
+    marked = session.execute(select(Case).where(Case.status.in_(PROGRESS_VALUES))).scalars().all()
+    prog = {c.vuln_key: c.status for c in marked}
+    sent = {c.vuln_key for c in marked if rescan_sent(c.status, c.rescan_sent_at, c.status_changed_at)}
 
     agg: dict = defaultdict(lambda: {"total": 0, "original": 0, "extension": 0, "exception": 0,
-                                     "other": 0, "rescan": 0, "overdue": 0, "_depts": set()})
+                                     "other": 0, "rescan": 0, "rescan_sent": 0, "overdue": 0,
+                                     "_depts": set()})
     for f in fs:
         name = (f.owner or "").strip() or "— 未指派"
         a = agg[name]
@@ -983,6 +987,7 @@ def owner_summary(session: Session, department: Optional[str] = None,
         else: a["other"] += 1
         if _is_overdue(f, today): a["overdue"] += 1
         if prog.get("|".join(vuln_key(f))) == PROGRESS_RESCAN: a["rescan"] += 1
+        if "|".join(vuln_key(f)) in sent: a["rescan_sent"] += 1
         if f.department: a["_depts"].add(f.department)
     rows = []
     for name, a in agg.items():
@@ -1322,6 +1327,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "id": f.id, "host": display_host(f), "owner": f.owner, "department": f.department,
             "severity": f.severity, "name": f.name, "plugin_id": f.plugin_id, "sheet_key": f.sheet_key,
             "stage": f.stage, "progress": prog, "progress_state": pstate,
+            "rescan_sent": bool(c and rescan_sent(prog, c.rescan_sent_at, c.status_changed_at)),
             "confirm_by": c.confirm_by if _conf else None,
             "confirm_date": c.confirm_date.isoformat() if (_conf and c.confirm_date) else None,
             "confirm_basis": c.confirm_basis if _conf else None,
@@ -1583,6 +1589,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "apply_ext": pcount[PROGRESS_APPLY_EXT],
             "apply_exc": pcount[PROGRESS_APPLY_EXC],
             "rescan": pcount[PROGRESS_RESCAN],
+            "rescan_sent": sum(1 for f in open_ if _c(f) is not None and rescan_sent(      # 已送 N（W15）
+                _c(f).status, _c(f).rescan_sent_at, _c(f).status_changed_at)),
             "submit_ext": pcount[PROGRESS_SUBMIT_EXT],   # 標展延送審中(含已反映、尚未自動解除的)
             "submit_exc": pcount[PROGRESS_SUBMIT_EXC],
             "submitted": len(submitted),                  # 送審中（等核准）＝submitted_count
