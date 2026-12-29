@@ -54,6 +54,8 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 # 既有 DB 用 create_all 建(非 alembic)時，create_all 不會對既有表「加欄」。
 # 這裡列出後來才加的欄，啟動時缺就補(SQLite ADD COLUMN)，讓正式機免手動 ALTER。
 _ENSURE_COLUMNS = {
+    # 寄信逐封紀錄（P18）；唯一索引在 _ensure_columns 另建（ADD COLUMN 不帶索引）
+    "mail_log": [("run_id", "INTEGER"), ("item_key", "VARCHAR(400)"), ("attempted_at", "DATETIME")],
     # confirm_*：資安已確認結案的證據（2026-10-28），舊 DB 開機時自動 ADD COLUMN（皆可為空）
     "case_overlay": [("owner_override", "VARCHAR(100)"), ("track_note", "TEXT"),
                      ("target_date", "DATE"), ("department_override", "VARCHAR(200)"),
@@ -105,6 +107,8 @@ def _ensure_columns(eng: Engine) -> None:
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_row_key ON finding (row_key)")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='app_user'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_user_employee_id ON app_user (employee_id)")
+        if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='mail_log'").fetchone():
+            conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_log_run_item ON mail_log (run_id, item_key)")
 
 
 def init_db(target_engine: Engine | None = None) -> None:

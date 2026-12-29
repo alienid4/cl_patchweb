@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -219,6 +219,8 @@ class MailLog(Base):
     與 AuditLog 分開：AuditLog 記「動作」（寄送這批），MailLog 記「每一封」的結果明細。
     """
     __tablename__ = "mail_log"
+    # 同一輪寄送的同一個收件項目只有一列（P18）；run_id 空的舊紀錄與告警信不受限。索引名與 db.py、alembic 相同
+    __table_args__ = (Index("uq_mail_log_run_item", "run_id", "item_key", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     sent_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
@@ -227,9 +229,38 @@ class MailLog(Base):
     to: Mapped[str | None] = mapped_column(String(300))                   # 實際收件人
     cc: Mapped[str | None] = mapped_column(String(500))
     mode: Mapped[str] = mapped_column(String(20), default="send")         # send/fallback/skip
-    status: Mapped[str] = mapped_column(String(20), default="ok")         # ok/failed/skip
+    # 舊列：ok/partial/failed/skip。P18 逐封紀錄（run_id 有值）另有 pending/sending/uncertain/confirmed
+    status: Mapped[str] = mapped_column(String(20), default="ok")
     count: Mapped[int] = mapped_column(Integer, default=0)                # 該封涵蓋的弱點數
     error: Mapped[str | None] = mapped_column(Text)
+    run_id: Mapped[int | None] = mapped_column(Integer)                   # mail_run.id（P18）
+    item_key: Mapped[str | None] = mapped_column(String(400))             # 本輪內的收件項目
+    attempted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)    # 寄出前寫下的時間
+
+
+class MailRun(Base):
+    """一輪寄送一列（P18）。寄送狀態以本表＋mail_log 為準，轉換規則見 mailrun.py。"""
+    __tablename__ = "mail_run"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))                         # auto/reminders/weekly/test
+    week: Mapped[str | None] = mapped_column(String(10))                  # 自動寄信的 ISO 週
+    lock_key: Mapped[str | None] = mapped_column(String(20), unique=True)  # 進行中才有值
+    request_id: Mapped[str] = mapped_column(String(64), unique=True)      # 防重複送出
+    owner_token: Mapped[str | None] = mapped_column(String(64))           # 本輪寄送者
+    claim_raw: Mapped[str | None] = mapped_column(String(100))            # 本輪寫入認領列的完整值
+    heartbeat_at: Mapped[dt.datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(20))                       # sending/done/aborted/interrupted
+    error_kind: Mapped[str | None] = mapped_column(String(10))            # smtp/config
+    parent_run_id: Mapped[int | None] = mapped_column(Integer)
+    root_run_id: Mapped[int | None] = mapped_column(Integer)              # 補寄鏈起點（首輪＝自己）
+    scope_dept: Mapped[str | None] = mapped_column(String(200))           # NULL＝全部門
+    scope_params: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))   # 不含信箱
+    trigger: Mapped[str | None] = mapped_column(String(20))
+    by_user: Mapped[str | None] = mapped_column(String(100))
+    test_mode: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
 
 
 class Finding(Base):

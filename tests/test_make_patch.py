@@ -35,6 +35,10 @@ def _write(repo: Path, rel: str, data: bytes) -> None:
 @pytest.fixture()
 def mp(tmp_path, monkeypatch):
     """載入 make_patch 並把 REPO 指到一個兩個 commit 的暫存 repo。"""
+    # pre-commit 掛鉤（尤其在 git worktree）會帶 GIT_DIR／GIT_INDEX_FILE 進來，不拿掉的話
+    # 下面的 git 指令會改到正在提交的那個 repo 的索引，而不是暫存 repo
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"):
+        monkeypatch.delenv(name, raising=False)
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
