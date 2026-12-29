@@ -416,7 +416,7 @@
         global.UI.toast('本機已顯示，但未存到伺服器：請先登入（承辦／管理員）再匯入', 'error');
         showDataFile('⚠ 本機檔（未存入伺服器）：' + file.name);
       } else if (!rp.ok && global.UI && global.UI.toast) {
-        global.UI.toast('未存到伺服器（' + rp.status + '），畫面是本機檔：' + file.name, 'error');
+        var ej = await rp.json().catch(function () { return {}; }); global.UI.toast('未存到伺服器（' + (typeof ej.detail === 'string' ? ej.detail : rp.status) + '），畫面是本機檔：' + file.name, 'error');
         showDataFile('⚠ 本機檔（未存入伺服器）：' + file.name);
       }
     } catch (e) {

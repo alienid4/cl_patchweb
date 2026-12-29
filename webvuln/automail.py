@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from typing import Callable, Optional
 
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, mailer, query, security
@@ -305,6 +305,15 @@ def _push_state(db: Session, run: Optional[dict] = None, missed: Optional[dict] 
     if missed is not None:
         st["missed"] = ([missed] + st["missed"])[:30]
     appsettings.set_json(db, STATE_KEY, st)
+
+
+def _after_send(db: Session, what: str, who: str, fn: Callable, *args, **kwargs) -> None:
+    """信已經寄出後的紀錄／狀態寫入：寫不進去只記 log，不往外丟（往外丟＝畫面叫人重試 → 重複寄信）。"""
+    try:
+        fn(*args, **kwargs)
+    except OperationalError as e:
+        db.rollback()
+        log.error("寄信後的紀錄未寫入：%s username=%s（%s）", what, who, e.orig)
 
 
 # ── 本週認領（防重寄）──
@@ -892,7 +901,7 @@ def run_real(db: Session, now: dt.datetime, trigger: str, who: str,
     label = SCHED_USER if trigger == "schedule" else (who or "(未登入)")
     s = deliver(db, email_cfg, jobs, label + ("[測試模式]" if test_redirect is not None else ""), redirect=test_redirect)
     rec = _run_record(trigger, week, now, s, test_redirect is not None, who)
-    _push_state(db, run=rec)
+    _after_send(db, "寄送紀錄", who, _push_state, db, run=rec)
     return {**s, "record": rec}
 
 
@@ -1333,11 +1342,11 @@ def run_now(db: Session, now: dt.datetime, who: str, force: bool = False) -> dic
         _set_claim(db, week, "error")
         raise
     st = _outcome(res, redirect is not None)
-    _set_claim(db, week, st, now if st == "retry" else None)
+    _after_send(db, "本週狀態 %s=%s" % (week, st), who, _set_claim, db, week, st, now if st == "retry" else None)
     if st == "sent":
         _mark_formal_sent(db, now)
     if st != "retry":
-        _alert_for_run(db, cfg, week, now, res)
+        _after_send(db, "寄送告警", who, _alert_for_run, db, cfg, week, now, res)
     return res
 
 
@@ -1350,7 +1359,7 @@ def test_run(db: Session, now: dt.datetime, who: str, addresses: list[str],
     jobs = build_jobs(db, cfg, email_cfg, now.date(), departments=departments)
     s = deliver(db, email_cfg, jobs, (who or "(未登入)") + "[完整測試]", redirect=addresses)
     rec = _run_record("test_run", iso_week(now.date()), now, s, True, who)
-    _push_state(db, run=rec, set_last=False)
+    _after_send(db, "寄送紀錄", who, _push_state, db, run=rec, set_last=False)
     return {**s, "record": rec}
 
 

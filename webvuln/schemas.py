@@ -52,6 +52,7 @@ class ImportResult(BaseModel):
     row_count: int
     is_latest: bool
     report: Optional[dict] = None                # 匯入檢核報告（同存在批次上）
+    audit_pending: bool = False                  # True＝資料已匯入，但操作紀錄因資料庫忙碌沒寫進去
 
 
 class RecomputeItem(BaseModel):

@@ -12,7 +12,7 @@ import json
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
 from typing import Annotated
@@ -44,6 +44,22 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="CL_WebVuln 弱點彙總（網頁版）", version="0.1.0", lifespan=lifespan)
 # 回應壓縮：開頁快照 ~5MB 的長文字(Description/Plugin Output)壓縮後約剩兩成，下載最花時間的就是它
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+def _is_busy(exc: OperationalError) -> bool:
+    msg = str(exc.orig).lower()   # 只看 SQLite 的原始訊息：整串例外含 SQL 參數
+    return "database is locked" in msg or "busy" in msg
+
+
+@app.exception_handler(OperationalError)
+async def _db_busy(request: Request, exc: OperationalError):
+    """寫入鎖等超過 busy_timeout、端點自己沒接住 → 503 請使用者稍後再試。其他資料庫錯誤照舊往外丟。"""
+    if not _is_busy(exc):
+        raise exc
+    # 只記路由樣板與原始訊息，不記 SQL 參數（可能有帳號、IP 等個資）
+    logging.getLogger(__name__).warning("資料庫忙碌，回 503：%s %s（%s）", request.method,
+                                        getattr(request.scope.get("route"), "path", "?"), exc.orig)
+    return JSONResponse(status_code=503, content={"detail": "系統忙碌，請稍候再試"})
 
 
 @app.middleware("http")
@@ -241,6 +257,22 @@ def _one_write(db: Session):
         raise
 
 
+def _audit_after_commit(db: Session, *, swallow_all: bool = False, **entry) -> bool:
+    """主動作（寄信、commit）完成後寫操作紀錄；遇忙不能回 503（使用者重做會重複寄信／重複匯入），
+    記 log 後回 True＝紀錄未寫入。swallow_all＝原本就任何資料庫錯誤都照回結果的批次端點。"""
+    try:
+        security.log_audit(db, **entry)
+        return False
+    except OperationalError as e:
+        if not (swallow_all or _is_busy(e)):
+            raise
+        db.rollback()
+        # 稽核要查得到是誰做的 → 記帳號；不記姓名、信箱、detail，也不記 SQL 參數
+        logging.getLogger(__name__).error("操作紀錄未寫入：username=%s action=%s target=%s（%s）",
+                                          entry.get("username"), entry.get("action"), entry.get("target"), e.orig)
+        return True
+
+
 @app.get("/api/health")
 def health(db: Session = Depends(get_db)):
     """健康檢查（免登入，外部監控如 WhatsUp 輪詢）。auto_mail 只給狀態欄位，不含姓名／信箱（V2.109）：
@@ -272,7 +304,7 @@ def api_login(body: LoginIn, request: Request, response: Response, db: Session =
         config.SESSION_COOKIE, token, httponly=True, samesite="lax",
         secure=config.COOKIE_SECURE, max_age=security.session_ttl_hours(db) * 3600,
     )
-    security.log_audit(db, username=user.username, action="login", ip=_client_ip(request))
+    _audit_after_commit(db, username=user.username, action="login", ip=_client_ip(request))
     attrs = getattr(user, "_ad_attrs", None)
     if attrs is not None:   # AD 登入 → 員工名錄同步（V2.114）；失敗記 log＋計數，不擋登入
         try:
@@ -292,7 +324,7 @@ def api_logout(request: Request, response: Response, db: Session = Depends(get_d
     security.revoke_session(db, token)
     response.delete_cookie(config.SESSION_COOKIE)
     if user:
-        security.log_audit(db, username=user.username, action="logout", ip=_client_ip(request))
+        _audit_after_commit(db, username=user.username, action="logout", ip=_client_ip(request))
     return {"ok": True}
 
 
@@ -368,14 +400,16 @@ def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_d
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()   # 換了新批次 → 先算好開頁快照
     rep = batch.import_report or {}
-    security.log_audit(db, username=uname, action="import",
+    # 先取值：操作紀錄寫不進去時會 rollback，之後不靠 ORM 物件
+    result = ImportResult(batch_id=batch.id, row_count=batch.row_count, is_latest=batch.is_latest, report=rep)
+    result.audit_pending = _audit_after_commit(db, username=uname, action="import",
                        target=f"batch:{batch.id}",
                        detail=f"{payload.source_file or ''} {batch.row_count}筆"
                               + (f"；舊檔覆蓋已確認（{older['new_date']} < {older['latest_date']}）" if older else "")
                               + (f"；工作表不見已確認（{'、'.join(m['sheet'] for m in missing)}）" if missing else "")
                               + (f"；檢核 {rep.get('counts')}" if rep.get("counts") else ""),
                        ip=_client_ip(request))
-    return ImportResult(batch_id=batch.id, row_count=batch.row_count, is_latest=batch.is_latest, report=rep)
+    return result
 
 
 def require_super_read(user: User | None = Depends(current_user), db: Session = Depends(get_db)):
@@ -584,7 +618,7 @@ def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_
         kept = "（刪批前的備份 %s 已留著）" % Path(backup).name if backup else ""
         raise HTTPException(status_code=503, detail="資料庫忙碌，請稍後再試；這次沒有刪除任何資料" + kept)
     r["db_backup"] = backup
-    security.log_audit(db, username=uname, action="delete_batch", target=f"batch:{batch_id}",
+    r["audit_pending"] = _audit_after_commit(db, username=uname, action="delete_batch", target=f"batch:{batch_id}",
                        detail=f"{r.get('source_file') or ''} {r.get('rows')}筆；備份 {backup}", ip=_client_ip(request))
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()
@@ -665,7 +699,7 @@ def api_cases_restore(body: CaseRestoreIn, request: Request, db: Session = Depen
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if rep["applied"]:
-        security.log_audit(db, username=getattr(user, "username", None), action="case_restore", target="case",
+        _audit_after_commit(db, username=getattr(user, "username", None), action="case_restore", target="case",
                            detail=f"new={rep['new']} overwritten={rep['overwritten']} skipped={rep['skipped_conflict']} "
                                   f"unmatched={rep['unmatched']} backup={rep['db_backup']}", ip=_client_ip(request))
         db.commit()
@@ -677,7 +711,7 @@ def api_purge_orphans(request: Request, db: Session = Depends(get_db),
                       user: User = Depends(require_super)):
     """清除『已消失』(orphan) 案件：來源已無此弱點的舊案件紀錄。需寫入權限，留稽核。"""
     n = cases.purge_orphans(db)
-    security.log_audit(db, username=user.username, action="purge_orphans",
+    _audit_after_commit(db, username=user.username, action="purge_orphans",
                        target="case", detail=f"deleted={n}", ip=_client_ip(request))
     return {"deleted": n}
 
@@ -989,12 +1023,9 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         detail += " partial=%d" % stopped
         message = ("部分套用：已寫入 %d 筆（批次號 %d，可到「批次修改紀錄」整批復原），其餘 %d 筆沒有寫入" % (changed, rec_no, stopped)
                    if rec_no is not None else "資料庫忙碌，%d 筆沒有寫入，請稍後再試" % stopped)
-    try:   # 總稽核寫不進去也要把結果（寫了幾筆、批次號）回給使用者
-        security.log_audit(db, username=uname, action="bulk_overlay", target=f"count:{applied}",
-                           detail=detail, ip=_client_ip(request))
-    except OperationalError:
-        db.rollback()
-        logging.getLogger(__name__).exception("批次總稽核寫入失敗：%s", detail)
+    # 總稽核寫不進去也要把結果（寫了幾筆、批次號）回給使用者
+    _audit_after_commit(db, swallow_all=True, username=uname, action="bulk_overlay", target=f"count:{applied}",
+                        detail=detail, ip=_client_ip(request))
     return {"requested": len(body.ids), "unique": plan["unique"], "changed": changed, "unchanged": unchanged,
             "applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids), "owner_link": link,
             "hosts": len(hosts), "batch_no": rec_no, "partial": bool(stopped), "message": message}
@@ -1156,15 +1187,11 @@ def api_transfer(body: TransferIn, request: Request, db: Session = Depends(get_d
     r["notice"] = transfers.EXCEL_NOTICE
     r["no_mail_notice"] = transfers.no_mail_notice(db, target)
     if r["transfer_no"] is not None:
-        try:
-            security.log_audit(db, username=getattr(user, "username", None), action="transfer_bulk",
-                               target="transfer:%d" % r["transfer_no"], ip=_client_ip(request),
-                               detail="轉單第 %d 號：%d 筆 → %s" % (
-                                   r["transfer_no"], r["changed"],
-                                   transfers.who(target["department"], target["owner"])))
-        except OperationalError:
-            db.rollback()
-            logging.getLogger(__name__).exception("轉單總稽核寫入失敗")
+        _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="transfer_bulk",
+                            target="transfer:%d" % r["transfer_no"], ip=_client_ip(request),
+                            detail="轉單第 %d 號：%d 筆 → %s" % (
+                                r["transfer_no"], r["changed"],
+                                transfers.who(target["department"], target["owner"])))
     return r
 
 
@@ -1313,11 +1340,9 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
         detail += " partial=%d" % stopped
         message = ("部分套用：已掛上 %d 筆（批次號 %d，可到「批次修改紀錄」整批復原），其餘 %d 筆沒有掛上" % (applied, rec_no, stopped)
                    if rec_no is not None else "資料庫忙碌，%d 筆沒有掛上，請稍後再試" % stopped)
-    try:   # 只寫一次；寫不進去也要把結果回給使用者
-        security.log_audit(db, username=uname, action="attach_bulk", target=f"count:{applied}", detail=detail, ip=ip)
-    except OperationalError:
-        db.rollback()
-        logging.getLogger(__name__).exception("批次上傳總稽核寫入失敗：%s", detail)
+    # 只寫一次；寫不進去也要把結果回給使用者
+    _audit_after_commit(db, swallow_all=True, username=uname, action="attach_bulk", target=f"count:{applied}",
+                        detail=detail, ip=ip)
     return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(id_list),
             "batch_no": rec_no, "partial": bool(stopped), "message": message}
 
@@ -1425,7 +1450,7 @@ def api_set_ad_settings(body: dict, request: Request, db: Session = Depends(get_
     if isinstance(body, dict) and "presets" in body:
         appsettings.set_ldap_presets(db, body.get("presets") or [])   # 站點 IP 存 DB
     cfg = appsettings.set_ad_config(db, body or {})
-    security.log_audit(db, username=getattr(user, "username", None), action="ad_settings",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="ad_settings",
                        detail="enabled=%s servers=%s" % (cfg.get("enabled"), cfg.get("servers")),
                        ip=_client_ip(request))
     return cfg
@@ -1504,7 +1529,7 @@ def api_set_user_role(user_id: int, body: UserRoleIn, request: Request,
     if body.note is not None:
         u.note = body.note.strip() or None
     db.commit()
-    security.log_audit(db, username=getattr(user, "username", None), action="set_user_role",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="set_user_role",
                        target=f"user:{u.username}", detail=f"role={u.role} dept={u.department} email={'Y' if u.email else 'N'}",
                        ip=_client_ip(request))
     return {"id": u.id, "username": u.username, "role": config.canon_role(u.role),
@@ -1523,7 +1548,7 @@ def api_lock_user_dept(user_id: int, request: Request, db: Session = Depends(get
     before = u.department_source
     u.department_source = deptmap.SRC_MANUAL
     db.commit()
-    security.log_audit(db, username=getattr(user, "username", None), action="dept_lock", target=f"user:{u.username}",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="dept_lock", target=f"user:{u.username}",
                        detail="dept=%s source: %s → manual" % (u.department, before or "（空）"), ip=_client_ip(request))
     return {"id": u.id, "department": u.department, "department_source": u.department_source}
 
@@ -1538,7 +1563,7 @@ def api_get_email_settings(db: Session = Depends(get_db), user: User = Depends(r
 def api_set_email_settings(body: dict, request: Request, db: Session = Depends(get_db),
                            user: User = Depends(require_super)):
     cfg = appsettings.set_email_config(db, body or {})
-    security.log_audit(db, username=getattr(user, "username", None), action="email_settings",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="email_settings",
                        detail="enabled=%s host=%s" % (cfg.get("enabled"), cfg.get("smtp_host")),
                        ip=_client_ip(request))
     return cfg
@@ -1604,7 +1629,7 @@ def api_send_reminders(body: SendRemindersIn, request: Request, db: Session = De
         summary = mailer.send_plan(db, cfg, user, selected_owners=body.owners, department=dept)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="send_reminders",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="send_reminders",
                        detail="sent=%d fallback=%d skipped=%d failed=%d dept=%s" % (
                            summary["sent"], summary["fallback"], summary["skipped"],
                            summary["failed"], dept or "全部"),
@@ -1762,7 +1787,7 @@ def api_set_general_settings(body: dict, request: Request, db: Session = Depends
         cfg = appsettings.set_general_config(db, body or {})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="general_settings",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="general_settings",
                        detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s directory_stale_days=%s domains=%s" % (
                            cfg.get("session_ttl_hours"), cfg.get("submit_stale_days"), cfg.get("confirm_stale_days"),
                            cfg.get("directory_stale_days"), cfg.get("allowed_email_domains")),
@@ -1799,7 +1824,7 @@ def api_fetch_ad_mails(body: FetchMailsIn, request: Request, db: Session = Depen
             u.email = mail
             updated += 1
     db.commit()
-    security.log_audit(db, username=getattr(user, "username", None), action="fetch_ad_mails",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="fetch_ad_mails",
                        detail="names=%d found=%d updated=%d created=%d" % (
                            len(names), len(found), updated, created), ip=_client_ip(request))
     return {"ok": True, "names": len(names), "found": len(found),
@@ -1877,7 +1902,7 @@ async def api_ad_import(request: Request, db: Session = Depends(get_db), user: U
             raise HTTPException(status_code=409, detail="預覽之後名單或帳號資料有變動，請重新預覽再套用")
         raise HTTPException(status_code=400, detail=str(e))
     if body.apply:
-        security.log_audit(db, username=who, action="ad_import", detail=adimport.summary_text(rep), ip=_client_ip(request))
+        _audit_after_commit(db, username=who, action="ad_import", detail=adimport.summary_text(rep), ip=_client_ip(request))
     return rep
 
 
@@ -1905,7 +1930,7 @@ def api_ad_import_confirm(body: AdPickIn, request: Request, db: Session = Depend
         res = adimport.confirm_pick(db, body.name, body.employee_id, body.batch_id, who)
     except adimport.ImportError_ as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=who, action="ad_import_pick", target="owner:%s" % body.name[:80],
+    _audit_after_commit(db, username=who, action="ad_import_pick", target="owner:%s" % body.name[:80],
                        detail="employee_id=%s batch=%s %s" % (body.employee_id, body.batch_id, res["action"]),
                        ip=_client_ip(request))
     return res
@@ -2046,7 +2071,7 @@ def api_set_my_weekly(body: MyWeeklyIn, request: Request, db: Session = Depends(
         raise HTTPException(status_code=404, detail="帳號不存在")
     u.weekly_report = bool(body.enabled)
     db.commit()
-    security.log_audit(db, username=u.username, action="set_my_weekly",
+    _audit_after_commit(db, username=u.username, action="set_my_weekly",
                        detail="weekly=%s" % u.weekly_report, ip=_client_ip(request))
     return {"weekly_report": bool(u.weekly_report)}
 
@@ -2062,7 +2087,7 @@ def api_send_weekly(request: Request, only: str | None = None, db: Session = Dep
         summary = mailer.send_weekly(db, cfg, only_usernames=names)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="send_weekly",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="send_weekly",
                        detail="sent=%d skipped=%d failed=%d" % (
                            summary["sent"], summary["skipped"], summary["failed"]),
                        ip=_client_ip(request))
@@ -2144,7 +2169,7 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
         cfg = automail.save_settings(db, body or {})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_settings",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_settings",
                        detail="enabled=%s weekday=%d %s～%s 催辦%d天 升級%d天 告警收件人%d 測試模式=%s 部門=%s" % (
                            cfg["enabled"], cfg["weekday"], cfg["time"], cfg["catchup_until"],
                            cfg["dunning_days"], cfg["escalate_days"], len(cfg["alert_recipients"]), cfg["test_mode"],
@@ -2171,7 +2196,7 @@ def api_auto_mail_escalate(body: AutoMailEscalateIn, request: Request, db: Sessi
         raise HTTPException(status_code=400, detail="請確認後再變更（confirm）")
     before = automail.get_settings(db).get("escalate_enabled")
     automail.set_escalate_enabled(db, body.enabled)
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_escalate",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_escalate",
                        detail="啟用主管副本：%s → %s" % ("開" if before else "關", "開" if body.enabled else "關"),
                        ip=_client_ip(request))
     return _auto_mail_view(db, user)
@@ -2216,7 +2241,7 @@ def api_auto_mail_test(body: AutoMailTestIn, request: Request, db: Session = Dep
     if dept not in query.departments(db):
         raise HTTPException(status_code=400, detail="請選擇部門")
     s = automail.sample_test(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs, dept)
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_test",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_test",
                        detail="dept=%s to=%s sent=%d failed=%d %s" % (dept, ",".join(addrs), s["sent"], s["failed"],
                                                                      s.get("error") or ""),
                        ip=_client_ip(request))
@@ -2230,7 +2255,7 @@ def api_auto_mail_test_run(body: AutoMailTestIn, request: Request, db: Session =
     addrs = _test_addresses(body, user)
     s = automail.test_run(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs,
                           departments=body.departments)
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_test_run",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_test_run",
                        detail="to=%s sent=%d failed=%d skipped=%d %s" % (
                            ",".join(addrs), s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
                        ip=_client_ip(request))
@@ -2252,7 +2277,7 @@ def api_auto_mail_run_now(body: AutoMailRunIn, request: Request, db: Session = D
         s = automail.run_now(db, dt.datetime.now(), getattr(user, "username", None) or "", force=body.force)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_run_now",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_run_now",
                        detail="%sforce=%s sent=%d failed=%d skipped=%d %s" % (
                            "[測試模式] " if s["record"]["test_mode"] else "", body.force,
                            s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
@@ -2272,7 +2297,7 @@ def api_auto_mail_pause(body: AutoMailPauseIn, request: Request, db: Session = D
         automail.save_settings(db, {"paused_week": wk})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="auto_mail_pause",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_pause",
                        detail="paused_week=%s" % (wk or "（取消）"), ip=_client_ip(request))
     return _auto_mail_view(db, user)
 
@@ -2315,7 +2340,7 @@ def api_create_local_user(body: LocalUserIn, request: Request, db: Session = Dep
     if body.note is not None:
         u.note = body.note.strip() or None
     db.commit()
-    security.log_audit(db, username=getattr(user, "username", None), action="local_user",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="local_user",
                        target=f"user:{uname}", detail=f"{'create' if created else 'update'} role={role}",
                        ip=_client_ip(request))
     return {"id": u.id, "username": u.username, "role": config.canon_role(u.role),
@@ -2347,7 +2372,7 @@ def api_seed_test_users(body: SeedTestIn, request: Request, db: Session = Depend
         out.append({"username": uname, "status": "created"})
     if created:
         db.commit()
-        security.log_audit(db, username=getattr(user, "username", None), action="seed_test_users",
+        _audit_after_commit(db, username=getattr(user, "username", None), action="seed_test_users",
                            detail="created=%d" % created, ip=_client_ip(request))
     return {"created": created, "accounts": out}
 
@@ -2371,7 +2396,7 @@ def api_delete_user(user_id: int, request: Request, db: Session = Depends(get_db
     uname = u.username
     db.delete(u)   # UserSession 以 FK ondelete=CASCADE 連帶清除
     db.commit()
-    security.log_audit(db, username=getattr(user, "username", None), action="delete_user",
+    _audit_after_commit(db, username=getattr(user, "username", None), action="delete_user",
                        target=f"user:{uname}", ip=_client_ip(request))
     return {"deleted": True, "username": uname}
 
