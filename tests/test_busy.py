@@ -152,8 +152,6 @@ MAIL_CALLS = {   # 端點：(參數, 應寄出幾封)
     "send-reminders": ({"json": {"owners": ["喬峰"]}}, 1),
     "send-weekly": ({}, 1),
     "auto-mail/test": ({"json": {"to": "me@corp.test", "department": test_auto_mail.DEPT}}, 2),
-    "auto-mail/test-run": ({"json": {"to": "me@corp.test"}}, 3),
-    "auto-mail/run-now": ({"json": {"confirm": True}}, 3),
 }
 
 
@@ -173,15 +171,15 @@ def test_mail_sent_then_audit_busy_still_succeeds(client, engine, session, monke
     finally:
         for h in holders:
             _release(h)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200 and r.json()["record_pending"] is True, r.text
     assert holders and len(sent) == mails
     action = what.replace("auto-mail/", "auto_mail_").replace("-", "_")
     assert _logged_missing_audit(caplog, action), caplog.text
 
 
-@pytest.mark.parametrize("what", ["send-reminders", "auto-mail/test-run", "auto-mail/run-now"])
+@pytest.mark.parametrize("what", ["send-reminders"])   # run-now／test-run 寄完後的狀態寫入遇忙＝P18
 def test_busy_from_the_moment_first_mail_goes_out(client, engine, session, monkeypatch, caplog, what):
-    """寄第一封時別人就拿走寫入鎖：寄信紀錄、本週狀態、操作紀錄全寫不進去，仍要回 200、每封只寄一次。"""
+    """寄第一封時別人就拿走寫入鎖：寄信紀錄、操作紀錄全寫不進去，仍要回 200、每封只寄一次。"""
     _prepare_mail(session, what)
     holders = []
     sent = _smtp(monkeypatch, on_send=lambda: holders.append(_hold_lock(engine)))

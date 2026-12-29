@@ -555,8 +555,13 @@
   function canWrite() { return !!(me.open_write || me.authenticated); }
   function isSuper() { return !!me.is_super; }   // AD/權限設定、SMTP、資料管理只給 Super Admin
   function isAdminRole() { return !!(me.is_super || me.role === 'dept_admin'); }   // super 或 部門窗口(可發送報告)
-  // 信已寄出但紀錄沒寫進去（資料庫忙碌）：明講別重寄
-  function warnRecordPending(j) { if (j && j.record_pending) UI.toast('信已寄出，紀錄稍後補寫，請勿重寄', 'error'); }
+  // 信已寄出但操作紀錄沒寫進去（資料庫忙碌）：結果區常駐提醒別重寄；一封都沒寄出就不講這句
+  function warnRecordPending(j, box) {
+    if (!j || !j.record_pending || !((j.sent || 0) + (j.fallback || 0) > 0)) return;
+    var msg = '信已寄出，但操作紀錄沒有寫入，請勿重寄';
+    if (box) box.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700', text: msg }));
+    UI.toast(msg, 'error');
+  }
   async function jget(u) { var r = await fetch(u, { cache: 'no-store' });   // 資料一律現抓，不吃瀏覽器快取（2026-10-12 匯入後看到舊數字）
     if (!r.ok) throw new Error(u + ' ' + r.status); return r.json(); }
   // 讀「左側目前選的部門」（沿用原本 #my-dept-select），承辦管線各面板都要吃它
@@ -3901,7 +3906,7 @@
           result.appendChild(U.el('div', { class: 'empty-hint', style: 'margin:2px 0;color:' + (d.error ? '#c0392b' : '#445'), text: txt }));
         });
         UI.toast(j.failed > 0 ? ('有 ' + j.failed + ' 封失敗') : ('已寄出 ' + j.sent + ' 封'), j.failed > 0 ? 'error' : 'success');
-        warnRecordPending(j);
+        warnRecordPending(j, result);
         sendBtn.textContent = '已寄出';
       } catch (e) { UI.toast('寄送時發生錯誤', 'error'); sendBtn.disabled = false; sendBtn.textContent = '確認寄出'; }
       finally { sending = false; }
@@ -4279,13 +4284,13 @@
       bSample.addEventListener('click', function () {
         askAddr('先寄一份給我（測試）', 'dept', async function (list, dept) {
           var j = await amSend('POST', '/api/auto-mail/test', { to: list, department: dept });
-          showResult(j, '範例測試（' + dept + '）'); UI.toast('已寄出測試信 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j);
+          showResult(j, '範例測試（' + dept + '）'); UI.toast('已寄出測試信 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
         });
       });
       bFull.addEventListener('click', function () {
         askAddr('完整測試寄送', '會把正式的 ' + (tt.mails || 0) + ' 封全部改寄到這些信箱（主旨加 [測試]、開頭註明正式收件人與 CC）。不會佔用本週，週一正式寄送照常。', async function (list) {
           var j = await amSend('POST', '/api/auto-mail/test-run', { to: list });
-          showResult(j, '完整測試寄送'); UI.toast('測試寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j);
+          showResult(j, '完整測試寄送'); UI.toast('測試寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
         });
       });
       bNow.addEventListener('click', async function () {
@@ -4301,7 +4306,7 @@
             if (e.status !== 409 || !confirm(e.message + '\n\n確定要「強制」再寄一次？')) throw e;
             j = await amSend('POST', '/api/auto-mail/run-now', { confirm: true, force: true });
           }
-          showResult(j, '立即寄出'); UI.toast('寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j);
+          showResult(j, '立即寄出'); UI.toast('寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
           data = await jget('/api/auto-mail'); refreshBanner();   // 本週狀態／下次寄送跟著更新
         } catch (e) { UI.toast(e.message, 'error'); }
         finally { bNow.disabled = false; bNow.textContent = '立即寄出一次'; }
@@ -4450,7 +4455,7 @@
         var j = await r.json();
         if (!r.ok) { runOut.textContent = '⚠️ ' + (j.detail || '失敗'); runOut.style.color = '#c0392b'; return; }
         runOut.textContent = '✅ 寄出 ' + j.sent + '　略過 ' + j.skipped + '　失敗 ' + j.failed; runOut.style.color = '#1a7f4b';
-        warnRecordPending(j);
+        warnRecordPending(j, runOut);
       } catch (e) { runOut.textContent = '試跑失敗'; runOut.style.color = '#c0392b'; }
     });
     box.appendChild(U.el('div', { style: 'display:flex;align-items:center' }, [runBtn, runOut]));

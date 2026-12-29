@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -21,13 +20,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import rowkey
-from .db import best_effort
 from .dbbackup import backup_sqlite
 from .logic import CLOSE_OPEN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
-
-_log = logging.getLogger(__name__)
 
 FORMAT = "webvuln-case-backup"
 # confirm_*：資安已確認結案的證據（2026-10-28），跟處理進度一起搬；衝突規則同其他欄
@@ -175,14 +171,13 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
             setattr(c, f, v if f != "status" else (v or ""))
         # 沿用來源機的推進時間（可疑聲稱判定要比對它跟匯入時間）；沒有才用現在
         c.status_changed_at = datetime.fromisoformat(sca) if sca else now
-    session.commit()
     # 改過的負責人／部門要同時套到目前這批弱點資料，畫面與統計才會照新的算
     # （2026-10-05 漏了這步：還原後 221 的資訊架構部仍算進已改到別部門的 6 筆）
+    # 兩者同一交易（P17）：中途遇忙整筆退回，不會「案件改了、弱點資料沒改」
     if b:
         from . import cases as _cases
-        def _overrides():
-            rep["overrides_applied"] = _cases.apply_owner_overrides(session, b)
-
-        rep["record_pending"] = not best_effort(session, _log, "還原後套用負責人／部門", _overrides)
+        session.flush()   # autoflush 關著：先寫出案件，下面的查詢才看得到
+        rep["overrides_applied"] = _cases.apply_owner_overrides(session, b, commit=False)
+    session.commit()
     rep["applied"] = True
     return rep

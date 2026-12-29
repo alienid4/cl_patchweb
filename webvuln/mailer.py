@@ -256,7 +256,6 @@ def send_plan(db: Session, cfg: dict, sender, selected_owners: Optional[list] = 
             db.commit()
         except Exception as e:  # noqa: BLE001 - 紀錄失敗不影響寄信結果
             db.rollback()
-            summary["record_pending"] = True
             logging.getLogger(__name__).error("逐封發信紀錄未寫入：%s", safe_error(e))
 
     try:
@@ -542,7 +541,6 @@ def send_weekly(db: Session, cfg: dict, today: Optional[dt.date] = None,
             db.commit()
         except Exception as e:  # noqa: BLE001
             db.rollback()
-            summary["record_pending"] = True
             logging.getLogger(__name__).error("逐封發信紀錄未寫入：%s", safe_error(e))
 
     try:

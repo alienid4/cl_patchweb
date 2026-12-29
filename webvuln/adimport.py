@@ -24,7 +24,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import logging
 import re
 from typing import Any, Optional
 
@@ -32,12 +31,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, deptmap, mailer, names
-from .db import best_effort
 from .logic import CLOSE_DONE
 from .models import Finding, User
 from .query import latest_batch
-
-_log = logging.getLogger(__name__)
 
 HIST_KEY = "ad_import_history"
 KEEP = 10
@@ -536,9 +532,8 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     hist = appsettings.get_json(db, HIST_KEY, []) or []
     rep["batch_id"] = (hist[-1].get("batch_id", 0) if hist else 0) + 1
     rep.pop("token", None)
+    appsettings.set_json(db, HIST_KEY, (hist + [rep])[-KEEP:], commit=False)   # 跟名單同一交易：同成敗
     db.commit()
-    saved = best_effort(db, _log, "AD 名單匯入紀錄", appsettings.set_json, db, HIST_KEY, (hist + [rep])[-KEEP:])
-    rep["record_pending"] = not saved
     return rep
 
 
@@ -587,7 +582,6 @@ def confirm_pick(db: Session, name: str, employee_id: str, batch_id: Optional[in
     for x in us:   # 已人工指定：同名其他帳號的衝突標記解除（寄信只認指定的這筆）
         if x is not u:
             x.ad_conflict = None
-    db.commit()
     rep[lst] = [a for a in rep[lst] if a is not ent]
     row = _row(key, cand, action, "人工指定（%s）" % (who or ""))
     rep["matched"].append(row)
@@ -595,9 +589,9 @@ def confirm_pick(db: Session, name: str, employee_id: str, batch_id: Optional[in
                                            "manager_email": row["manager_email"], "status": row["manager_status"]})
     rep.setdefault("confirmations", []).append({"name": key, "employee_id": emp, "by": who or "", "at": now.isoformat(timespec="seconds")})
     hist[-1] = rep
-    uname = u.username
-    saved = best_effort(db, _log, "AD 指定員編的匯入紀錄", appsettings.set_json, db, HIST_KEY, hist)
-    return {"report": rep, "user": uname, "action": action, "record_pending": not saved}
+    appsettings.set_json(db, HIST_KEY, hist, commit=False)   # 指定結果與匯入歷史同一交易
+    db.commit()
+    return {"report": rep, "user": u.username, "action": action}
 
 
 def summary_text(rep: dict) -> str:

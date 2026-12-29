@@ -23,7 +23,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
-from .db import SessionLocal, best_effort, init_db, safe_error
+from .db import SessionLocal, init_db, safe_error
 from .db import is_busy as _is_busy
 from .dbbackup import backup_sqlite
 from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, Transfer, User, UserSession
@@ -1640,7 +1640,7 @@ def api_send_reminders(body: SendRemindersIn, request: Request, db: Session = De
                            summary["sent"], summary["fallback"], summary["skipped"],
                            summary["failed"], dept or "全部"),
                        ip=_client_ip(request))
-    summary["record_pending"] = bool(missed or summary.get("record_pending"))
+    summary["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return summary
 
 
@@ -2098,7 +2098,7 @@ def api_send_weekly(request: Request, only: str | None = None, db: Session = Dep
                        detail="sent=%d skipped=%d failed=%d" % (
                            summary["sent"], summary["skipped"], summary["failed"]),
                        ip=_client_ip(request))
-    summary["record_pending"] = bool(missed or summary.get("record_pending"))
+    summary["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return summary
 
 
@@ -2253,7 +2253,7 @@ def api_auto_mail_test(body: AutoMailTestIn, request: Request, db: Session = Dep
                        detail="dept=%s to=%s sent=%d failed=%d %s" % (dept, ",".join(addrs), s["sent"], s["failed"],
                                                                      s.get("error") or ""),
                        ip=_client_ip(request))
-    s["record_pending"] = bool(missed or s.get("record_pending"))
+    s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
 
 
@@ -2268,7 +2268,7 @@ def api_auto_mail_test_run(body: AutoMailTestIn, request: Request, db: Session =
                        detail="to=%s sent=%d failed=%d skipped=%d %s" % (
                            ",".join(addrs), s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
                        ip=_client_ip(request))
-    s["record_pending"] = bool(missed or s.get("record_pending"))
+    s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
 
 
@@ -2292,7 +2292,7 @@ def api_auto_mail_run_now(body: AutoMailRunIn, request: Request, db: Session = D
                            "[測試模式] " if s["record"]["test_mode"] else "", body.force,
                            s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
                        ip=_client_ip(request))
-    s["record_pending"] = bool(missed or s.get("record_pending"))
+    s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
 
 

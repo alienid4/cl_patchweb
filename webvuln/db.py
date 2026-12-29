@@ -28,17 +28,6 @@ def safe_error(e: BaseException) -> str:
     return "%s: %s" % (type(e).__name__, str(e)[:200])
 
 
-def best_effort(db: Session, log, what: str, fn, *args, **kwargs) -> bool:
-    """主動作（寄信、commit）已完成後的附帶寫入：失敗只記 log、回 False，不讓它變成主動作失敗。"""
-    try:
-        fn(*args, **kwargs)
-        return True
-    except Exception as e:  # noqa: BLE001
-        db.rollback()
-        log.error("%s未寫入（%s）：%s", what, "資料庫忙碌" if is_busy(e) else "其他錯誤", safe_error(e))
-        return False
-
-
 def _make_engine(url: str) -> Engine:
     is_sqlite = url.startswith("sqlite")
     eng = create_engine(
