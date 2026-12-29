@@ -7,6 +7,9 @@
   // 「IP 起 - 迄」中間的各種橫線／波浪號（含全形、前後空白）統一成半形 -
   var JOIN = new RegExp('(' + IP + ')[ \\t\\u3000]*[-~～〜－–—−﹣‐‑][ \\t\\u3000]*(?=\\d)', 'g');
   var SPLIT = /[\s,;，；、]+/;
+  var STARTS_IP = new RegExp('^' + IP);
+  var IP_PORT = new RegExp('^' + IP + ':\\d+$');
+  var SCRAP = /^[.\-~～〜－–—−\/:]*\d[\d.\-~～〜－–—−\/:]*$/;   // 只剩數字與標點的殘段
 
   function halfWidth(s) {
     return String(s || '').replace(/[０-９．]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); });
@@ -21,6 +24,7 @@
   function parse(text) {
     var toks = uniq(halfWidth(text).replace(JOIN, '$1-').split(SPLIT).filter(Boolean));
     var ips = [], words = [], errors = [];
+    var hasIp = toks.some(function (t) { return STARTS_IP.test(t); });
     toks.forEach(function (t) {
       var m = RANGE.exec(t);
       if (m) {
@@ -35,11 +39,16 @@
         }
       } else if (IP_ONLY.test(t)) {
         if (octetsOk(t)) ips.push(t); else errors.push(t + '（數字超過 255）');
-      } else if (STARTS_RANGE.test(t)) {
-        errors.push(t + '（區間寫法看不懂）');
+      } else if (STARTS_RANGE.test(t) || (STARTS_IP.test(t) && !IP_PORT.test(t))) {
+        errors.push(t + '（IP 或區間寫法看不懂）');
+      } else if (hasIp && SCRAP.test(t) && !IP_PORT.test(t)) {
+        errors.push(t + '（像 IP 的殘段，請寫完整 IP 或區間；弱點編號請填右邊欄位）');
       } else words.push(t.toLowerCase());
     });
-    return { ips: uniq(ips), words: uniq(words), errors: errors, count: toks.length };
+    ips = uniq(ips);
+    var want = {};   // 查表只建一次；逐列比對時不要重建
+    ips.forEach(function (ip) { want['#' + ip] = 1; });
+    return { ips: ips, want: want, words: uniq(words), errors: errors, count: toks.length };
   }
 
   function parsePlugins(text) { return uniq(halfWidth(text).split(SPLIT).filter(Boolean)); }
@@ -52,9 +61,7 @@
     var out = { ok: false, ips: [], words: [] };
     if (plugins.length && plugins.indexOf(String(row.plugin_id == null ? '' : row.plugin_id).trim()) < 0) return out;
     if (!q.count) { out.ok = true; return out; }
-    var want = {};
-    q.ips.forEach(function (ip) { want['#' + ip] = 1; });
-    out.ips = hostIps(row.host).filter(function (ip) { return want['#' + ip]; });
+    out.ips = hostIps(row.host).filter(function (ip) { return q.want['#' + ip]; });
     out.words = q.words.filter(function (w) { return String(hay || '').indexOf(w) >= 0; });
     out.ok = !!(out.ips.length || out.words.length);
     return out;

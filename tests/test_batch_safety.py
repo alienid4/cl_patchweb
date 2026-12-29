@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
-from webvuln import batchedit, config, security
+from webvuln import batchedit, config, query, security
 from webvuln.models import Attachment, AuditLog, BatchEdit, Case, Finding
 
 _JS = Path(__file__).resolve().parents[1] / "frontend" / "js" / "iprange.js"
@@ -396,3 +396,194 @@ def test_22_hosts_case(client):
     print("\n22 台案例：展開 %d 台、命中 %d 筆、預檢 %d 台、套用 %d 筆／%d 台、其他 %d 筆不變" % (
         len(p["ips"]), len(picked), pv["hosts"], j["changed"], j["hosts"], len(before)))
     assert others() == before
+
+
+# ── 獨立檢查第 1 輪（W24-修1）──
+def _xrow(ip, owner="王大明", dept="甲部", plugin="p1"):
+    """帶原始欄位的列（真實前端一定帶 raw 與欄序）。"""
+    return _row(ip, plugin, owner or None, dept, raw={"部門": dept, "負責人": owner, "Host": ip})
+
+
+def _ximport(client, rows):
+    r = client.post("/api/import", json={"findings": rows, "sheet_columns": {"s": ["部門", "負責人", "Host"]}})
+    assert r.status_code == 200, r.text
+
+
+# M1：Excel 後來改成跟批次同值，復原要回「最新 Excel 寫的值」，不是舊的
+@pytest.mark.parametrize("start", ["王大明", ""])
+def test_excel_caught_up_then_undo(client, engine, start):
+    _ximport(client, [_xrow("h1", start)])
+    no = _bulk(client, _ids(client), set_owner=True, owner="李小華", set_department=True, department="丙部")["batch_no"]
+    _ximport(client, [_xrow("h1", "李小華", "丙部")])          # 資安 Excel 已改成一樣
+    assert _undo(client, no)["reverted"] == 1
+    f = _find(client)[0]
+    assert (f["owner"], f["department"]) == ("李小華", "丙部")
+    c = _case(engine, "h1")
+    assert c["owner_override"] is None and c["owner_excel"] == "李小華" and c["department"] == "丙部"
+    _ximport(client, [_xrow("h1", "李小華", "丙部")])
+    assert _find(client)[0]["owner"] == "李小華"
+
+
+def test_excel_person_table8_and_unknown(session):
+    f = Finding(batch_id=1, sheet_key="t8", raw={"負責單位": "甲部－王大明 (EDR)"})
+    assert batchedit.excel_person(session, f) == {"department": "甲部", "owner": "王大明"}
+    f = Finding(batch_id=1, sheet_key="t", raw={"部門": "甲部", "負責人": "(未指定)"})
+    assert batchedit.excel_person(session, f) == {"department": "甲部", "owner": None}
+    assert batchedit.excel_person(session, Finding(batch_id=1, sheet_key="t", raw={"Host": "h"})) is None
+    assert batchedit.excel_person(session, Finding(batch_id=1, sheet_key="t", raw=None)) is None
+
+
+# M2：預檢後資料變動，一筆都不能套
+def test_preview_then_moved_out_of_scope(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("h2")])
+    ids = _ids(client)
+    with _db(engine) as s:
+        security.create_user(s, "w", "pw12345", role="dept_admin", display_name="窗口甲", department="甲部")
+    _users(engine)
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    body = {"set_progress": True, "progress": "處理中"}
+    _login(client, "w")
+    expect = _preview(client, ids, **body)["expect"]
+    _login(client, "boss")
+    assert client.post("/api/findings/%d/overlay" % ids[1],
+                       json={"set_department": True, "department": "乙部"}).status_code == 200
+    _login(client, "w")
+    r = client.post("/api/findings/bulk-overlay", json=dict(body, ids=ids, expect=expect))
+    assert r.status_code == 409 and "h2" in r.json()["detail"]
+    assert all(not f["progress"] for f in _find(client))
+
+
+def test_preview_then_reimport_removes(client):
+    _import(client, [_row("h1"), _row("h2")])
+    ids, body = _ids(client), {"set_progress": True, "progress": "處理中"}
+    expect = _preview(client, ids, **body)["expect"]
+    _import(client, [_row("h1")])
+    r = client.post("/api/findings/bulk-overlay", json=dict(body, ids=ids, expect=expect))
+    assert r.status_code == 409 and "h2" in r.json()["detail"]
+    assert all(not f["progress"] for f in _find(client))
+
+
+def test_changed_during_apply_is_not_written(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("h2"), _row("h3")])
+    ids, body = _ids(client), {"set_progress": True, "progress": "處理中"}
+    expect = _preview(client, ids, **body)["expect"]
+    real, done = security.log_audit, []
+
+    def audit_then_other_user_edits(db, **kw):
+        real(db, **kw)
+        if not done:                      # 第一筆剛寫完，別人改了第二筆
+            done.append(1)
+            with _db(engine) as s:
+                s.query(Case).filter(Case.host == "h2").one().track_note = "別人改的"
+                s.commit()
+    monkeypatch.setattr(security, "log_audit", audit_then_other_user_edits)
+    j = _bulk(client, ids, expect=expect, **body)
+    assert j["changed"] == 2 and [x["host"] for x in j["failed"]] == ["h2"]
+    f = {x["host"]: x for x in _find(client)}
+    assert not f["h2"]["progress"] and f["h2"]["track_note"] == "別人改的" and f["h3"]["progress"] == "處理中"
+
+
+# M3：IP 簡寫不可變成關鍵字
+@pytest.mark.parametrize("text, n_ips, bad", [
+    ("10.1.2.111、112", 1, "112"), ("10.1.2.111-116、118", 6, "118"), ("10.1.2.111,.112", 1, ".112"),
+    ("10.1.2.111 111-116", 1, "111-116"), ("10.1.2.111至116", 0, "10.1.2.111至116"),
+    ("10.1.2.0/24", 0, "10.1.2.0/24"),
+])
+def test_ip_shorthand_is_error(text, n_ips, bad):
+    p = _parse(text)
+    assert len(p["ips"]) == n_ips and p["words"] == []
+    assert len(p["errors"]) == 1 and p["errors"][0].startswith(bad)
+    row = {"host": "10.9.9.9", "plugin_id": "x"}
+    assert _node("S.match(d[0],S.parse(d[1]),[],'10.9.9.9 王大明 112233 118 111-116')", [row, text])["ok"] is False
+
+
+def test_number_without_ip_is_still_a_word():
+    assert _parse("112233 王大明")["words"] == ["112233", "王大明"]
+    assert _parse("10.1.2.5:443")["errors"] == []
+
+
+# M4：整批復原後，申請統計要當那次變更沒發生過
+def test_undo_does_not_double_count_applications(client, engine):
+    _import(client, [_row("h1")])
+    ids = _ids(client)
+    assert client.post("/api/findings/%d/overlay" % ids[0],
+                       json={"set_progress": True, "progress": "展延送審中"}).status_code == 200
+
+    def hist():
+        with _db(engine) as s:
+            keys = {c.vuln_key for c in s.query(Case).all()}
+            return [a for v in query.apply_history(s, keys).values() for a in v]
+    first = hist()
+    assert len(first) == 1 and first[0]["result"] is None
+    _undo(client, _bulk(client, ids, set_progress=True, progress="處理中")["batch_no"])
+    assert hist() == first                                       # 起算日不變
+    cleared = _bulk(client, ids, set_progress=True, progress="")["batch_no"]
+    wrong = _bulk(client, ids, set_progress=True, progress="例外送審中")["batch_no"]
+    _undo(client, wrong)
+    _undo(client, cleared)
+    assert hist() == first
+    act = client.get("/api/my-activity").json()["items"]
+    assert not any("batch_no" in (a["detail"] or "") for a in act)
+
+
+def test_merge_note_keeps_user_dates():
+    d = dt.date(2026, 12, 29)
+    got = batchedit.merge_note("2026-12-20 已送資安", "2026-12-28 已送資安", d)
+    assert got == "2026-12-20 已送資安\n2026-12-29 2026-12-28 已送資安"
+    assert batchedit.merge_note(got, "2026-12-28 已送資安", d) == got
+    assert batchedit.merge_note("2026-12-20 已送資安", "2026-12-20 已送資安", d) == "2026-12-20 已送資安"
+
+
+# H1：預檢不寫資料庫；批次不為每一筆重讀整批
+def _statements(engine, fn):
+    from sqlalchemy import event
+    seen = []
+
+    def spy(conn, cur, sql, params, ctx, many):
+        seen.append(" ".join(sql.split()))
+    event.listen(engine, "before_cursor_execute", spy)
+    try:
+        fn()
+    finally:
+        event.remove(engine, "before_cursor_execute", spy)
+    return seen
+
+
+def test_preview_is_read_only_and_batch_loads_findings_once(client, engine):
+    _import(client, [_row("h%02d" % i) for i in range(30)])
+    ids = _ids(client)
+    body = {"set_owner": True, "owner": "李小華", "set_department": True, "department": "丙部"}
+    sql = _statements(engine, lambda: _preview(client, ids, **body))
+    assert not [q for q in sql if q.split()[0].upper() in ("INSERT", "UPDATE", "DELETE")]
+
+    def whole_batch(q):
+        return q.startswith("SELECT") and "FROM finding WHERE finding.batch_id = ?" in q and "finding.id = ?" not in q
+    assert len([q for q in sql if whole_batch(q)]) <= 1
+    sql = _statements(engine, lambda: _bulk(client, ids, **body))
+    assert len([q for q in sql if whole_batch(q)]) == 1
+
+
+@pytest.mark.parametrize("body", [
+    {"set_owner": True, "owner": "李小華"}, {"set_owner": True, "owner": ""},
+    {"set_department": True, "department": "丙部"}, {"set_department": True, "department": ""},
+    {"set_note": True, "note": "新"}, {"set_note": True, "note": "", "note_mode": "replace"},
+    {"set_target": True, "target_date": "2027-01-05"}, {"set_target": True, "target_date": ""},
+    {"set_progress": True, "progress": "要申請展延"}, {"set_progress": True, "progress": ""},
+    {"set_progress": True, "progress": "資安已確認結案", "confirm_by": "A", "confirm_date": "2026-01-02",
+     "confirm_basis": "mail"},
+    {"set_progress": True, "progress": "亂寫"},
+])
+def test_preview_matches_what_apply_does(client, body):
+    """預檢是另一段純計算，結果必須跟真的套用一樣。"""
+    _import(client, [_row("h1"), _row("h2")])
+    ids = _ids(client)
+    _bulk(client, ids[:1], set_owner=True, owner="原指定", set_department=True, department="原部", set_note=True,
+          note="舊", set_target=True, target_date="2026-11-11", set_progress=True, progress="處理中")
+    pv = _preview(client, ids, **body)
+    j = _bulk(client, ids, expect=pv["expect"], **body)
+    assert j["changed"] == pv["will_change"] and len(j["failed"]) == len(pv["failed"])
+    if j["batch_no"]:
+        did = [sorted((c["label"], c["old"], c["new"]) for c in it["changes"])
+               for it in client.get("/api/batch-edits/%d" % j["batch_no"]).json()["items"]]
+        said = [sorted((c["label"], c["old"], c["new"]) for c in it["changes"]) for it in pv["items"] if it["changes"]]
+        assert did == said

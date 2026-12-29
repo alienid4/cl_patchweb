@@ -652,15 +652,19 @@ class OverlayIn(BaseModel):
     set_progress: bool = False  # 是否要改處理進度
 
 
-def _latest_targets(db: Session) -> dict:
-    """最新一批：弱點身分（cases.key_str）→ 該列 finding。疊加層實際改的是這一列，權限也要看這一列（裁判 R14）。"""
+def _latest_rows(db: Session) -> dict:
+    """最新一批：弱點身分（cases.key_str）→ 同身分的各列。批次每個請求只建一次。"""
     b = query.latest_batch(db)
-    if not b:
-        return {}
-    out = {}
-    for f in db.execute(select(Finding).where(Finding.batch_id == b.id)).scalars().all():
-        out.setdefault(cases.key_str(f), f)
+    out: dict = {}
+    if b:
+        for f in db.execute(select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all():
+            out.setdefault(cases.key_str(f), []).append(f)
     return out
+
+
+def _latest_targets(db: Session) -> dict:
+    """最新一批：弱點身分 → 該列 finding。疊加層實際改的是這一列，權限也要看這一列（裁判 R14）。"""
+    return {k: v[0] for k, v in _latest_rows(db).items()}
 
 
 def _overlay_fields(body) -> dict:
@@ -677,13 +681,6 @@ def _overlay_fields(body) -> dict:
         fields["progress"] = body.progress
         fields.update(_confirm_fields(body))
     return fields
-
-
-def _overlay_sig(db: Session, f: Finding) -> tuple:
-    from .models import Case
-    c = db.execute(select(Case).where(Case.vuln_key == cases.key_str(f))).scalars().first()
-    return (f.owner, f.department) + ((c.track_note, c.target_date, c.status, c.confirm_by, c.confirm_date,
-                                       c.confirm_basis, c.owner_override, c.department_override) if c else ())
 
 
 @app.post("/api/findings/{finding_id}/overlay")
@@ -763,7 +760,7 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
         raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.ids)))
     chk = directory.check_owner(db, body.owner, None, body.owner_pick) if body.set_owner else None
     derr = directory.check_department(db, body.department, None) if body.set_department else None
-    targets = _latest_targets(db)
+    rows_by_key = _latest_rows(db)
     ok, skipped, failed = [], [], []
     seen: set = set()
     for fid in body.ids:
@@ -774,7 +771,7 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
         if k in seen:
             continue
         seen.add(k)
-        tgt = targets.get(k)
+        tgt = rows_by_key[k][0] if k in rows_by_key else None
         if tgt is None:
             failed.append({"id": fid, "error": "不在最新一批資料裡"}); continue
         if not _scope_ok(user, tgt, db):
@@ -784,40 +781,34 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
         if derr and directory.check_department(db, body.department, tgt.department):
             failed.append({"id": fid, "error": derr}); continue
         ok.append((fid, tgt))
-    return {"fields": fields, "chk": chk, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen)}
+    return {"fields": fields, "chk": chk, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen),
+            "rows_by_key": rows_by_key}
 
 
 @app.post("/api/findings/bulk-overlay/preview")
 def api_bulk_preview(body: BulkOverlayIn, db: Session = Depends(get_db),
                      user: User = Depends(require_write_role)):
-    """套用前預檢：照正式套用同一套規則試跑一次再整個退回（什麼都不寫入），回「原值 → 新值」。"""
+    """套用前預檢：照套用的規則算出「原值 → 新值」，全程只讀不寫（不鎖住別人存檔）。"""
     plan = _bulk_plan(db, user, body)
     items, expect, hosts = [], {}, set()
     skipped, failed = plan["skipped"], plan["failed"]
     will_change = unchanged = 0
-    try:
-        for fid, tgt in plan["ok"]:
-            before = batchedit.state(db, tgt)
-            expect[str(fid)] = batchedit.sig(before)
-            host, name = query.display_host(tgt), tgt.name or tgt.plugin_id
-            fields = batchedit.item_fields(plan["fields"], before, body.note_mode)
-            chg = []
-            if fields:
-                try:
-                    cases.set_overlay(db, tgt.id, fields, commit=False)
-                except ValueError as e:
-                    failed.append({"id": fid, "error": str(e)}); continue
-                after = batchedit.state(db, tgt)
-                chg = batchedit.changes_between(before, after)
-                differs = batchedit.sig(before) != batchedit.sig(after)
-            else:
-                differs = False
-            will_change += differs
-            unchanged += not differs
-            hosts.update(batchedit.host_names(host))
-            items.append({"id": fid, "host": host, "name": name, "changes": chg})
-    finally:
-        db.rollback()   # 預檢絕不寫入
+    from .models import Case
+    case_of = {c.vuln_key: c for c in db.execute(select(Case)).scalars().all()}
+    for fid, tgt in plan["ok"]:
+        before = batchedit.state(db, tgt, case_of.get(cases.key_str(tgt)))
+        expect[str(fid)] = batchedit.sig(before)
+        host, name = query.display_host(tgt), tgt.name or tgt.plugin_id
+        fields = batchedit.item_fields(plan["fields"], before, body.note_mode)
+        try:
+            after = batchedit.simulate(db, tgt, before, fields) if fields else before
+        except ValueError as e:
+            failed.append({"id": fid, "error": str(e)}); continue
+        differs = batchedit.sig(before) != batchedit.sig(after)
+        will_change += differs
+        unchanged += not differs
+        hosts.update(batchedit.host_names(host))
+        items.append({"id": fid, "host": host, "name": name, "changes": batchedit.changes_between(before, after)})
     summary: dict = {}
     for it in items:
         for c in it["changes"]:
@@ -839,12 +830,19 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
     plan = _bulk_plan(db, user, body)
     fields, chk, skipped, failed = plan["fields"], plan["chk"], plan["skipped"], plan["failed"]
     uname = getattr(user, "username", None)
+    rows_by_key = plan["rows_by_key"]
     if body.expect is not None:
-        stale = [{"id": fid, "host": query.display_host(tgt)} for fid, tgt in plan["ok"]
-                 if body.expect.get(str(fid)) != batchedit.sig(batchedit.state(db, tgt))]
+        # 預檢看過的每一筆，現在都要還能改、而且內容沒變（被轉走、消失、沒權限也算變了）
+        now_ok = {str(fid): tgt for fid, tgt in plan["ok"]}
+        stale = []
+        for key in dict.fromkeys(list(body.expect) + list(now_ok)):
+            tgt = now_ok.get(key)
+            if tgt is None or body.expect.get(key) != batchedit.sig(batchedit.state(db, tgt)):
+                f = tgt or (db.get(Finding, int(key)) if key.isdigit() else None)
+                stale.append((query.display_host(f) if f else None) or key)
         if stale:
-            raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
-                len(stale), "、".join((x["host"] or "") for x in stale[:10]) + (" 等" if len(stale) > 10 else "")))
+            raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
+                len(stale), "、".join(stale[:10]) + (" 等" if len(stale) > 10 else "")))
     changed, unchanged = 0, 0
     link = ""
     rec = None   # 有東西真的改到才建批次號
@@ -854,29 +852,43 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
     for fid, tgt in plan["ok"]:
         try:
+            # 一筆一個交易：拿寫入鎖 → 重讀 → 再比一次指紋 → 寫 → commit
+            batchedit.lock_for_write(db)
+            rows = rows_by_key[cases.key_str(tgt)]
+            for f in rows:
+                db.refresh(f)
             host = query.display_host(tgt)
             before = batchedit.state(db, tgt)
+            moved = batchedit.latest_batch_id(db) != tgt.batch_id
+            if moved or not _scope_ok(user, tgt, db) or (
+                    body.expect is not None and body.expect.get(str(fid)) != batchedit.sig(before)):
+                db.rollback()
+                failed.append({"id": fid, "host": host, "error": "套用途中被別人改過，這筆沒有寫入"})
+                continue
             mine = batchedit.item_fields(fields, before, body.note_mode)
-            r1 = cases.set_overlay(db, tgt.id, mine, commit=False) if mine else None
+            r1 = cases.set_overlay(db, tgt.id, mine, commit=False, rows_by_key=rows_by_key) if mine else None
             if chk and chk.get("person") is not None and not link:
                 link = directory.link_account(db, chk["person"], uname)
             db.flush()
             after = batchedit.state(db, tgt)
-            if batchedit.sig(after) == batchedit.sig(before):
-                unchanged += 1
-            else:
+            differs = batchedit.sig(after) != batchedit.sig(before)
+            if differs:
                 changed += 1
                 if rec is None:
                     rec = batchedit.new_batch(db, uname, "overlay", summary)
                 batchedit.add_item(db, rec, tgt, before, after)
+            else:
+                unchanged += 1
             hosts.update(batchedit.host_names(host))
             if r1 is None:
                 db.commit()
                 continue
-            security.log_audit(db, username=uname, action="set_overlay",
-                               target=f"vuln:{r1['vuln_key']}", detail=str({k2: v for k2, v in r1.items() if (k2 in mine or k2.startswith("confirm_"))
-                                                 and not (k2 == "progress" and r1.get("progress_changed") is False)}),
-                               ip=_client_ip(request))
+            log = {k2: v for k2, v in r1.items() if (k2 in mine or k2.startswith("confirm_"))
+                   and not (k2 == "progress" and r1.get("progress_changed") is False)}
+            if differs:
+                log["batch_no"] = rec.id   # 整批復原時，申請統計靠這個號把原變更與復原一起略過
+            security.log_audit(db, username=uname, action="set_overlay", target=f"vuln:{r1['vuln_key']}",
+                               detail=str(log), ip=_client_ip(request))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
             failed.append({"id": fid, "error": str(e)})
@@ -921,12 +933,7 @@ def api_batch_edit_detail(batch_no: int, db: Session = Depends(get_db), user: Us
 def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(get_db),
                         user: User = Depends(require_write_role)):
     b = _own_batch(db, user, batch_no)
-    rows: dict = {}
-    latest = query.latest_batch(db)
-    if latest:
-        for f in db.execute(select(Finding).where(Finding.batch_id == latest.id)
-                            .order_by(Finding.id)).scalars().all():
-            rows.setdefault(cases.key_str(f), []).append(f)
+    rows = _latest_rows(db)
     return batchedit.undo(db, b, getattr(user, "username", None), rows,
                           lambda f: _scope_ok(user, f, db), _client_ip(request))
 

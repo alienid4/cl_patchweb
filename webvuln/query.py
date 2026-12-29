@@ -1184,6 +1184,14 @@ def apply_history(session: Session, keys: set) -> dict:
         want = set(tg)
         logs = [a for a in session.execute(base).scalars().all() if a.target in want]
     logs.sort(key=lambda a: (a.at or dt.datetime.min, a.id))
+    # 被「整批復原」的變更當作沒發生過：原變更（batch_no）跟復原（batch_undo）整對略過，申請起算日不變
+    undone = set()
+    for a in logs:
+        if "batch_undo" in (a.detail or ""):
+            try:
+                undone.add((a.target, ast.literal_eval(a.detail)["batch_undo"]))
+            except (ValueError, SyntaxError, KeyError, TypeError):
+                pass
     out: dict = {}
     for a in logs:
         if "progress" not in (a.detail or ""):
@@ -1193,6 +1201,8 @@ def apply_history(session: Session, keys: set) -> dict:
         except (ValueError, SyntaxError):
             continue
         if not isinstance(d, dict) or "progress" not in d:
+            continue
+        if (a.target, d.get("batch_no", d.get("batch_undo"))) in undone:
             continue
         k = (a.target or "")[5:]
         p = str(d.get("progress") or "")

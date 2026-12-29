@@ -535,7 +535,7 @@ _AUDIT_LABEL = {"progress": "處理進度", "note": "追蹤備註", "target_date
                 "batch_undo": "復原批次修改第幾號"}
 
 
-_AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link"}   # 內部欄位，不給人看（V3.001）
+_AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link", "batch_no"}   # 內部欄位，不給人看（V3.001）
 
 
 def audit_text(detail: Optional[str]) -> str:

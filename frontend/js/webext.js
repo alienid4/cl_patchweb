@@ -1160,7 +1160,9 @@
         if (!ids.length) { UI.toast('請先勾選項目', 'error'); return; }
         if (ids.length > BATCH_MAX) { UI.toast('一次最多 ' + BATCH_MAX + ' 筆，你選了 ' + ids.length + ' 筆；請分批處理', 'error'); return; }
         var pick = {}; ids.forEach(function (id) { pick[id] = 1; });
-        open(ids, onDone, { hosts: IpSearch.hostCount(allRows.filter(function (r) { return pick[r.id]; })), hidden: dueHiddenRows().length });
+        var sel = allRows.filter(function (r) { return pick[r.id]; }), s = searchNow();
+        open(ids, onDone, { hosts: IpSearch.hostCount(sel), hidden: dueHiddenRows().length,
+          outside: sel.filter(function (r) { return !s.hit(r).ok; }).length });
       }
       bStatus.addEventListener('click', function () { start(openBatchStatus); });
       bAttach.addEventListener('click', function () { start(openBatchAttach); });
@@ -1540,6 +1542,7 @@
     info = info || { hosts: 0, hidden: 0 };
     box.appendChild(U.el('p', { style: 'font-weight:700;margin:0 0 6px', text: '已選 ' + ids.length + ' 筆／' + info.hosts + ' 台' +
       (info.hidden ? ('；另有 ' + info.hidden + ' 筆符合搜尋但被到期篩選隱藏') : '') }));
+    if (info.outside) box.appendChild(U.el('p', { style: 'color:#c0392b;font-weight:700;margin:0 0 6px', text: '其中 ' + info.outside + ' 筆不在目前搜尋範圍內（之前勾的還留著），不要改到它們請回清單按「全不選」重選。' }));
     if (!info.hidden) return function () { return true; };
     var ack = U.el('input', { type: 'checkbox' });
     box.appendChild(U.el('label', { style: 'display:flex;gap:8px;align-items:center;background:#fff4e5;border:1px solid #f0a33a;color:#8a4b00;border-radius:6px;padding:6px 10px;margin:0 0 8px' },
@@ -1608,6 +1611,7 @@
     fOwner.el = bOwnerP.input;
     var bDeptC = deptChooser('');
     var fDept = rowField('部門', bDeptC.el);
+    box.appendChild(U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px;text-align:left', text: '改負責人或部門：改給別人後，你可能無法自行復原，請找管理員。' }));
     var progSel = U.el('select'); PROGRESS_OPTS.forEach(function (o) { progSel.appendChild(U.el('option', { value: o[0], text: o[1] })); });
     var fProg = rowField('處理進度', progSel);
     // 選「資安已確認結案」→ 證據欄出現一次，套到全部勾選的列（2026-10-28）
@@ -1651,7 +1655,7 @@
       }
       return { body: body, changes: changes };
     }
-    var checked = null;   // 預檢回傳；欄位一改就作廢
+    var checked = null, checkedKey = '';   // 預檢回傳與當時的欄位內容；欄位一改就作廢
     var result = U.el('div'); box.appendChild(result);
     var apply = U.el('button', { class: 'btn btn-primary', text: '預檢（先看會改什麼）' });
     function reset() { checked = null; result.innerHTML = ''; apply.disabled = false; apply.textContent = '預檢（先看會改什麼）'; }
@@ -1668,6 +1672,11 @@
     noteMode.addEventListener('change', refresh);
     [bConf.by, bConf.date, bConf.basis].forEach(function (el) { el.addEventListener('input', refresh); el.addEventListener('change', refresh); });
     refresh();
+    function key() { return JSON.stringify(collect().body); }
+    // 名錄下拉這類用點的也會改值：任何操作後欄位內容跟預檢時不同就作廢
+    ['input', 'change', 'click'].forEach(function (ev) {
+      box.addEventListener(ev, function () { setTimeout(function () { if (checked && key() !== checkedKey) refresh(); }, 0); });
+    });
 
     async function post(url, body) {
       var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -1684,15 +1693,18 @@
       try {
         if (!checked) {
           apply.textContent = '預檢中…';
+          var sent = JSON.stringify(c.body);
           var pv = await post('/api/findings/bulk-overlay/preview', c.body);
           if (!pv.ok) { UI.toast(pv.data.detail || '預檢失敗', 'error'); reset(); return; }
-          checked = pv.data;
+          if (key() !== sent) { refresh(); UI.toast('預檢期間欄位改過了，請重新預檢', 'error'); return; }
+          checked = pv.data; checkedKey = sent;
           renderPreview(result, checked);
           apply.textContent = '確定套用（改 ' + checked.will_change + ' 筆）';
           apply.disabled = !checked.will_change;
           result.scrollIntoView({ block: 'nearest' });
           return;
         }
+        if (key() !== checkedKey) { refresh(); UI.toast('欄位改過了，請重新預檢', 'error'); return; }
         if (!window.confirm('套用後會改 ' + checked.will_change + ' 筆：\n' + c.changes.join('\n') + '\n\n確定？')) { apply.disabled = false; return; }
         apply.textContent = '套用中…';
         var res = await post('/api/findings/bulk-overlay', Object.assign({ expect: checked.expect }, c.body));

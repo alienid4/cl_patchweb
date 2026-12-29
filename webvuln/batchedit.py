@@ -11,11 +11,11 @@ import json
 import re
 from typing import Callable, Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from . import cases, logic, query
-from .models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding
+from .models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding, ImportBatch, SheetColumns
 
 MAX_ITEMS = 1000
 
@@ -39,16 +39,20 @@ def too_many_message(n: int) -> str:
 
 
 def merge_note(old: Optional[str], new: Optional[str], today: Optional[dt.date] = None) -> Optional[str]:
-    """把 new 接在舊備註後面（另起一行、前面加日期）。同一段文字已經在裡面就不重複附加。"""
+    """把 new 接在舊備註後面（另起一行、前面加日期）。同一段文字已經在裡面就不重複附加。
+    使用者自己打的日期是內容的一部分：「12/28 已送資安」跟「12/20 已送資安」是兩段。"""
     old = (old or "").strip()
     new = (new or "").strip()
     if not new:
         return old or None
 
-    def lines(text):
-        return [_DATE_PREFIX.sub("", x.strip()) for x in text.splitlines() if x.strip()]
+    def lines(s):
+        return [x.strip() for x in s.splitlines() if x.strip()]
     have, add = lines(old), lines(new)
-    if any(have[i:i + len(add)] == add for i in range(len(have) - len(add) + 1)):
+
+    def same(h, a):   # 一模一樣，或舊行去掉系統加的那個日期後一樣
+        return h == a or _DATE_PREFIX.sub("", h, count=1) == a
+    if any(all(same(have[i + j], a) for j, a in enumerate(add)) for i in range(len(have) - len(add) + 1)):
         return old
     line = "%s %s" % ((today or dt.date.today()).isoformat(), new)
     return old + "\n" + line if old else line
@@ -65,9 +69,12 @@ def _case(db: Session, key: str) -> Optional[Case]:
                       .execution_options(populate_existing=True)).scalars().first()
 
 
-def state(db: Session, f: Finding) -> dict:
-    """這筆目前所有可被批次改到的值（可存 JSON）。"""
-    c = _case(db, cases.key_str(f))
+_UNSET = object()
+
+
+def state(db: Session, f: Finding, case=_UNSET) -> dict:
+    """這筆目前所有可被批次改到的值（可存 JSON）。case：呼叫端已經一次讀好就直接給。"""
+    c = _case(db, cases.key_str(f)) if case is _UNSET else case
 
     def iso(v):
         return v.isoformat() if v is not None else None
@@ -102,6 +109,52 @@ def item_fields(fields: dict, before: dict, note_mode: str) -> dict:
         else:
             out["note"] = merge_note(before["track_note"], out["note"])
     return out
+
+
+def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
+    """預檢用：照 cases.set_overlay 的規則算出「套用後」的值，完全不寫資料庫（不鎖住別人）。
+    欄位不合格丟 ValueError（同 set_overlay）。改了 set_overlay 的規則，這裡要一起改（有測試比對兩邊）。"""
+    after = dict(before)
+    evidence, prog = None, None
+    if "progress" in fields:
+        prog = (fields["progress"] or "").strip()
+        if prog and prog not in logic.PROGRESS_VALUES:
+            raise ValueError("處理進度不認得：%s" % prog)
+        evidence = (cases._check_evidence(db, f, fields) if prog == logic.PROGRESS_SEC_CONFIRMED
+                    else (None, None, None))
+    for name in ("owner", "department"):
+        if name not in fields:
+            continue
+        value = (fields[name] or "").strip() or None
+        over, excel = name + "_override", name + "_excel"
+        if value:
+            if not before[over]:
+                after[excel] = before[name]
+            after[name] = value
+        elif before[over] and before[excel] is not None:
+            after[name] = before[excel]
+        after[over] = value
+    if "note" in fields:
+        after["track_note"] = (fields["note"] or "").strip() or None
+    if "target_date" in fields:
+        d = logic.parse_iso_date(fields["target_date"])
+        after["target_date"] = d.isoformat() if d else None
+    if "progress" in fields:
+        if prog != (before["status"] or "") or before["status_changed_at"] is None:
+            after["status_changed_at"] = "套用當下"
+        after["status"] = prog
+        by, date, basis = evidence
+        after.update(confirm_by=by, confirm_date=date.isoformat() if date else None, confirm_basis=basis)
+    return after
+
+
+def lock_for_write(db: Session) -> None:
+    """先拿寫入鎖再重讀、比對、寫入，中間不會被別人插隊；呼叫端一筆一個交易、馬上 commit。"""
+    db.execute(text("UPDATE case_overlay SET id=id WHERE 0"))
+
+
+def latest_batch_id(db: Session):
+    return db.execute(select(ImportBatch.id).where(ImportBatch.is_latest.is_(True))).scalar()
 
 
 def changes_between(before: dict, after: dict) -> list[dict]:
@@ -201,21 +254,72 @@ def _parse_date(v):
     return dt.date.fromisoformat(v) if v else None
 
 
-def _restore_person(c: Case, rows: list, field: str, before: dict, same_import: bool):
-    """還原負責人／部門的系統指定值；沒有指定值時回到「目前這批 Excel 的原值」。回傳還原後的值。"""
+# 跟前端同一套（config/profiles.js 的別名、sheets.js resolveField／buildRecords）
+_UNIT_ALIASES = ("負責單位", "部門")
+_OWNER_ALIASES = ("負責人", "負責人員")
+_DASH = re.compile("[-\u2013\u2014\uff0d]")
+_ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff]")
+
+
+def _cell(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)
+    return _ZERO_WIDTH.sub("", str(v)).replace("\u3000", " ").strip()
+
+
+def _column(columns: list, aliases) -> Optional[str]:
+    heads = [(h, query._nk(h)) for h in columns if _cell(h)]
+    for test in (str.__eq__, str.startswith):
+        for a in aliases:
+            for h, k in heads:
+                if test(k, query._nk(a)):
+                    return h
+    return None
+
+
+def excel_person(db: Session, f: Finding) -> Optional[dict]:
+    """這一列在 Excel 裡原本寫的負責人／部門（從整列原始資料取，不受系統指定值影響）。
+    沒有原始資料、或表裡認不出這兩欄＝None（呼叫端退回用系統記的原值）。"""
+    raw = f.raw or {}
+    if not raw:
+        return None
+    columns = db.execute(select(SheetColumns.columns).where(
+        SheetColumns.batch_id == f.batch_id, SheetColumns.sheet_key == f.sheet_key)).scalars().first()
+    columns = columns or list(raw)
+    unit_col, owner_col = _column(columns, _UNIT_ALIASES), _column(columns, _OWNER_ALIASES)
+    if unit_col is None and owner_col is None:
+        return None
+    unit = _cell(raw.get(unit_col)) if unit_col else ""
+    owner = _cell(raw.get(owner_col)) if owner_col else ""
+    if owner_col is None:   # 「部門-人名」寫在同一格
+        m = _DASH.search(unit)
+        if m:
+            unit, owner = unit[:m.start()].strip(), re.sub("[（(].*$", "", unit[m.start() + 1:]).strip()
+    out = {"department": (unit or None) if unit_col else _UNSET,
+           "owner": owner if owner and owner != "(未指定)" else None}
+    return {k: v for k, v in out.items() if v is not _UNSET}
+
+
+def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict, same_import: bool):
+    """還原負責人／部門的系統指定值；沒有指定值時回到「最新一批那一列 Excel 寫的值」。回傳還原後的值。"""
     over, excel_col = field + "_override", field + "_excel"
-    if getattr(c, over):
-        excel = getattr(c, excel_col)   # 有指定值時，最新的 Excel 原值記在這欄
-        if excel is None and same_import and not before[over]:
-            excel = before[field]
-    else:
-        excel = getattr(rows[0], field)  # 沒有指定值時，最新一批上的值就是 Excel 原值
-    value = before[over] or excel
-    for f in rows:
-        setattr(f, field, value)
+
+    def original(f):
+        got = excel_person(db, f)
+        if got is not None and field in got:
+            return got[field]
+        if getattr(c, over):            # 沒有原始資料可查：有指定值時，原值記在 *_excel
+            old = getattr(c, excel_col)
+            return before[field] if old is None and same_import and not before[over] else old
+        return getattr(f, field)        # 沒有指定值時，最新一批上的值就是 Excel 原值
+    originals = [original(f) for f in rows]
+    for f, excel in zip(rows, originals):
+        setattr(f, field, before[over] or excel)
     setattr(c, over, before[over])
-    setattr(c, excel_col, excel)
-    return value
+    setattr(c, excel_col, originals[0])
+    return before[over] or originals[0]
 
 
 def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list) -> dict:
@@ -225,9 +329,9 @@ def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list
     same = rows[0].batch_id == item.import_batch_id
     log: dict = {}
     if "owner" in touched:
-        log["owner"] = _restore_person(c, rows, "owner", before, same)
+        log["owner"] = _restore_person(db, c, rows, "owner", before, same)
     if "department" in touched:
-        value = _restore_person(c, rows, "department", before, same)
+        value = _restore_person(db, c, rows, "department", before, same)
         c.department = value
         log["department"] = value
     if "note" in touched:
@@ -258,7 +362,10 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
             continue
         rows = rows_by_key.get(item.vuln_key)
         att, touched, why = None, [], None
-        if not rows:
+        lock_for_write(db)
+        for f in rows or []:
+            db.refresh(f)
+        if not rows or latest_batch_id(db) != rows[0].batch_id:
             why = "已不在最新一批資料裡"
         elif not scope_ok(rows[0]):
             why = "沒有權限"

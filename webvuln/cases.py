@@ -203,12 +203,14 @@ def _get_or_create_case(session: Session, f0: Finding) -> Case:
     return c
 
 
-def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = True) -> dict:
+def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = True,
+                rows_by_key: Optional[dict] = None) -> dict:
     """管理員在系統內改一筆弱點的可寫欄位（存疊加層、重匯不洗掉、不動 Excel）。
     fields 只改有給的鍵：
       - 'owner' → Case.owner_override，並即時套到最新快照同鍵 finding 的 owner
       - 'note'  → Case.track_note（管理追蹤備註，純系統、不碰 Excel 原備註）
-    空字串＝清除該覆蓋。"""
+    空字串＝清除該覆蓋。
+    rows_by_key（批次用）：{vuln_key: 最新一批的各列}，呼叫端每個請求建一次，免得每筆都整批重讀。"""
     f0 = session.get(Finding, finding_id)
     if f0 is None:
         raise ValueError("弱點不存在")
@@ -227,11 +229,16 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
     c = _get_or_create_case(session, f0)
     out = {"vuln_key": vk, "updated": 0}
 
+    def latest_rows() -> list:
+        if rows_by_key is not None:
+            return rows_by_key.get(vk, [])
+        latest = query.latest_batch(session)
+        return [f for f in session.execute(select(Finding).where(Finding.batch_id == latest.id)).scalars().all()
+                if key_str(f) == vk] if latest else []
+
     if "owner" in fields:
         ov = (fields["owner"] or "").strip() or None
-        latest = query.latest_batch(session)
-        targets = [f for f in session.execute(select(Finding).where(Finding.batch_id == latest.id)).scalars().all()
-                   if key_str(f) == vk] if latest else []
+        targets = latest_rows()
         if ov and not c.owner_override and targets:
             c.owner_excel = targets[0].owner   # 第一次覆蓋：記下 Excel 原值
         for f in targets:
@@ -245,9 +252,7 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
         out["owner"] = ov
     if "department" in fields:
         dv = (fields["department"] or "").strip() or None
-        latest = query.latest_batch(session)
-        targets = [f for f in session.execute(select(Finding).where(Finding.batch_id == latest.id)).scalars().all()
-                   if key_str(f) == vk] if latest else []
+        targets = latest_rows()
         if dv and not c.department_override and targets:
             c.department_excel = targets[0].department
         for f in targets:
