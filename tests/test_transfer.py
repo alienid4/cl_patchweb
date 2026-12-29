@@ -1057,6 +1057,37 @@ def test_backfill_keeps_old_batch_own_value(client, engine, world, first, record
         assert f.excel_src == {"owner": "王大明", "department": A}
 
 
+# ── 真實資料的主機寫法（W26-6）──
+EDGE_HOSTS = [("10.9.0.1", {"Port": 443}), ("fe80::1", {"埠號": "443"}), (None, {"資產名稱": "對外網站 A／B"}),
+              ("ＨＯＳＴ－１", {}), ("  Mixed Case  ", {}), ("a/b|c&d=e#f?g+h%i", {}), ("h" * 300, {}), ("主機 中文", {})]
+
+
+def test_transfer_works_with_real_world_host_keys(client, engine, world):
+    """埠號、沒主機、全形、空白、特殊字元、超長、中文：預覽、轉、重匯、收回都認得同一筆。"""
+    rows = [_row(h, raw=dict({"部門": A, "負責人": "王大明"}, **raw), plugin="e%d" % n)
+            for n, (h, raw) in enumerate(EDGE_HOSTS)]
+    _login(client, "boss")
+    _import(client, rows)
+    ids = [f["id"] for f in _find(client)]
+    no = _transfer(client, ids)["transfer_no"]
+    _import(client, rows)
+    assert {(f["department"], f["owner"]) for f in _find(client)} == {(B, "李小華")} and _conflicts(client) == []
+    assert _undo(client, no).json()["reverted"] == len(rows)
+
+
+def test_rehearsal_diagnostics_hide_names_and_hosts():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rehearse_w26", APP / "ops" / "rehearse_w26.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    text = m.brief(409, {"detail": "有同名的人「王大明」：預覽之後資料被改過（10.1.2.3:443、主機甲） 10.1.2.4"})
+    assert "HTTP 409" in text and not any(x in text for x in ("王大明", "10.1.2", "主機甲"))
+    text = m.brief(422, {"detail": [{"loc": ["body", "ids"], "type": "missing", "input": "王大明"}]})
+    assert "ids" in text and "王大明" not in text
+    text = m.brief(200, {"will_change": 0, "failed": [{"host": "10.1.2.3", "error": "不存在"}]})
+    assert "failed=1" in text and "will_change=0" in text and "10.1.2.3" not in text
+
+
 # ── 資料庫升版 ──
 def test_alembic_upgrade_downgrade_upgrade(tmp_path):
     # 沒裝 alembic 的直譯器略過（先把目前資料夾移出搜尋路徑，免得把 APP/alembic 資料夾當成套件）

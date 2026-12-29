@@ -15,11 +15,13 @@ import datetime as dt
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,6 +35,46 @@ def check(name: str, ok: bool, detail="") -> None:
     print("[%s] %s %s" % ("PASS" if ok else "FAIL", name, detail), flush=True)
     if not ok:
         FAILS.append(name)
+
+
+class Abort(Exception):
+    """某一步失敗、後面做不下去了（已經記了 FAIL）。"""
+
+
+def mask(text) -> str:
+    """伺服器訊息裡的姓名（「」）、主機清單（（））、IP 一律遮掉。"""
+    out = re.sub(r"「[^」]*」", "「…」", str(text))
+    out = re.sub(r"（[^）]*）", "（…）", out)
+    out = re.sub(r"\b\d{1,3}(\.\d{1,3}){3}\b", "x.x.x.x", out)
+    return out[:200]
+
+
+def brief(code, j) -> str:
+    """失敗時的診斷：只有狀態碼、訊息（遮過）、各項筆數；不含姓名、主機、IP。"""
+    parts = ["HTTP %s" % code]
+    if isinstance(j, dict):
+        detail = j.get("detail")
+        if isinstance(detail, str):
+            parts.append("訊息：%s" % mask(detail))
+        elif isinstance(detail, list):   # 欄位驗證錯誤：只印哪個欄位、哪種錯，不印送出的值
+            parts.append("欄位錯誤：%s" % [(e.get("loc"), e.get("type")) for e in detail[:5] if isinstance(e, dict)])
+        elif isinstance(detail, dict):
+            parts.append("代碼：%s" % detail.get("code"))
+        for k in ("will_change", "unchanged", "no_permission", "changed", "reverted", "done"):
+            if isinstance(j.get(k), int):
+                parts.append("%s=%d" % (k, j[k]))
+        for k in ("failed", "skipped", "kept"):
+            rows = j.get(k)
+            if rows:
+                why = sorted({mask(r.get("error") or r.get("reason") or "") for r in rows if isinstance(r, dict)})
+                parts.append("%s=%d %s" % (k, len(rows), why[:5]))
+    return "；".join(parts)
+
+
+def where(e: BaseException) -> str:
+    """意外錯誤只說類型與本腳本的行號（錯誤訊息可能帶資料內容）。"""
+    lines = [f.lineno for f in traceback.extract_tb(e.__traceback__) if Path(f.filename).name == Path(__file__).name]
+    return "%s（腳本第 %s 行）" % (type(e).__name__, lines[-1] if lines else "?")
 
 
 def counts(path: Path) -> dict:
@@ -63,7 +105,8 @@ class Client:
     def get(self, path):
         code, j = self.call(path)
         if code != 200:
-            raise RuntimeError("GET %s -> %s %s" % (path.split("?")[0], code, j))
+            check("讀取 %s" % path.split("?")[0], False, brief(code, j))
+            raise Abort()
         return j
 
 
@@ -94,7 +137,7 @@ def main() -> int:
     before_counts = counts(db)
 
     # ── 升版：新版程式開機建表；舊表筆數不變 ──
-    from webvuln import appsettings, cases, directory, security
+    from webvuln import appsettings, automail, cases, directory, names, query, security
     from webvuln.db import SessionLocal, init_db
     from webvuln.models import DirectoryEntry, Finding, ImportBatch, SheetColumns
     init_db()
@@ -131,7 +174,9 @@ def main() -> int:
     empty = con.execute("select count(*) from finding where excel_src is null").fetchone()[0]
     con.close()
     check("舊資料列都補上 Excel 原值", empty == 0, "" if empty == 0 else "還有 %d 列" % empty)
-    check("alembic 升版／降版／再升版", r.returncode == 0, (r.stderr or "")[-400:] if r.returncode else "")
+    if r.returncode:
+        (work / "alembic_error.log").write_text(r.stderr or "", encoding="utf-8")
+    check("alembic 升版／降版／再升版", r.returncode == 0, "（見工作目錄 alembic_error.log）" if r.returncode else "")
 
     # ── 準備：關寄信與 AD、建演練帳號、挑 20 筆 ──
     pw = secrets.token_urlsafe(18)
@@ -147,14 +192,17 @@ def main() -> int:
         by_key: dict = {}
         for f in rows:
             by_key.setdefault(cases.key_str(f), []).append(f)
-        soon = dt.date.today() + dt.timedelta(days=30)
+        # 催辦預覽只看得到「催辦天數」內到期的；資安已確認結案的不算未結
+        soon = dt.date.today() + dt.timedelta(days=min(30, int(automail.get_settings(s).get("dunning_days") or 60)))
+        confirmed = query.submitted_map(s)
         from webvuln.models import Case
         used = {c.vuln_key for c in s.query(Case).all()
                 if c.owner_override or c.department_override or c.status == "送審中"}
         cand: dict = {}
         for k, fs in by_key.items():   # 一鍵一列、未結案、30 天內到期或已逾期（催辦預覽才看得到）
             f = fs[0]
-            if (len(fs) == 1 and k not in used and f.close_status == "未結案" and f.department and f.owner
+            if (len(fs) == 1 and k not in used and query.effectively_open(f, confirmed) and f.department and f.owner
+                    and f.department == names.collapse(f.department)
                     and f.effective_due is not None and f.effective_due <= soon):
                 cand.setdefault(f.department, []).append(f.id)
         depts = sorted(cand, key=lambda d: -len(cand[d]))
@@ -184,13 +232,14 @@ def main() -> int:
             return v.isoformat() if v else None
         payload = {"source_file": batch.source_file, "rules_version": batch.rules_version, "sheet_columns": columns,
                    "findings": [{"sheet_key": f.sheet_key, "plugin_id": f.plugin_id, "name": f.name, "host": f.host,
-                                 "severity": f.severity, "severity_raw": f.severity_raw, "department": f.department,
-                                 "owner": f.owner, "remediation_due": iso(f.remediation_due),
+                                 "severity": f.severity, "severity_raw": f.severity_raw,
+                                 "department": cases.src_of(s, f)["department"],   # 資安 Excel 寫的，不是系統指定值
+                                 "owner": cases.src_of(s, f)["owner"], "remediation_due": iso(f.remediation_due),
                                  "first_extension_due": iso(f.first_extension_due),
                                  "exception_due": iso(f.exception_due), "close_status": f.close_status,
                                  "close_date": iso(f.close_date), "remark": f.remark, "raw": f.raw} for f in rows]}
-        pick_keys = [(by_key_f.sheet_key, by_key_f.plugin_id, by_key_f.host)
-                     for by_key_f in rows if by_key_f.id in set(pick_ids)]
+        # 用弱點身分鍵認同一筆（清單畫面的主機欄會帶埠號或資產名稱，不能拿來比對；重匯後 id 也會換）
+        pick_keys = [cases.key_str(f) for f in rows if f.id in set(pick_ids)]
     print("來源最新一批 %d 列；甲部門可轉候選 %d 筆；本次轉 %d 筆" % (len(rows), len(cand[dept_a]), N))
 
     log = open(work / "server.log", "wb")
@@ -223,25 +272,32 @@ def main() -> int:
             plan = c["boss"].get("/api/send-reminders/preview")["plan"]
             return {p["owner"]: (p["count"], p["to"]) for p in plan}
 
+        def ids_now():
+            """挑的那幾筆在目前最新一批的 id。"""
+            with SessionLocal() as s:
+                lb = s.query(ImportBatch.id).filter(ImportBatch.is_latest.is_(True)).scalar()
+                now = {cases.key_str(f): f.id for f in s.query(Finding).filter(Finding.batch_id == lb).all()}
+            return [now[k] for k in pick_keys if k in now]
+
         def visible(who):
-            got = c[who].get("/api/findings")
-            keys = {(f["sheet_key"], f["plugin_id"], f["host"]) for f in got}
-            return sum(1 for k in pick_keys if k in keys)
+            got = {f["id"] for f in c[who].get("/api/findings?status=%s" % quote("全部"))}
+            return sum(1 for i in ids_now() if i in got)
 
         def transfer():
             ids = ids_now()
+            sent = "挑了 %d 筆、送出 %d 個 id" % (len(pick_keys), len(ids))
             body = {"ids": ids, "owner": new_owner, "department": dept_b, "reason": "演練"}
             code_, p = c["winA"].call("/api/transfers/preview", body)
-            check("預覽 %d 筆" % N, code_ == 200 and p["will_change"] == N, "" if code_ == 200 else str(p)[:200])
-            code_, j = c["winA"].call("/api/transfers", dict(body, expect=p["expect"],
-                                                             confirm_same_name=True))
-            check("甲窗口轉 %d 筆給乙部門" % N, code_ == 200 and j["changed"] == N, "" if code_ == 200 else str(j)[:200])
+            ok = code_ == 200 and p["will_change"] == N
+            check("預覽 %d 筆" % N, ok, "" if ok else "%s；%s" % (sent, brief(code_, p)))
+            if code_ != 200:
+                raise Abort()
+            code_, j = c["winA"].call("/api/transfers", dict(body, expect=p["expect"], confirm_same_name=True))
+            ok = code_ == 200 and j["changed"] == N
+            check("甲窗口轉 %d 筆給乙部門" % N, ok, "" if ok else "%s；%s" % (sent, brief(code_, j)))
+            if code_ != 200 or j.get("transfer_no") is None:
+                raise Abort()
             return j["transfer_no"]
-
-        def ids_now():
-            wanted = set(pick_keys)
-            return [f["id"] for f in c["boss"].get("/api/findings")
-                    if (f["sheet_key"], f["plugin_id"], f["host"]) in wanted][:N]
 
         s0, m0 = stats(), reminder()
         no = transfer()
@@ -253,7 +309,8 @@ def main() -> int:
         got = m1.get(new_owner, (0, None))
         check("催辦預覽（不寄）收件人是新的人", got[0] >= 1 and got[1] == "rehearse-newp@example.invalid", "筆數 %d" % got[0])
         code_, u = c["winA"].call("/api/transfers/%d/undo" % no, {})
-        check("轉出人整批收回 20 筆", code_ == 200 and u["reverted"] == N and not u["kept"], str(u)[:200] if code_ != 200 else "")
+        ok = code_ == 200 and u["reverted"] == N and not u["kept"]
+        check("轉出人整批收回 20 筆", ok, "" if ok else brief(code_, u))
         check("收回後統計與催辦預覽還原", stats() == s0 and reminder() == m0)
 
         no = transfer()
@@ -264,18 +321,21 @@ def main() -> int:
                 latest = j["detail"].get("latest_batch_id")
                 code_, j = c["boss"].call("/api/import", dict(payload, confirm_older=True, confirm_missing_sheets=True,
                                                               expected_latest_batch_id=latest))
-            check("重新匯入同一份資料", code_ == 200, "" if code_ == 200 else str(j)[:200])
+            check("重新匯入同一份資料", code_ == 200, "" if code_ == 200 else brief(code_, j))
+            if code_ != 200:
+                raise Abort()
             return j.get("batch_id") if code_ == 200 else None
 
         def delete_batch(bid):
             code_, j = c["boss"].call("/api/batches/%d" % bid, method="DELETE")
-            check("刪掉一批匯入", code_ == 200, "" if code_ == 200 else str(j)[:200])
+            check("刪掉一批匯入", code_ == 200, "" if code_ == 200 else brief(code_, j))
 
         second = reimport()
         check("重新匯入後仍是轉單值", visible("winB") == N and visible("winA") == 0 and stats() == s1)
         check("沒有誤判與 Excel 不一致", c["boss"].get("/api/transfers/conflicts")["items"] == [])
         code_, u = c["winA"].call("/api/transfers/%d/undo" % no, {})
-        check("重新匯入後整批收回", code_ == 200 and u["reverted"] == N, str(u)[:200])
+        ok = code_ == 200 and u["reverted"] == N
+        check("重新匯入後整批收回", ok, "" if ok else brief(code_, u))
         check("收回後統計還原", stats() == s0)
 
         # ── 收回後刪最新批：回到上一批，收回過的轉單不能復活 ──
@@ -290,16 +350,30 @@ def main() -> int:
         check("刪舊批後仍是轉單值", stats() == s1 and visible("winB") == N and visible("winA") == 0)
         check("刪舊批後沒有誤判與 Excel 不一致", c["boss"].get("/api/transfers/conflicts")["items"] == [])
         code_, u = c["winA"].call("/api/transfers/%d/undo" % no, {})
-        check("刪舊批後整批收回", code_ == 200 and u["reverted"] == N, str(u)[:200])
+        ok = code_ == 200 and u["reverted"] == N
+        check("刪舊批後整批收回", ok, "" if ok else brief(code_, u))
         check("最後統計還原", stats() == s0)
         check("演練期間沒有新增寄信紀錄", counts(db)["mail_log"] == before_counts.get("mail_log", 0))
+    except Abort:
+        pass
+    except Exception as e:  # noqa: BLE001
+        (work / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        check("演練中途出錯", False, "%s，完整內容在工作目錄 error.log" % where(e))
     finally:
         server.terminate()
-        server.wait(timeout=30)
+        try:
+            server.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=30)
         log.close()
     print("\n結論：%s（工作目錄 %s 含資料複本，看完請自行處理）" % ("全部 PASS" if not FAILS else "FAIL：" + "、".join(FAILS), work))
     return 1 if FAILS else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001  啟動臨時服務之前的錯誤
+        print("[FAIL] 演練中途出錯 %s\n%s" % (where(e), "（詳細內容不印，避免帶出資料）"), flush=True)
+        sys.exit(1)
