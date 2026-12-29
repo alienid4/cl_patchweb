@@ -138,14 +138,19 @@ def _excel_values(db: Session, f: Finding) -> tuple:
 
 
 def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect: dict,
-          clear_target: bool, scope_ok: Callable[[Finding], bool], ip: Optional[str]) -> dict:
-    """todo：[(finding_id, vuln_key)]，已通過預檢的權限與指紋。一筆一個交易：負責人與部門一起成功或一起失敗。"""
+          clear_target: bool, scope_ok: Callable[[Finding], bool], ip: Optional[str],
+          pre_write: Optional[Callable] = None, batch_of: Optional[dict] = None) -> dict:
+    """todo：[(finding_id, vuln_key)]，已通過預檢的權限與指紋。一筆一個交易：負責人與部門一起成功或一起失敗。
+    pre_write(db, finding_id, 第一列)：同一交易裡、轉單之前要先寫的東西（表格匯入 W25 的進度／日期）；
+    不給就跟原本一樣。回傳值若是函式，commit 成功後呼叫。
+    batch_of：{vuln_key: 呼叫端讀清單時的批次}；不給就照原本從 rows_by_key 算。"""
     uname = getattr(user, "username", None)
     uid = getattr(user, "id", None)
     by_name = getattr(user, "display_name", None) or uname
     person = target["person"]
     emp = getattr(person, "employee_id", None)
-    batch_of = {k: r[0].batch_id for k, r in rows_by_key.items()}   # 呼叫端讀清單時的那一批
+    if batch_of is None:
+        batch_of = {k: r[0].batch_id for k, r in rows_by_key.items()}   # 呼叫端讀清單時的那一批
     db.rollback()
     changed, failed, hosts = 0, [], set()
     no, linked, stopped = None, "", 0
@@ -171,6 +176,10 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                 db.rollback()
                 failed.append({"id": fid, "host": host, "error": "轉單途中被別人改過，這筆沒有轉"})
                 continue
+            committed = None
+            if pre_write is not None:
+                committed = pre_write(db, fid, f0)
+                before = batchedit.state(db, f0)
             excel_owner, excel_dept = _excel_values(db, f0)
             if no is None:
                 t = Transfer(at=dt.datetime.now(), username=uname, user_id=uid, by_name=by_name,
@@ -205,6 +214,8 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                                 excel_owner=excel_owner, excel_department=excel_dept,
                                 origin_owner=excel_owner, origin_department=excel_dept, status="applied"))
             db.commit()
+            if committed is not None:
+                committed()
             no = number
             linked = "1" if person is not None else ""
             changed += 1

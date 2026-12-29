@@ -1,0 +1,592 @@
+"""W25 AI 表格匯入：每條規則一個正常、一個錯誤案例。全部走 HTTP（免登入或真登入）。"""
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+
+import pytest
+from sqlalchemy.orm import Session, sessionmaker
+
+from webvuln import config, security
+from webvuln.models import AuditLog, BatchEdit, Case, DirectoryEntry, Finding, Transfer
+
+_APP = Path(__file__).resolve().parents[1]
+
+
+def _fac(engine):
+    return sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
+
+
+def _row(ip, plugin="p1", owner="王大明", dept="甲部", **kw):
+    return dict({"host": ip, "plugin_id": plugin, "name": "弱點" + plugin, "sheet_key": "s", "owner": owner,
+                 "department": dept, "remediation_due": "2026-04-01", "close_status": "未結案"}, **kw)
+
+
+def _import(client, rows):
+    r = client.post("/api/import", json={"findings": rows})
+    assert r.status_code == 200, r.text
+
+
+def _people(engine, extra=()):
+    """名錄：王大明(甲部)、李小華(甲部)、陳小美(乙部)、兩位林同名。"""
+    with _fac(engine)() as s:
+        for emp, name, dep in (("E001", "王大明", "甲部"), ("E002", "李小華", "甲部"), ("E003", "陳小美", "乙部"),
+                               ("E004", "林同名", "甲部"), ("E005", "林同名", "甲部")) + tuple(extra):
+            s.add(DirectoryEntry(kind="person", source="ad_import", employee_id=emp, chinese_name=name,
+                                 display_name=name, department=dep, email=emp + "@example.test", enabled=True))
+        s.commit()
+
+
+@pytest.fixture
+def data(client, engine):
+    _import(client, [_row("10.0.0.%d" % i) for i in range(1, 5)] +
+            [_row("10.0.0.1", "p2"), _row("10.0.0.9", owner="陳小美", dept="乙部")])
+    _people(engine)
+    return client
+
+
+def _state(engine):
+    """(ip, plugin) → 目前值。"""
+    with _fac(engine)() as s:
+        cs = {c.vuln_key: c for c in s.query(Case).all()}
+        from webvuln import cases
+        out = {}
+        for f in s.query(Finding).all():
+            c = cs.get(cases.key_str(f))
+            out[(f.host, f.plugin_id)] = (f.owner, f.department, c.status if c else "",
+                                          c.target_date.isoformat() if c and c.target_date else None,
+                                          c.track_note if c else None)
+        return out
+
+
+def _preview(client, text, **choices):
+    r = client.post("/api/table-import/preview", json={"text": text, "choices": choices})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _apply(client, text, pv, **choices):
+    return client.post("/api/table-import/apply", json={"text": text, "choices": choices, "expect": pv["expect"]})
+
+
+def _run(client, text, **choices):
+    pv = _preview(client, text, **choices)
+    assert pv["can_apply"], (pv["blockers"], pv["errors"], pv["groups"])
+    r = _apply(client, text, pv, **choices)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def T(*rows, head="IP\t弱點編號\t處理進度"):
+    return "\n".join([head] + list(rows))
+
+
+def _items(pv):
+    return [i for g in pv["groups"] for i in g["items"]]
+
+
+# ── 兩種貼法 ──
+def test_tab_paste_two_columns_only_status(data, engine):
+    """最常見：IP、處理進度兩欄。弱點編號空白 → 不自動勾選。"""
+    text = "IP\t處理進度\n10.0.0.2-3\t展延送審中"
+    pv = _preview(data, text)
+    assert [i["selected"] for i in _items(pv)] == [False, False] and not pv["can_apply"]
+    tick = {str(i["id"]): True for i in _items(pv)}
+    res = _run(data, text, tick=tick)
+    assert res["changed"] == 2
+    st = _state(engine)
+    assert st[("10.0.0.2", "p1")][2] == "展延送審中" and st[("10.0.0.4", "p1")][2] == ""
+
+
+def test_markdown_paste_with_surrounding_text_and_todo(data, engine):
+    text = ("好的，以下是整理結果：\n\n| 組別 | IP | 弱點編號 | 處理進度 |\n|---|---|---|---|\n"
+            "| 1 | 10.0.0.1、10.0.0.2 | p1 | 處理中 |\n\n要你確認：\n- 第 1 組的日期不明確\n")
+    pv = _preview(data, text)
+    assert pv["todo"] == ["- 第 1 組的日期不明確"] and not pv["can_apply"]
+    assert any("要你確認" in b for b in pv["blockers"])
+    assert _run(data, text, ack_todo=True)["changed"] == 2
+    assert _preview(data, text.replace("- 第 1 組的日期不明確", "無"))["todo"] == []
+
+
+def test_no_table_and_broken_table(data):
+    assert "找不到表格" in _preview(data, "請幫我把 10.0.0.1 改成處理中")["errors"][0]["message"]
+    broken = T("10.0.0.1\tp1\t處理中", "（中間的說明）", "10.0.0.2\tp1\t處理中")
+    assert "斷掉" in _preview(data, broken)["errors"][0]["message"]
+    md = "| IP | 處理進度 |\n|--|--|\n| 10.0.0.1 | 處理中 |\n\n| 10.0.0.2 | 處理中 |"
+    assert "斷掉" in _preview(data, md)["errors"][0]["message"]
+    more = "| IP | 原因 |\n|--|--|\n| 10.0.0.1 | 甲|乙 |"
+    assert "欄數" in _preview(data, more)["errors"][0]["message"]
+
+
+# ── 欄位 ──
+def test_column_order_free_and_missing_ip(data):
+    pv = _preview(data, "處理進度\tIP\t弱點編號\n處理中\t10.0.0.2\tp1")
+    assert pv["errors"] == [] and pv["totals"]["will_change"] == 1
+    pv = _preview(data, "弱點編號\t處理進度\np1\t處理中")
+    assert "IP" in pv["errors"][0]["message"]
+    pv = _preview(data, T("\tp1\t處理中"))
+    assert pv["errors"][0] == {"row": 1, "column": "IP", "message": "IP 必填"}
+
+
+def test_unknown_column_is_announced_and_needs_ack(data, engine):
+    text = "IP\t弱點編號\t處理進度\t變更時間\n10.0.0.2\tp1\t處理中\t2026/1/1"
+    pv = _preview(data, text)
+    assert pv["unknown_columns"] == ["變更時間"] and not pv["can_apply"]
+    assert any("這欄不會匯入" in b for b in pv["blockers"])
+    r = _apply(data, text, pv)
+    assert r.status_code == 400 and _state(engine)[("10.0.0.2", "p1")][2] == ""
+    assert _run(data, text, ack_unknown=True)["changed"] == 1
+
+
+def test_duplicate_column_rejected(data):
+    pv = _preview(data, "IP\tIP\n10.0.0.1\t10.0.0.2")
+    assert "兩次" in pv["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("ip", ["10.0.0.5-2", "10.0.0.300", "10.0.0", "abc", "10.0.0.1:443", "10.0.0.1-10.0.1.3"])
+def test_bad_ip_rejects_whole_paste(data, engine, ip):
+    pv = _preview(data, T("10.0.0.2\tp1\t處理中", "%s\tp1\t處理中" % ip))
+    assert pv["errors"][0]["row"] == 2 and pv["errors"][0]["column"] == "IP" and pv["groups"] == []
+    r = _apply(data, T("10.0.0.2\tp1\t處理中", "%s\tp1\t處理中" % ip), pv)
+    assert r.status_code == 400 and _state(engine)[("10.0.0.2", "p1")][2] == ""
+
+
+def test_ip_forms_range_and_list():
+    from webvuln import tableimport
+    for cell in ("10.1.2.111-116", "10.1.2.111～116", "10.1.2.111－10.1.2.116", "１０.１.２.１１１ - １１６"):
+        assert tableimport.expand_ips(cell) == (["10.1.2.%d" % i for i in range(111, 117)], [])
+    assert tableimport.expand_ips("10.1.2.1、10.1.2.3, 10.1.2.1")[0] == ["10.1.2.1", "10.1.2.3"]
+
+
+def test_date_ok_and_bad(data, engine):
+    head = "IP\t弱點編號\t預計完成日"
+    pv = _preview(data, T("10.0.0.2\tp1\t115/6/30", head=head))
+    assert pv["errors"][0]["column"] == "預計完成日" and pv["errors"][0]["row"] == 1
+    assert _preview(data, T("10.0.0.2\tp1\t2026/02/30", head=head))["errors"]
+    _run(data, T("10.0.0.2\tp1\t2026/6/30", head=head))
+    assert _state(engine)[("10.0.0.2", "p1")][3] == "2026-06-30"
+
+
+def test_blank_never_clears(data, engine):
+    head = "IP\t弱點編號\t處理進度\t預計完成日\t負責人\t部門\t原因"
+    _run(data, T("10.0.0.2\tp1\t處理中\t2026/6/30\t\t\t第一次", head=head))
+    before = _state(engine)[("10.0.0.2", "p1")]
+    pv = _preview(data, T("10.0.0.2\tp1\t\t\t\t\t", head=head))
+    assert pv["totals"]["will_change"] == 0 and not pv["can_apply"]
+    _run(data, T("10.0.0.2\tp1\t要申請展延\t\t\t\t", head=head))
+    after = _state(engine)[("10.0.0.2", "p1")]
+    assert after[2] == "要申請展延" and after[3] == before[3] and after[4] == before[4] and after[0] == before[0]
+
+
+def test_reason_is_appended(data, engine):
+    head = "IP\t弱點編號\t原因"
+    _run(data, T("10.0.0.2\tp1\t系統汰換", head=head))
+    _run(data, T("10.0.0.2\tp1\t等廠商", head=head))
+    note = _state(engine)[("10.0.0.2", "p1")][4]
+    assert "系統汰換" in note and note.splitlines()[-1].endswith("等廠商") and len(note.splitlines()) == 2
+
+
+# ── 狀態 ──
+def test_progress_display_and_system_values(data):
+    from webvuln import logic, tableimport
+    for v in ("處理中", "要申請展延", "要申請例外", "展延送審中", "例外送審中", "等複掃"):
+        assert tableimport.parse_progress(v) == (v, False)
+        assert tableimport.parse_progress(logic.progress_display(v)) == (v, False)
+    assert tableimport.parse_progress("結案申請中") == ("等複掃", False)
+
+
+@pytest.mark.parametrize("bad", ["資安已確認結案", "資安已確認結案（待 Excel 更新）", "已結案", "隨便"])
+def test_progress_not_allowed(data, bad):
+    pv = _preview(data, T("10.0.0.2\tp1\t%s" % bad))
+    assert pv["errors"][0]["column"] == "處理進度"
+
+
+@pytest.mark.parametrize("word", ["已送資安", "等資安改 Excel", "已送完、等資安改 Excel"])
+def test_ambiguous_progress_must_be_picked(data, engine, word):
+    text = T("10.0.0.2\tp1\t%s" % word)
+    pv = _preview(data, text)
+    assert pv["groups"][0]["need_progress_choice"] and pv["groups"][0]["blocked"] and not pv["can_apply"]
+    assert not _preview(data, text, progress={"1": "處理中"})["can_apply"]   # 只能選三種
+    _run(data, text, progress={"1": "例外送審中"})
+    assert _state(engine)[("10.0.0.2", "p1")][2] == "例外送審中"
+
+
+# ── 台數 ──
+def test_count_mismatch_needs_ack_and_is_logged(data, engine):
+    head = "IP\t弱點編號\t申請書台數\t處理進度"
+    text = T("10.0.0.1-2\tp1\t3\t處理中", "10.0.0.3\tp1\t1\t處理中", head=head)
+    pv = _preview(data, text)
+    g1, g2 = pv["groups"]
+    assert g1["count_mismatch"] and g1["blocked"] and g1["ip_count"] == 2 and not g2["blocked"]
+    assert pv["totals"]["will_change"] == 1   # 只停那一組
+    _run(data, text, ack_count=[1])
+    with _fac(engine)() as s:
+        a = s.query(AuditLog).filter(AuditLog.action == "table_import").one()
+        assert "第1列 申請書3台／展開2台" in a.detail
+    log = data.get("/api/my-activity").json()["items"]
+    mine = [x for x in log if x["action"] == "table_import"][0]
+    assert mine["action_label"] == "貼上申請表匯入" and "rows" not in mine["detail"]
+    assert _preview(data, T("10.0.0.4\tp1\t幾台\t處理中", head=head))["errors"][0]["column"] == "申請書台數"
+
+
+def test_missing_host_and_unknown_plugin(data):
+    pv = _preview(data, T("10.0.0.2、10.0.0.77\tp1\t處理中", "10.0.0.3\tp9\t處理中"))
+    assert pv["groups"][0]["missing_hosts"] == ["10.0.0.77"] and pv["groups"][0]["hit"] == 1
+    assert pv["groups"][1]["unknown_plugins"] == ["p9"] and pv["groups"][1]["no_plugin_hosts"] == ["10.0.0.3"]
+    assert pv["groups"][1]["hit"] == 0
+
+
+def test_excel_closed_rows_not_listed(client, engine):
+    _import(client, [_row("10.0.0.1"), _row("10.0.0.1", "p2", close_status="已結案")])
+    pv = _preview(client, T("10.0.0.1\t\t處理中"))
+    assert pv["groups"][0]["hit"] == 1 and pv["groups"][0]["closed_skipped"] == 1
+
+
+# ── 同一筆在兩組 ──
+def test_same_finding_in_two_groups_must_be_picked(data, engine):
+    text = T("10.0.0.2\tp1\t處理中", "10.0.0.2-3\tp1\t要申請展延")
+    pv = _preview(data, text)
+    assert len(pv["conflicts"]) == 1 and pv["conflicts"][0]["rows"] == [1, 2] and not pv["can_apply"]
+    assert _apply(data, text, pv).status_code == 400
+    fid = str(pv["conflicts"][0]["id"])
+    res = _run(data, text, assign={fid: 1})
+    st = _state(engine)
+    assert res["changed"] == 2 and st[("10.0.0.2", "p1")][2] == "處理中" and st[("10.0.0.3", "p1")][2] == "要申請展延"
+    pv = _preview(data, T("10.0.0.4\tp1\t處理中", "10.0.0.4\tp1\t要申請展延"), assign={str(_items(_preview(
+        data, T("10.0.0.4\tp1\t處理中")))[0]["id"]): 0})
+    assert pv["totals"]["will_change"] == 0   # 兩組都不套用
+
+
+# ── 負責人 ──
+def test_only_owner_column_then_batch_undo(data, engine):
+    text = "IP\t負責人\n10.0.0.2-3\t李小華"
+    tick = {str(i["id"]): True for i in _items(_preview(data, text))}
+    res = _run(data, text, tick=tick)
+    assert res["changed"] == 2 and res["batch_no"] and not res["transfer_nos"]
+    st = _state(engine)
+    assert st[("10.0.0.2", "p1")][:2] == ("李小華", "甲部")   # 部門不自動連動
+    u = data.post("/api/batch-edits/%d/undo" % res["batch_no"]).json()
+    assert u["reverted"] == 2 and not u["kept"]
+    assert _state(engine)[("10.0.0.2", "p1")][:2] == ("王大明", "甲部")
+
+
+def test_owner_not_found_blocks_that_row(data):
+    pv = _preview(data, "IP\t弱點編號\t負責人\n10.0.0.2\tp1\t查無此人\n10.0.0.3\tp1\t李小華")
+    assert "第 1 列" in pv["groups"][0]["blocked"] and "查無此人" in pv["groups"][0]["blocked"]
+    assert not pv["groups"][1]["blocked"] and pv["totals"]["will_change"] == 1
+
+
+def test_same_name_pick_or_employee_id(data, engine):
+    text = "IP\t弱點編號\t負責人\n10.0.0.2\tp1\t林同名"
+    pv = _preview(data, text)
+    g = pv["groups"][0]
+    assert "同名" in g["blocked"] and len(g["owner_candidates"]) == 2 and not pv["can_apply"]
+    assert not _preview(data, text, owner_pick={"1": g["owner_candidates"][0]["pick_id"]})["groups"][0]["blocked"]
+    assert not _preview(data, text.replace("林同名", "林同名(E005)"))["groups"][0]["blocked"]
+    assert "查無" in _preview(data, text.replace("林同名", "林同名（E999）"))["groups"][0]["blocked"]
+    _run(data, text, owner_pick={"1": g["owner_candidates"][1]["pick_id"]})
+    assert _state(engine)[("10.0.0.2", "p1")][0] == "林同名"
+
+
+def test_owner_from_other_department_is_hinted_and_blocked_like_w26(data):
+    pv = _preview(data, "IP\t弱點編號\t負責人\n10.0.0.2\tp1\t陳小美")
+    it = _items(pv)[0]
+    assert "名錄部門是 乙部" in it["hints"][0] and "轉單" in it["error"] and not pv["can_apply"]
+
+
+def test_department_must_exist_and_needs_owner(data):
+    head = "IP\t弱點編號\t負責人\t部門\t原因"
+    pv = _preview(data, T("10.0.0.2\tp1\t陳小美\t不存在部\t換人", head=head))
+    assert "部門" in pv["groups"][0]["blocked"]
+    pv = _preview(data, T("10.0.0.2\tp1\t\t乙部\t換人", head=head))
+    assert "兩欄一起填" in _items(pv)[0]["error"]
+
+
+# ── 轉單 ──
+XFER_HEAD = "IP\t弱點編號\t處理進度\t負責人\t部門\t原因"
+
+
+def test_owner_and_department_is_transfer_and_needs_reason(data, engine):
+    pv = _preview(data, T("10.0.0.2\tp1\t\t陳小美\t乙部\t", head=XFER_HEAD))
+    assert "原因必填" in _items(pv)[0]["error"] and not pv["can_apply"]
+    res = _run(data, T("10.0.0.2\tp1\t\t陳小美\t乙部\t組織調整", head=XFER_HEAD))
+    assert res["transfer_nos"] and res["batch_no"] is None and "Excel" in res["notice"]
+    st = _state(engine)[("10.0.0.2", "p1")]
+    assert st[:2] == ("陳小美", "乙部") and "轉單第" in st[4]
+
+
+def test_transfer_with_progress_is_one_transaction_and_both_undoable(data, engine):
+    res = _run(data, T("10.0.0.2\tp1\t處理中\t陳小美\t乙部\t組織調整", "10.0.0.3\tp1\t處理中\t\t\t", head=XFER_HEAD))
+    assert res["changed"] == 2 and res["batch_no"] and len(res["transfer_nos"]) == 1
+    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("陳小美", "乙部", "處理中")
+    # 轉單後直接用批次復原 → 轉單那筆擋下
+    u = data.post("/api/batch-edits/%d/undo" % res["batch_no"]).json()
+    assert u["reverted"] == 1 and "轉單" in u["kept"][0]["reason"]
+    # 先收回轉單，再整批復原 → 全部回到原狀
+    assert data.post("/api/login", json=_super(engine)).status_code == 200
+    t = data.post("/api/transfers/%d/undo" % res["transfer_nos"][0]).json()
+    assert t["reverted"] == 1, t
+    u = data.post("/api/batch-edits/%d/undo" % res["batch_no"]).json()
+    assert u["reverted"] == 1 and not u["kept"], u
+    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("王大明", "甲部", "")
+
+
+def test_transfer_failure_keeps_every_field(data, engine, monkeypatch):
+    """同一筆的所有欄位一起成功或一起失敗：轉單寫到一半失敗，進度也不能留下。"""
+    from webvuln import transfers
+
+    def boom(*a, **k):
+        raise ValueError("故意失敗")
+    text = T("10.0.0.2\tp1\t處理中\t陳小美\t乙部\t組織調整", head=XFER_HEAD)
+    pv = _preview(data, text)
+    monkeypatch.setattr(transfers, "_attach_sig", boom)
+    r = _apply(data, text, pv).json()
+    assert r["changed"] == 0 and r["failed"] and r["batch_no"] is None
+    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("王大明", "甲部", "")
+    with _fac(engine)() as s:
+        assert s.query(BatchEdit).count() == 0 and s.query(Transfer).count() == 0
+
+
+def test_same_name_warning_on_transfer_needs_ack(data, engine):
+    with _fac(engine)() as s:
+        s.add(DirectoryEntry(kind="person", source="ad_import", employee_id="E006", chinese_name="陳小美",
+                             display_name="陳小美", department="乙部", enabled=True))
+        s.commit()
+    text = T("10.0.0.2\tp1\t\t陳小美(E003)\t乙部\t組織調整", head=XFER_HEAD)
+    pv = _preview(data, text)
+    assert pv["same_name"] and not pv["can_apply"]
+    assert _run(data, text, ack_same_name=True)["changed"] == 1
+
+
+# ── 權限 ──
+def _user(engine, name, role, display, dept):
+    with _fac(engine)() as s:
+        security.create_user(s, name, "pw12345", role=role, display_name=display, department=dept)
+    return {"username": name, "password": "pw12345"}
+
+
+def _super(engine):
+    return _user(engine, "su_w25", "super_admin", "管理員", None)
+
+
+def test_no_permission_rows_are_counted_not_shown(data, engine, monkeypatch):
+    cred = _user(engine, "u1", "user", "王大明", "甲部")
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    assert data.post("/api/login", json=cred).status_code == 200
+    pv = _preview(data, T("10.0.0.2\tp1\t處理中", "10.0.0.9\tp1\t處理中"))
+    assert pv["totals"]["no_permission"] == 1 and pv["groups"][1]["items"] == []
+    assert pv["groups"][1]["no_permission"] == 1 and "陳小美" not in str(pv)
+    # 一般使用者不能轉單；權限看「改之前」的負責人；整筆都不改
+    pv = _preview(data, T("10.0.0.2\tp1\t處理中\t陳小美\t乙部\t換人", head=XFER_HEAD))
+    assert "轉單限" in _items(pv)[0]["error"] and not pv["can_apply"]
+    # 換掉自己名下的負責人＋改進度：以改之前判斷，一起成功
+    res = _run(data, "IP\t弱點編號\t處理進度\t負責人\n10.0.0.2\tp1\t處理中\t李小華")
+    assert res["changed"] == 1 and not res["failed"]
+    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("李小華", "甲部", "處理中")
+
+
+def test_not_logged_in_cannot_use(data, engine, monkeypatch):
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    for path in ("preview", "apply"):
+        r = data.post("/api/table-import/" + path, json={"text": T("10.0.0.2\tp1\t處理中"), "choices": {}, "expect": {}})
+        assert r.status_code == 401
+
+
+# ── 預覽後被改、重貼、舊的那份 ──
+def test_apply_requires_preview_and_rejects_changed_data(data, engine):
+    text = T("10.0.0.2\tp1\t處理中")
+    assert data.post("/api/table-import/apply", json={"text": text, "choices": {}}).status_code == 400
+    pv = _preview(data, text)
+    fid = _items(pv)[0]["id"]
+    assert data.post("/api/findings/%d/overlay" % fid, json={"set_note": True, "note": "別人寫的"}).status_code == 200
+    r = _apply(data, text, pv)
+    assert r.status_code == 409 and _state(engine)[("10.0.0.2", "p1")][2] == ""
+
+
+def test_preview_shows_last_change(data):
+    text = T("10.0.0.2\tp1\t處理中")
+    assert _items(_preview(data, text))[0]["last_at"] == ""
+    _run(data, text)
+    it = _items(_preview(data, text))[0]
+    assert it["last_at"].startswith(dt.date.today().isoformat()) and it["last_by"]
+
+
+def test_same_paste_again_writes_nothing(data, engine):
+    head = "IP\t弱點編號\t處理進度\t預計完成日\t負責人\t部門\t原因"
+    text = T("10.0.0.2\tp1\t處理中\t2026/6/30\t陳小美\t乙部\t換人", "10.0.0.3\tp1\t處理中\t\t李小華\t\t等廠商", head=head)
+    _run(data, text)
+    with _fac(engine)() as s:
+        count = (s.query(AuditLog).count(), s.query(BatchEdit).count(), s.query(Transfer).count())
+    pv = _preview(data, text)
+    assert pv["seen_before"] and pv["totals"]["will_change"] == 0 and not pv["can_apply"]
+    assert pv["old_warnings"] == []
+    r = _apply(data, text, pv)
+    assert r.status_code == 200 and "沒有差異" in r.json()["message"]
+    with _fac(engine)() as s:
+        assert (s.query(AuditLog).count(), s.query(BatchEdit).count(), s.query(Transfer).count()) == count
+
+
+def test_later_paste_wins_and_old_paste_warns(data, engine):
+    """12/20 寫過、12/23 再寫一次：以最後一次為準；再貼回舊的那份要警告、確認後才套用。"""
+    head = "IP\t弱點編號\t處理進度\t預計完成日\t原因"
+    old = T("10.0.0.2\tp1\t處理中\t2026/6/30\t12/20 寫的", head=head)
+    new = T("10.0.0.2\tp1\t展延送審中\t2026/9/30\t12/23 寫的", head=head)
+    _run(data, old)
+    _run(data, new)
+    st = _state(engine)[("10.0.0.2", "p1")]
+    assert st[2:4] == ("展延送審中", "2026-09-30") and "12/20 寫的" in st[4] and "12/23 寫的" in st[4]
+    pv = _preview(data, old)
+    assert pv["old_warnings"] and not pv["can_apply"] and any("舊的那份" in b for b in pv["blockers"])
+    assert _apply(data, old, pv).status_code == 400
+    assert _state(engine)[("10.0.0.2", "p1")][2] == "展延送審中"
+    _run(data, old, ack_old=True)
+    assert _state(engine)[("10.0.0.2", "p1")][2:4] == ("處理中", "2026-06-30")
+
+
+# ── 內容一律當資料、上限 ──
+def test_html_in_reason_is_stored_as_text(data, engine):
+    payload = "<img src=x onerror=alert(1)>"
+    text = T("10.0.0.2\tp1\t" + payload, head="IP\t弱點編號\t原因")
+    pv = _preview(data, text)
+    assert payload in _items(pv)[0]["changes"][0]["new"]
+    _run(data, text)
+    assert payload in _state(engine)[("10.0.0.2", "p1")][4]
+    js = (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
+    assert "innerHTML" not in js and "html:" not in js   # 只用 textContent
+
+
+def test_more_than_1000_is_refused_not_truncated(client, engine):
+    _import(client, [_row("10.%d.%d.%d" % (0, i // 250, i % 250 + 1)) for i in range(1001)])
+    text = "IP\t弱點編號\t處理進度\n" + "\n".join("10.0.%d.1-250\tp1\t處理中" % i for i in range(5))
+    pv = _preview(client, text)
+    assert pv["totals"]["selected"] == 1001 and not pv["can_apply"]
+    assert any("1000" in b for b in pv["blockers"])
+    assert _apply(client, text, pv).status_code == 400
+    with _fac(engine)() as s:
+        assert s.query(BatchEdit).count() == 0
+
+
+# ── 給 AI 的指令：照抄定稿檔，不另寫 ──
+def test_ai_prompt_is_the_approved_text():
+    src = _APP.parent / "deliverables" / "A3_申請書轉表格提示詞_2026-12-29.md"
+    if not src.is_file():
+        pytest.skip("離線安裝包不含 deliverables/")
+    block = src.read_text(encoding="utf-8").split("```text\n", 1)[1].split("\n```", 1)[0]
+    shipped = (_APP / "frontend" / "config" / "ai_table_prompt.txt").read_text(encoding="utf-8")
+    assert shipped.rstrip("\n") == block.rstrip("\n")
+
+
+# ── W25-F1：獨立審查中風險 ──
+def test_m1_same_name_owner_can_be_picked_when_only_department_changes(client, engine):
+    _import(client, [_row("10.0.1.1", owner="林同名")])
+    _people(engine, extra=(("E006", "林同名", "乙部"),))
+    text = T("10.0.1.1\tp1\t\t林同名\t乙部\t改部門", head=XFER_HEAD)
+    g = _preview(client, text)["groups"][0]
+    assert len(g["owner_candidates"]) == 3 and "同名" in g["blocked"]
+    pick = [c for c in g["owner_candidates"] if c["department"] == "乙部"][0]["pick_id"]
+    pv = _preview(client, text, owner_pick={"1": pick})
+    assert pv["same_name"] and not pv["can_apply"]   # 同名轉單仍要確認
+    assert _preview(client, text, owner_pick={"1": pick}, ack_same_name=True)["can_apply"]
+    by_emp = text.replace("林同名", "林同名(E006)")
+    res = _run(client, by_emp, ack_same_name=True)
+    assert res["transfer_nos"] and _state(engine)[("10.0.1.1", "p1")][:2] == ("林同名", "乙部")
+
+
+def test_m1_wrong_employee_id_blocks_department_change(client, engine):
+    _import(client, [_row("10.0.1.1", owner="林同名")])
+    _people(engine)
+    pv = _preview(client, T("10.0.1.1\tp1\t\t林同名(E999)\t乙部\t改部門", head=XFER_HEAD))
+    assert "查無" in pv["groups"][0]["blocked"] and not pv["can_apply"]
+
+
+@pytest.mark.parametrize("text", [
+    'IP\t弱點編號\t原因\n10.0.0.1\tp1\t"第一行說明\n第二行重要內容"',
+    'IP\t原因\t弱點編號\n10.0.0.2\t好\tp1\n10.0.0.1\t"第一行\n第二行"\tp1',
+])
+def test_m2_unclosed_quote_is_rejected(data, text):
+    pv = _preview(data, text)
+    assert pv["errors"] and "引號" in pv["errors"][0]["message"] and pv["errors"][0]["row"] >= 1
+    assert not pv["can_apply"]
+
+
+def test_m2_balanced_quotes_are_fine(data):
+    pv = _preview(data, 'IP\t弱點編號\t原因\n10.0.0.1\tp1\t"重要" 系統\n10.0.0.2\tp1\t"整格"')
+    assert pv["errors"] == [] and pv["totals"]["will_change"] == 2
+
+
+@pytest.mark.parametrize("text", [
+    "IP\t弱點編號\t原因\n10.0.0.1\tp1\ta\n2   10.0.0.2  p1  b",
+    "組別\tIP\t弱點編號\n1\t10.0.0.1\tp1\n2   10.0.0.2  p1",
+    "| IP | 原因 |\n|--|--|\n| 10.0.0.1 | a |\n另外 10.0.0.2 也要改",
+    "| IP | 原因 |\n|--|--|\n| 10.0.0.1 | a |\n```\n10.0.0.2 , b",
+])
+def test_m2_ip_outside_table_is_rejected(data, text):
+    pv = _preview(data, text)
+    assert pv["errors"] and "不在表格" in pv["errors"][0]["message"] and pv["groups"] == []
+
+
+def test_m3_transferred_out_rows_are_not_offered_for_attachment(data, engine, monkeypatch):
+    cred = _user(engine, "win", "dept_admin", "甲窗口", "甲部")
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    assert data.post("/api/login", json=cred).status_code == 200
+    res = _run(data, T("10.0.0.2\tp1\t\t陳小美\t乙部\t移交", "10.0.0.3\tp1\t處理中\t\t\t", head=XFER_HEAD))
+    assert len(res["applied_ids"]) == 2 and len(res["attach_ids"]) == 1 and res["attach_denied"] == 1
+    a = data.post("/api/attachments/bulk?ids=%s&name=a.txt&kind=其他" % res["attach_ids"][0], content=b"x").json()
+    assert a["applied"] == 1 and not a["skipped"]
+    js = (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
+    assert "請由新單位或管理員掛" in js and "deps.attach(res.attach_ids" in js
+
+
+def test_m4_transfer_apply_does_not_reload_every_finding(client, engine):
+    from sqlalchemy import event
+    _import(client, [_row("10.0.0.%d" % i) for i in range(1, 6)] +
+            [_row("10.9.%d.%d" % (i // 200, i % 200 + 1)) for i in range(400)])
+    _people(engine)
+    text = "IP\t弱點編號\t負責人\t部門\t原因\n" + "\n".join("10.0.0.%d\tp1\t陳小美\t乙部\t原因%d" % (i, i) for i in range(1, 6))
+    pv = _preview(client, text)
+    n = [0]
+
+    def count(*a):
+        n[0] += 1
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        r = _apply(client, text, pv)
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert r.json()["changed"] == 5 and len(r.json()["transfer_nos"]) == 5
+    assert n[0] < 800, n[0]   # 修前是「組數 × 全部弱點筆數」起跳（2000 以上）
+
+
+def test_m5_locked_rows_are_unticked_and_count_matches(data):
+    def shown(pv):
+        return sum(1 for i in _items(pv) if i["selected"])
+    pv = _preview(data, "IP\t弱點編號\t處理進度\n10.0.0.1-3\tp1\t已送資安")
+    assert all(i["locked"] and not i["selected"] for i in _items(pv)) and pv["totals"]["selected"] == 0
+    text = T("10.0.0.2\tp1\t處理中", "10.0.0.2-3\tp1\t要申請展延")
+    pv = _preview(data, text)
+    dup = [i for i in _items(pv) if i["conflict_rows"]]
+    assert len(dup) == 2 and all(i["locked"] and not i["selected"] for i in dup)
+    assert shown(pv) == pv["totals"]["selected"] == 1
+    pv = _preview(data, text, assign={str(dup[0]["id"]): 2})
+    assert [i["locked"] for i in _items(pv) if i["conflict_rows"]] == [True, False]
+    assert shown(pv) == pv["totals"]["selected"] == 2
+    js = (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
+    assert "cb.checked = it.selected" in js and "it.locked" in js
+
+
+def test_m6_items_have_fixed_sequence_numbers(data):
+    text = T("10.0.0.1-2\t\t處理中", "10.0.0.3\tp1\t處理中")
+    pv = _preview(data, text)
+    assert [i["seq"] for i in _items(pv)] == list(range(1, len(_items(pv)) + 1))
+    again = _preview(data, text, tick={str(_items(pv)[0]["id"]): True})
+    assert [(i["seq"], i["id"]) for i in _items(again)] == [(i["seq"], i["id"]) for i in _items(pv)]
+    assert "'項次'" in (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
+
+
+def test_low_progress_options_come_from_system(data):
+    from webvuln import logic, tableimport
+    pv = _preview(data, T("10.0.0.2\tp1\t已送資安"))
+    assert pv["progress_options"] == [[v, logic.progress_display(v)] for v in tableimport.PROGRESS_CHOICES]
+    js = (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
+    assert "preview.progress_options" in js and "展延送審中（等核准）" not in js
+    assert "'說明'" in js and "'更多'" in js and "wx-sortkey" in js

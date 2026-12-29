@@ -22,11 +22,11 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, tableimport, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db, safe_error
 from .db import is_busy as _is_busy
 from .dbbackup import backup_sqlite
-from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, Transfer, User, UserSession
+from .models import Attachment, AuditLog, BatchEdit, DirectoryEntry, Finding, MailLog, Transfer, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
@@ -923,48 +923,28 @@ def api_bulk_preview(body: BulkOverlayIn, db: Session = Depends(get_db),
             "summary": [{"label": k[0], "old": k[1], "new": k[2], "count": n} for k, n in summary.items()]}
 
 
-@app.post("/api/findings/bulk-overlay")
-def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depends(get_db),
-                     user: User = Depends(require_write_role)):
-    """批次改多筆弱點的疊加欄（負責人／部門／備註／預計完成日／處理進度）：一次套同一個值（備註可附加）。
-    權限看最新一批的同身分那一列；逐筆一個交易（疊加層＋稽核＋復原用紀錄）；無權限只回 id、不回主機。
-    回 requested（送來幾筆）／unique（去重後的弱點數）／changed／unchanged／failed／batch_no（批次號）。"""
-    plan = _bulk_plan(db, user, body)
-    fields, chk, skipped, failed = plan["fields"], plan["chk"], plan["skipped"], plan["failed"]
+def _run_bulk(db: Session, user, todo: list, rows_by_key: dict, summary: str, note_mode: str,
+              check_expect: bool, ip) -> dict:
+    """批次寫入迴圈（批次修改 W24 與表格匯入 W25 共用）：一筆一個交易（疊加層＋稽核＋復原用紀錄）。
+    呼叫前要先結束讀取交易（db.rollback）。todo 每筆：fid／tgt／key／tgt_id／batch_id／fields／chk／owner／pick／expect。"""
     uname = getattr(user, "username", None)
-    rows_by_key = plan["rows_by_key"]
-    if body.expect is not None:
-        # 預檢看過的每一筆，現在都要還能改、而且內容沒變（被轉走、消失、沒權限也算變了）
-        now_ok = {str(fid): tgt for fid, tgt in plan["ok"]}
-        stale = []
-        for key in dict.fromkeys(list(body.expect) + list(now_ok)):
-            tgt = now_ok.get(key)
-            if tgt is None or body.expect.get(key) != batchedit.sig(batchedit.state(db, tgt)):
-                # 只有通過權限的列才講主機名；其餘（沒權限、消失、亂填的編號）只回編號
-                stale.append((query.display_host(tgt) if tgt is not None else None) or "#%s" % key[:12])
-        if stale:
-            raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
-                len(stale), "、".join(stale[:10]) + (" 等" if len(stale) > 10 else "")))
+    failed: list = []
+    done_ids: list = []
     changed, unchanged = 0, 0
     link = ""
+    linked_ids: set = set()
     rec = None   # 有東西真的改到才建批次號
     rec_no = None    # 已經 commit 進資料庫的批次號
     stopped = 0      # 資料庫忙碌而沒處理到的筆數
     hosts: set = set()
-    summary = "、".join(batchedit.FIELD_LABEL[k] for k in batchedit.FIELD_LABEL if k in fields)
-    if "note" in fields:
-        summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
-    # 迴圈要用的全部先轉成純值，再結束查詢用的交易：鎖之前不碰 ORM 屬性
-    todo = [(fid, tgt, cases.key_str(tgt), tgt.id, tgt.batch_id) for fid, tgt in plan["ok"]]
-    ip = _client_ip(request)
-    db.rollback()
-    for done, (fid, tgt, key, tgt_id, batch_id) in enumerate(todo):
+    for done, t in enumerate(todo):
         batchedit.yield_to_others(done)
+        fid, tgt, key, fields, chk = t["fid"], t["tgt"], t["key"], t["fields"], t["chk"]
         try:
             # 一筆一個交易：拿寫入鎖 → 重讀 → 再比一次指紋 → 寫 → commit
             batchedit.lock_for_write(db)
             rows = rows_by_key[key]
-            if batchedit.latest_batch_id(db) != batch_id:
+            if batchedit.latest_batch_id(db) != t["batch_id"]:
                 db.rollback()
                 failed.append({"id": fid, "error": "套用途中資料換了一批，這筆沒有寫入"})
                 continue
@@ -974,7 +954,7 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
                 db.rollback()
                 failed.append({"id": fid, "error": "沒有權限，這筆沒有寫入"})
                 continue
-            mine_chk = None if chk is None else directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
+            mine_chk = None if chk is None else directory.check_owner(db, t["owner"], tgt.owner, t["pick"])
             cross = transfers.cross_department_error(db, rows, fields, mine_chk)
             if cross:
                 db.rollback()
@@ -982,14 +962,15 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
                 continue
             host = query.display_host(tgt)
             before = batchedit.state(db, tgt)
-            if body.expect is not None and body.expect.get(str(fid)) != batchedit.sig(before):
+            if check_expect and t["expect"] != batchedit.sig(before):
                 db.rollback()
                 failed.append({"id": fid, "host": host, "error": "套用途中被別人改過，這筆沒有寫入"})
                 continue
-            mine = batchedit.item_fields(fields, before, body.note_mode)
-            r1 = cases.set_overlay(db, tgt_id, mine, commit=False, rows_by_key=rows_by_key) if mine else None
-            linked = ""
-            if chk and chk.get("person") is not None and not link:
+            mine = batchedit.item_fields(fields, before, note_mode)
+            r1 = cases.set_overlay(db, t["tgt_id"], mine, commit=False, rows_by_key=rows_by_key) if mine else None
+            linked, person_id = "", None
+            if chk and chk.get("person") is not None and chk["person"].id not in linked_ids:
+                person_id = chk["person"].id
                 linked = directory.link_account(db, chk["person"], uname)
             db.flush()
             after = batchedit.state(db, tgt)
@@ -1015,6 +996,8 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             unchanged += not differs
             rec_no = no
             link = link or linked
+            linked_ids.add(person_id)
+            done_ids.append(fid)
             hosts.update(batchedit.host_names(host))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
@@ -1025,8 +1008,47 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             db.rollback()
             logging.getLogger(__name__).exception("批次套用中途停止")
             stopped = len(todo) - done
-            failed += [{"id": t[0], "error": "資料庫忙碌，沒有寫入"} for t in todo[done:]]
+            failed += [{"id": x["fid"], "error": "資料庫忙碌，沒有寫入"} for x in todo[done:]]
             break
+    return {"changed": changed, "unchanged": unchanged, "batch_no": rec_no, "stopped": stopped, "link": link,
+            "hosts": hosts, "failed": failed, "done_ids": done_ids}
+
+
+@app.post("/api/findings/bulk-overlay")
+def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depends(get_db),
+                     user: User = Depends(require_write_role)):
+    """批次改多筆弱點的疊加欄（負責人／部門／備註／預計完成日／處理進度）：一次套同一個值（備註可附加）。
+    權限看最新一批的同身分那一列；逐筆一個交易（疊加層＋稽核＋復原用紀錄）；無權限只回 id、不回主機。
+    回 requested（送來幾筆）／unique（去重後的弱點數）／changed／unchanged／failed／batch_no（批次號）。"""
+    plan = _bulk_plan(db, user, body)
+    fields, chk, skipped, failed = plan["fields"], plan["chk"], plan["skipped"], plan["failed"]
+    uname = getattr(user, "username", None)
+    rows_by_key = plan["rows_by_key"]
+    if body.expect is not None:
+        # 預檢看過的每一筆，現在都要還能改、而且內容沒變（被轉走、消失、沒權限也算變了）
+        now_ok = {str(fid): tgt for fid, tgt in plan["ok"]}
+        stale = []
+        for key in dict.fromkeys(list(body.expect) + list(now_ok)):
+            tgt = now_ok.get(key)
+            if tgt is None or body.expect.get(key) != batchedit.sig(batchedit.state(db, tgt)):
+                # 只有通過權限的列才講主機名；其餘（沒權限、消失、亂填的編號）只回編號
+                stale.append((query.display_host(tgt) if tgt is not None else None) or "#%s" % key[:12])
+        if stale:
+            raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
+                len(stale), "、".join(stale[:10]) + (" 等" if len(stale) > 10 else "")))
+    summary = "、".join(batchedit.FIELD_LABEL[k] for k in batchedit.FIELD_LABEL if k in fields)
+    if "note" in fields:
+        summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
+    # 迴圈要用的全部先轉成純值，再結束查詢用的交易：鎖之前不碰 ORM 屬性
+    todo = [{"fid": fid, "tgt": tgt, "key": cases.key_str(tgt), "tgt_id": tgt.id, "batch_id": tgt.batch_id,
+             "fields": fields, "chk": chk, "owner": body.owner, "pick": body.owner_pick,
+             "expect": None if body.expect is None else body.expect.get(str(fid))} for fid, tgt in plan["ok"]]
+    ip = _client_ip(request)
+    db.rollback()
+    run = _run_bulk(db, user, todo, rows_by_key, summary, body.note_mode, body.expect is not None, ip)
+    failed += run["failed"]
+    changed, unchanged, rec_no, stopped = run["changed"], run["unchanged"], run["batch_no"], run["stopped"]
+    link, hosts = run["link"], run["hosts"]
     applied = changed + unchanged
     detail = "fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d batch=%s" % (
         list(fields.keys()), len(body.ids), plan["unique"], changed, unchanged, len(skipped), len(failed),
@@ -1254,6 +1276,179 @@ def api_transfer_undo(transfer_no: int, request: Request, db: Session = Depends(
     if why:
         raise HTTPException(status_code=403, detail=why)
     return transfers.undo(db, t, user, _latest_rows(db), _client_ip(request))
+
+
+# ── AI 表格匯入（W25）：貼上 → 檢查 → 預覽 → 確認 → 套用。寫入一律走批次修改(W24)與轉單(W26) ──
+class TableChoices(BaseModel):
+    """預覽畫面上人做的選擇；鍵是表格列號或弱點編號。"""
+    progress: dict[str, str] = {}
+    owner_pick: dict[str, str] = {}
+    ack_count: list[int] = []
+    assign: dict[str, int] = {}
+    tick: dict[str, bool] = {}
+    ack_unknown: bool = False
+    ack_todo: bool = False
+    ack_old: bool = False
+    ack_same_name: bool = False
+
+
+class TableImportIn(BaseModel):
+    text: str
+    choices: TableChoices = TableChoices()
+    expect: dict[str, str] | None = None      # 預覽回傳的指紋；套用時必帶
+
+
+def _table_plan(db: Session, user, body: TableImportIn) -> tuple:
+    try:
+        _require_transfer_role(user, db)
+        can_transfer = True
+    except HTTPException:
+        can_transfer = False
+    rows_by_key = _latest_rows(db)
+    plan = tableimport.build(db, body.text, body.choices.model_dump(), rows_by_key,
+                             lambda rows: _rows_scope_ok(user, rows, db), can_transfer,
+                             _is_super(user) and not isinstance(user, _AnonUser))
+    return plan, rows_by_key
+
+
+@app.post("/api/table-import/preview")
+def api_table_preview(body: TableImportIn, db: Session = Depends(get_db),
+                      user: User = Depends(require_write_role)):
+    """只讀：檢查表格、算出每筆「原值 → 新值」。"""
+    plan, _rows = _table_plan(db, user, body)
+    plan.pop("_plan")
+    return plan
+
+
+@app.post("/api/table-import/apply")
+def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends(get_db),
+                    user: User = Depends(require_write_role)):
+    if body.expect is None:
+        raise HTTPException(status_code=400, detail="請先預覽再套用")
+    plan, rows_by_key = _table_plan(db, user, body)   # 一律用貼上的原文重算，不信任瀏覽器帶來的值
+    if plan["blockers"]:
+        raise HTTPException(status_code=400, detail="；".join(plan["blockers"]))
+    if plan["expect"] != body.expect:
+        raise HTTPException(status_code=409, detail="預覽之後資料被改過、移走或權限變了，這次一筆都沒有套用；請重新預覽再看一次")
+    entries = plan["_plan"]
+    uname = getattr(user, "username", None)
+    ip = _client_ip(request)
+    out = {"batch_no": None, "transfer_nos": [], "changed": 0, "failed": [], "hosts": 0, "applied_ids": [],
+           "attach_ids": [], "attach_denied": 0,
+           "partial": False, "message": "", "notice": "", "no_mail_notice": "；".join(plan["no_mail"])}
+    if not entries:
+        out["message"] = "沒有差異，這次沒有寫入任何資料"
+        return out
+    row_nos = sorted({e["row"] for e in entries})
+    summary = "貼上申請表（%d 組）" % len(row_nos)
+    normal, moves, part_of = [], {}, {}
+    for e in entries:
+        tgt = rows_by_key[e["key"]][0]
+        if e["transfer"]:
+            moves.setdefault((e["owner"], e["department"], e["reason"], e["pick"]), []).append((e["fid"], e["key"]))
+            part_of[e["fid"]] = e["part"]
+            continue
+        person = db.get(DirectoryEntry, e["person_id"]) if e["person_id"] and "owner" in e["fields"] else None
+        chk = {"ok": True, "person": person} if "owner" in e["fields"] else None
+        normal.append({"fid": e["fid"], "tgt": tgt, "key": e["key"], "tgt_id": tgt.id, "batch_id": tgt.batch_id,
+                       "fields": e["fields"], "chk": chk, "owner": e["owner"], "pick": e["pick"],
+                       "expect": body.expect[str(e["fid"])]})
+    targets = []
+    try:
+        for (owner, dept, reason, pick), todo in moves.items():
+            targets.append((transfers.check_target(db, owner, dept, pick, reason), todo))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    batch_of = {k: rows_by_key[k][0].batch_id for k in {e["key"] for e in entries}}
+    hosts: set = set()
+    db.rollback()   # 寫入取鎖前先結束讀取交易
+    run = _run_bulk(db, user, normal, rows_by_key, summary, "append", True, ip)
+    out["batch_no"], out["changed"], out["failed"] = run["batch_no"], run["changed"], run["failed"]
+    out["applied_ids"] = run["done_ids"]
+    hosts |= run["hosts"]
+    stopped = run["stopped"]
+    state = {"no": run["batch_no"]}   # 轉單列的進度／日期也記在同一個批次號
+
+    def part_writer(wdb: Session, fid: int, f0: Finding):
+        """轉單的那一筆裡，進度／預計完成日跟轉單寫在同一個交易（一起成功或一起失敗），
+        並記成批次修改（要復原：先收回轉單，再整批復原）。回傳 commit 成功後要做的事。"""
+        fields = part_of.get(fid)
+        if not fields:
+            return None
+        before = batchedit.state(wdb, f0)
+        r1 = cases.set_overlay(wdb, f0.id, fields, commit=False, rows_by_key=rows_by_key)
+        wdb.flush()
+        after = batchedit.state(wdb, f0)
+        if batchedit.sig(after) == batchedit.sig(before):
+            return None
+        rec = wdb.get(BatchEdit, state["no"]) if state["no"] else batchedit.new_batch(wdb, uname, "overlay", summary)
+        batchedit.add_item(wdb, rec, f0, before, after)
+        no = rec.id
+        log = {k: v for k, v in r1.items() if k in fields}
+        log["batch_no"] = no
+        wdb.add(AuditLog(username=uname, action="set_overlay", target="vuln:%s" % r1["vuln_key"],
+                         detail=str(log), ip=ip))
+        wdb.flush()
+
+        def committed():
+            state["no"] = no
+        return committed
+
+    for target, todo in targets:
+        if stopped:
+            out["failed"] += [{"id": fid, "error": "資料庫忙碌，沒有轉"} for fid, _k in todo]
+            continue
+        if any(batchedit.latest_batch_id(db) != batch_of[k] for _f, k in todo):
+            db.rollback()
+            out["failed"] += [{"id": fid, "error": "套用途中資料換了一批，這筆沒有轉"} for fid, _k in todo]
+            continue
+        db.rollback()
+        r = transfers.apply(db, user, target, todo, rows_by_key, body.expect, False,
+                            lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of)
+        bad = {x["id"] for x in r["failed"]}
+        ok_ids = [fid for fid, _k in todo if fid not in bad]
+        out["failed"] += r["failed"]
+        out["changed"] += r["changed"]
+        out["applied_ids"] += ok_ids
+        stopped = stopped or (len(bad) if r["partial"] else 0)
+        if r["transfer_no"] is not None:
+            out["transfer_nos"].append(r["transfer_no"])
+            out["notice"] = transfers.EXCEL_NOTICE
+            hosts |= {h for fid, k in todo if fid not in bad
+                      for h in batchedit.host_names(query.display_host(rows_by_key[k][0]))}
+            _audit_after_commit(db, swallow_all=True, username=uname, action="transfer_bulk",
+                                target="transfer:%d" % r["transfer_no"], ip=ip,
+                                detail="轉單第 %d 號（貼上申請表）：%d 筆 → %s" % (
+                                    r["transfer_no"], r["changed"],
+                                    transfers.who(target["department"], target["owner"])))
+    out["batch_no"] = state["no"]
+    out["hosts"] = len(hosts)
+    out["partial"] = bool(stopped)
+    if stopped:
+        out["message"] = "部分套用：已寫入 %d 筆，%d 筆沒有寫入；可重新預覽後再套一次" % (out["changed"], len(out["failed"]))
+    if out["applied_ids"]:
+        done = set(out["applied_ids"])
+        written = [e for e in entries if e["fid"] in done]
+        db.expire_all()   # 轉出去之後可能已不在自己權限內：掛附件只帶仍有權限的筆（規則同 _attach_many）
+        now = _latest_rows(db)
+        out["attach_ids"] = [e["fid"] for e in written if e["key"] in now and _rows_scope_ok(user, now[e["key"]], db)]
+        out["attach_denied"] = len(written) - len(out["attach_ids"])
+        out["attach_hosts"] = len({h for e in written if e["fid"] in set(out["attach_ids"])
+                                   for h in batchedit.host_names(query.display_host(now[e["key"]][0]))})
+        acked = ["第%d列 申請書%d台／展開%d台" % (g["row"], g["declared"], g["ip_count"])
+                 for g in plan["groups"] if g["acked"]]
+        text = "%s：寫入 %d 筆、沒寫入 %d 筆" % (summary, out["changed"], len(out["failed"]))
+        if out["batch_no"]:
+            text += "，批次號 %d" % out["batch_no"]
+        if out["transfer_nos"]:
+            text += "，轉單號 %s" % "、".join(str(x) for x in out["transfer_nos"])
+        if acked:
+            text += "；台數不符已核對（以展開台數為準）：%s" % "；".join(acked)
+        _audit_after_commit(db, swallow_all=True, username=uname, action=tableimport.AUDIT_ACTION,
+                            target="count:%d" % out["changed"], ip=ip,
+                            detail=json.dumps({"summary": text, "rows": sorted({e["hash"] for e in written})},
+                                              ensure_ascii=False))
+    return out
 
 
 @app.post("/api/attachments/bulk")
@@ -1672,6 +1867,7 @@ _ACTION_LABEL = {
     "transfer_resolve": "處理與 Excel 不一致",
     "transfer_synced": "資安 Excel 已更新，轉單值改跟 Excel",
     "transfer_restored": "刪掉匯入，恢復轉單值",
+    "table_import": "貼上申請表匯入",
     "attach_add": "上傳佐證文件",
     "attach_bulk": "批次上傳佐證文件",
     "attach_del": "刪除佐證文件",
@@ -1766,6 +1962,11 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
             det, tgt = _bulk_text(a.detail), ""
         elif a.action == "bulk_undo":
             tgt = ""
+        elif a.action == tableimport.AUDIT_ACTION:   # 內容指紋不給人看，只顯示白話那句
+            try:
+                det, tgt = json.loads(a.detail or "{}").get("summary") or "", ""
+            except (ValueError, AttributeError):
+                tgt = ""
         out.append({"at": a.at.isoformat(timespec="seconds") if a.at else None,
                     "username": a.username, "action": a.action,
                     "action_label": _ACTION_LABEL.get(a.action, a.action),

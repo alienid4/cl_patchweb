@@ -5604,6 +5604,11 @@
       } },
     // 其他功能：原右上角選單移來這(資料管理/系統設定)；右上角改顯示資料版本
     { key: 'more', label: 'D. 其他功能', render: renderMoreInto },
+    // AI 表格匯入（W25）：畫面在 js/tableimport.js
+    { key: 'paste', label: 'E. 貼上申請表', action: function () {
+        if (!canWrite()) { UI.toast('請先登入', 'error'); return; }
+        TableImport.open({ plainTable: plainTable, changeText: changeText, attach: openBatchAttach });
+      } },
   ];
 
   // 全站匯出統一成「原封 Excel」：攔截所有匯出鈕(原本各表的匯出CSV等)→改下載原封 xlsx。
