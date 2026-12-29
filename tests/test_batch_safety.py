@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import OperationalError
 
 from webvuln import batchedit, cases, config, query, security
-from webvuln.models import Attachment, AuditLog, BatchEdit, Case, Finding
+from webvuln.models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding
 
 _JS = Path(__file__).resolve().parents[1] / "frontend" / "js" / "iprange.js"
 TODAY = dt.date.today().isoformat()
@@ -276,7 +276,7 @@ def test_full_undo_restores_everything(client, engine):
     assert client.get("/api/batch-edits/%d" % no).json()["status"] == "已復原"
     assert _undo(client, no)["reverted"] == 0                  # 再按一次不會重做
     with _db(engine) as s:
-        assert s.query(AuditLog).filter(AuditLog.action == "bulk_undo").count() == 2
+        assert s.query(AuditLog).filter(AuditLog.action == "bulk_undo").count() == 1   # 第二次沒做事、不留紀錄
         assert s.query(AuditLog).filter(AuditLog.action == "set_overlay",
                                         AuditLog.detail.like("%batch_undo%")).count() == 2
     acts = client.get("/api/my-activity").json()["items"]
@@ -451,7 +451,7 @@ def test_preview_then_moved_out_of_scope(client, engine, monkeypatch):
                        json={"set_department": True, "department": "乙部"}).status_code == 200
     _login(client, "w")
     r = client.post("/api/findings/bulk-overlay", json=dict(body, ids=ids, expect=expect))
-    assert r.status_code == 409 and "h2" in r.json()["detail"]
+    assert r.status_code == 409 and "#%d" % ids[1] in r.json()["detail"]
     assert all(not f["progress"] for f in _find(client))
 
 
@@ -461,7 +461,7 @@ def test_preview_then_reimport_removes(client):
     expect = _preview(client, ids, **body)["expect"]
     _import(client, [_row("h1")])
     r = client.post("/api/findings/bulk-overlay", json=dict(body, ids=ids, expect=expect))
-    assert r.status_code == 409 and "h2" in r.json()["detail"]
+    assert r.status_code == 409 and "#%d" % ids[1] in r.json()["detail"]
     assert all(not f["progress"] for f in _find(client))
 
 
@@ -667,3 +667,310 @@ def test_unknown_column_is_not_blanked_by_undo(client, head, kept, field, other_
     assert _undo(client, no)["reverted"] == 1
     f = _find(client)[0]
     assert f[field] == kept and f[other_field]
+
+
+# ── 第 3 輪檢核（W24-修3）──
+from sqlalchemy import text as _sql
+
+
+def _two_rows(client):
+    """同一弱點身分兩列（整列原始資料一樣＝同 row_key），一列甲部、一列乙部。"""
+    _import(client, [_row("h1", owner="王大明", dept="甲部", raw={"Host": "h1"}),
+                     _row("h1", owner="陳甲", dept="乙部", raw={"Host": "h1"})])
+    return _ids(client)
+
+
+def _dept_admin(client, engine, monkeypatch):
+    with _db(engine) as s:
+        security.create_user(s, "w", "pw12345", role="dept_admin", display_name="窗口甲", department="甲部")
+    _users(engine)
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    _login(client, "w")
+
+
+def _attach(client, ids, name="a.pdf", body=b"x"):
+    return client.post("/api/attachments/bulk?name=%s&ids=%s" % (name, ",".join(map(str, ids))), content=body)
+
+
+def _count(engine, model):
+    with _db(engine) as s:
+        return s.query(model).count()
+
+
+@pytest.fixture
+def uploads(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "UPLOAD_DIR", tmp_path / "up")
+    return tmp_path / "up"
+
+
+# 1：取寫入鎖、讓出休息時，這個請求手上不可有開著的交易
+def _watch_locks(monkeypatch):
+    seen = []
+    real_lock = batchedit.lock_for_write
+
+    def lock(db):
+        seen.append(("lock", db.in_transaction()))
+        real_lock(db)
+
+    def rest(done):
+        if done:
+            seen.append(("rest", last[0].in_transaction()))
+    last = []
+    real_latest = batchedit.latest_batch_id
+
+    def latest(db):
+        last[:] = [db]
+        return real_latest(db)
+    monkeypatch.setattr(batchedit, "lock_for_write", lock)
+    monkeypatch.setattr(batchedit, "yield_to_others", rest)
+    monkeypatch.setattr(batchedit, "latest_batch_id", latest)
+    return seen
+
+
+def test_no_open_transaction_at_lock_or_rest(client, monkeypatch, uploads):
+    _import(client, [_row("h1"), _row("h2"), _row("h3")])
+    ids = _ids(client)
+    expect = _preview(client, ids, set_progress=True, progress="處理中")["expect"]
+    seen = _watch_locks(monkeypatch)
+    no = _bulk(client, ids, set_progress=True, progress="處理中", expect=expect)["batch_no"]
+    _undo(client, no)
+    a = _attach(client, ids).json()
+    _undo(client, a["batch_no"])
+    assert [k for k, _ in seen].count("lock") == 14 and [k for k, _ in seen].count("rest") == 8
+    assert not any(open_ for _, open_ in seen)          # lock＝套用 3、上傳 3、復原 2×(3 筆＋收尾)
+
+
+def test_undo_stops_midway_reports_partial(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("h2"), _row("h3")])
+    no = _bulk(client, _ids(client), set_progress=True, progress="處理中")["batch_no"]
+    real, n = batchedit._restore_overlay, []
+
+    def boom(*a, **kw):
+        n.append(1)
+        if len(n) == 3:
+            raise OperationalError("x", {}, Exception("database is locked"))
+        return real(*a, **kw)
+    monkeypatch.setattr(batchedit, "_restore_overlay", boom)
+    r = client.post("/api/batch-edits/%d/undo" % no)
+    monkeypatch.setattr(batchedit, "_restore_overlay", real)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["partial"] is True and j["reverted"] == 2 and "部分復原" in j["message"]
+    d = client.get("/api/batch-edits/%d" % no).json()
+    assert d["status"] == "部分復原" and d["reverted_at"] and d["reverted_by"]
+    with _db(engine) as s:
+        assert "partial=1" in s.query(AuditLog).filter(AuditLog.action == "bulk_undo").one().detail
+    assert _undo(client, no)["reverted"] == 1          # 再按一次做完剩下的
+    assert all(not f["progress"] for f in _find(client))
+
+
+# 2：舊批的 finding id 不能拿來掛附件；看的是最新一批；沒權限不回主機
+def test_bulk_attach_old_id_judged_on_latest(client, engine, monkeypatch, uploads):
+    _import(client, [_row("h1"), _row("h2")])
+    old = _ids(client)
+    _import(client, [_row("h1", owner="陳甲", dept="乙部")])
+    _users(engine)
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    _login(client, "u_wang")
+    j = _attach(client, old + [999999]).json()
+    assert j["applied"] == 0 and j["batch_no"] is None and _count(engine, Attachment) == 0
+    assert j["skipped"] == [{"id": old[0], "error": "無權限"}]
+    assert {x["id"] for x in j["failed"]} == {old[1], 999999}
+
+
+# 3：附件與復原紀錄同一個交易、同一弱點只掛一次、遇忙碌回報部分套用
+def test_bulk_attach_no_orphan_when_record_fails(client, engine, monkeypatch, uploads):
+    _import(client, [_row("h1"), _row("h2"), _row("h3")])
+    ids, real, n = _ids(client), batchedit.add_item, []
+
+    def boom(*a, **kw):
+        n.append(1)
+        if len(n) == 2:
+            raise OperationalError("x", {}, Exception("database is locked"))
+        return real(*a, **kw)
+    monkeypatch.setattr(batchedit, "add_item", boom)
+    r = _attach(client, ids)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["partial"] is True and j["applied"] == 1 and len(j["failed"]) == 2 and "部分套用" in j["message"]
+    assert _count(engine, Attachment) == 1 == _count(engine, BatchEditItem)
+    with _db(engine) as s:
+        assert "partial=2" in s.query(AuditLog).filter(AuditLog.action == "attach_bulk").one().detail
+    assert _undo(client, j["batch_no"])["reverted"] == 1 and _count(engine, Attachment) == 0
+
+
+def test_bulk_attach_value_error_rolls_back(client, engine, monkeypatch, uploads):
+    _import(client, [_row("h1"), _row("h2")])
+    ids, real, n = _ids(client), batchedit.add_item, []
+
+    def boom(db, *a, **kw):
+        n.append(1)
+        if len(n) == 1:
+            raise ValueError("壞掉")
+        return real(db, *a, **kw)
+    monkeypatch.setattr(batchedit, "add_item", boom)
+    j = _attach(client, ids).json()
+    assert j["applied"] == 1 and len(j["failed"]) == 1
+    assert _count(engine, Attachment) == 1 == _count(engine, BatchEditItem) == _count(engine, BatchEdit)
+
+
+def test_bulk_attach_dedupes_same_vuln_and_off_event_loop(client, engine, monkeypatch, uploads):
+    import asyncio
+    ids = _two_rows(client)
+    real, where = batchedit.add_item, []
+
+    def spy(*a, **kw):
+        try:
+            asyncio.get_running_loop()
+            where.append("loop")
+        except RuntimeError:
+            where.append("thread")
+        return real(*a, **kw)
+    monkeypatch.setattr(batchedit, "add_item", spy)
+    j = _attach(client, ids).json()
+    assert j["applied"] == 1 and _count(engine, Attachment) == 1 and where == ["thread"]
+
+
+# 4：同一弱點多列，每一列都在範圍內才可以改／復原／掛附件
+def test_multi_row_scope_preview_apply_attach(client, engine, monkeypatch, uploads):
+    ids = _two_rows(client)
+    assert len(ids) == 2
+    _dept_admin(client, engine, monkeypatch)
+    for i in ids:
+        pv = _preview(client, [i], set_progress=True, progress="處理中")
+        assert pv["will_change"] == 0 and len(pv["skipped"]) == 1 and pv["items"] == []
+        j = _bulk(client, [i], set_progress=True, progress="處理中")
+        assert j["changed"] == 0 and len(j["skipped"]) == 1
+        a = _attach(client, [i]).json()
+        assert a["applied"] == 0 and len(a["skipped"]) == 1
+    assert _count(engine, BatchEdit) == 0
+
+
+def test_multi_row_scope_rechecked_inside_loops(client, engine, monkeypatch, uploads):
+    """批次建立時兩列都是甲部；之後第二列轉給乙部：窗口甲不能復原；套用途中轉走也不寫。"""
+    _import(client, [_row("h1", raw={"Host": "h1"}), _row("h1", raw={"Host": "h1"})])
+    ids = _ids(client)
+    _dept_admin(client, engine, monkeypatch)
+    no = _bulk(client, ids, set_progress=True, progress="處理中")["batch_no"]
+    a = _attach(client, ids).json()["batch_no"]
+    with _db(engine) as s:
+        s.get(Finding, ids[1]).department = "乙部"
+        s.commit()
+    for batch in (no, a):
+        u = _undo(client, batch)
+        assert u["reverted"] == 0 and [k["reason"] for k in u["kept"]] == ["沒有權限"]
+    assert _count(engine, Attachment) == 1
+
+
+# 5：沒有帳號名的批次紀錄不算任何人的；開了驗證，未登入一律 401
+def test_batch_edits_need_login_and_name(client, engine, monkeypatch):
+    with _db(engine) as s:
+        s.add(BatchEdit(username=None, kind="overlay", summary="x", at=dt.datetime.now()))
+        s.commit()
+        assert batchedit.list_batches(s, None, False) == []
+        from types import SimpleNamespace
+        from fastapi import HTTPException
+        from webvuln import main as m
+        monkeypatch.setattr(config, "NO_AUTH", False)
+        with pytest.raises(HTTPException) as e:
+            m._own_batch(s, SimpleNamespace(username=None, role="user"), 1)
+        assert e.value.status_code == 403
+    client.cookies.clear()
+    assert client.get("/api/batch-edits").status_code == 401
+    assert client.get("/api/batch-edits/1").status_code == 401
+    assert client.post("/api/batch-edits/1/undo").status_code == 401
+
+
+# 6：409 訊息不可讓人用任意編號問出主機名稱
+def test_stale_message_hides_hosts_without_permission(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("secret-host", owner="陳甲", dept="乙部")])
+    ids = {f["host"]: f["id"] for f in _find(client)}
+    _dept_admin(client, engine, monkeypatch)
+    body = {"set_progress": True, "progress": "處理中"}
+    expect = dict(_preview(client, [ids["h1"]], **body)["expect"], **{str(ids["secret-host"]): "x"})
+    r = client.post("/api/findings/bulk-overlay", json=dict(body, ids=[ids["h1"]], expect=expect))
+    assert r.status_code == 409 and "secret-host" not in r.json()["detail"]
+    assert "#%d" % ids["secret-host"] in r.json()["detail"]
+
+
+def test_mid_apply_lost_permission_hides_host(client, engine, monkeypatch):
+    _import(client, [_row("h1"), _row("h2")])
+    ids = _ids(client)
+    _dept_admin(client, engine, monkeypatch)
+    real, done = security.log_audit, []
+
+    def then_transfer(db, **kw):
+        real(db, **kw)
+        if not done:
+            done.append(1)
+            with _db(engine) as s:
+                s.get(Finding, ids[1]).department = "乙部"
+                s.commit()
+    monkeypatch.setattr(security, "log_audit", then_transfer)
+    j = _bulk(client, ids, set_progress=True, progress="處理中")
+    assert j["changed"] == 1 and len(j["failed"]) == 1 and "host" not in j["failed"][0]
+
+
+# 7：有原始資料但認不得欄位時，不可把覆蓋值寫成 Excel 原值
+def _odd(owner):
+    return _row("h1", owner=owner or None, raw={"部門": "甲部", "承辦人": owner})
+
+
+def test_unknown_column_blank_excel_not_polluted_by_override(client, engine):
+    _import(client, [_odd("")])
+    ids = _ids(client)
+    one = _bulk(client, ids, set_owner=True, owner="王大明")["batch_no"]
+    two = _bulk(client, ids, set_owner=True, owner="李小華")["batch_no"]
+    _undo(client, two)
+    assert _case(engine, "h1")["owner_excel"] is None and _find(client)[0]["owner"] == "王大明"
+    _undo(client, one)
+    assert not _find(client)[0]["owner"]
+
+
+def test_unknown_column_cleared_by_reimport_stays_blank(client, engine):
+    _import(client, [_odd("王大明")])
+    no = _bulk(client, _ids(client), set_owner=True, owner="李小華")["batch_no"]
+    _import(client, [_odd("")])
+    assert _undo(client, no)["reverted"] == 1
+    assert not _find(client)[0]["owner"] and _case(engine, "h1")["owner_excel"] is None
+
+
+# ── 第 4 輪檢核（W24-修4）──
+def test_undo_wrap_up_takes_write_lock_before_reading(client, engine):
+    """收尾也要照「先拿寫入鎖、再讀、再寫」，不可先讀批次表頭才升級成寫入。"""
+    _import(client, [_row("h1"), _row("h2")])
+    no = _bulk(client, _ids(client), set_progress=True, progress="處理中")["batch_no"]
+    sql = _statements(engine, lambda: _undo(client, no))
+    last_item = max(i for i, q in enumerate(sql) if q.startswith("UPDATE batch_edit_item"))
+    wrap = sql[last_item + 1:]
+    head_read = next(i for i, q in enumerate(wrap) if q.startswith("SELECT") and "FROM batch_edit " in q + " ")
+    assert any(q.startswith("UPDATE case_overlay SET id=id") for q in wrap[:head_read]), wrap
+
+
+def _undo_logs(engine):
+    with _db(engine) as s:
+        return [a.detail for a in s.query(AuditLog).filter(AuditLog.action == "bulk_undo")]
+
+
+def test_undo_that_restores_nothing_keeps_record(client, engine):
+    _import(client, [_row("h1")])
+    ids = _ids(client)
+    # 整批沒有一筆復原得回去（之後又被改過）：不可蓋上復原時間與復原人，但要留稽核
+    no = _bulk(client, ids, set_progress=True, progress="處理中")["batch_no"]
+    _bulk(client, ids, set_progress=True, progress="要申請展延")
+    assert len(_undo(client, no)["kept"]) == 1
+    d = client.get("/api/batch-edits/%d" % no).json()
+    assert d["status"] == "未復原" and d["reverted_at"] is None and d["reverted_by"] is None
+    assert len(_undo_logs(engine)) == 1
+    # 已經全部復原過再按一次：表頭與稽核都不動
+    no = _bulk(client, ids, set_progress=True, progress="處理中")["batch_no"]
+    _undo(client, no)
+    with _db(engine) as s:
+        b = s.get(BatchEdit, no)
+        b.reverted_at, b.reverted_by = dt.datetime(2026, 1, 1, 8, 0), "first"
+        s.commit()
+    logs = _undo_logs(engine)
+    assert _undo(client, no) == {"no": no, "reverted": 0, "kept": []}
+    d = client.get("/api/batch-edits/%d" % no).json()
+    assert d["reverted_by"] == "first" and d["reverted_at"] == "2026-01-01T08:00:00"
+    assert _undo_logs(engine) == logs

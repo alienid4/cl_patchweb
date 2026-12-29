@@ -1741,7 +1741,7 @@
     catch (e) { UI.toast('讀取失敗', 'error'); return; }
     var box = U.el('div');
     box.appendChild(U.el('p', { class: 'empty-hint', text: fmtMin(d.at) + '　' + (d.username || '') + '　' + d.kind + '：' + (d.summary || '') + '　共 ' + d.count + ' 筆／' + d.hosts + ' 台　' + d.status +
-      (d.reverted_at ? ('（' + fmtMin(d.reverted_at) + ' ' + (d.reverted_by || '') + ' 復原）') : '') }));
+      (d.reverted_at && d.reverted ? ('（' + fmtMin(d.reverted_at) + ' ' + (d.reverted_by || '') + ' 復原）') : '') }));
     box.appendChild(plainTable(['項次', '主機', '弱點', '原值 → 新值', '結果'], d.items.map(function (it) {
       return [it.seq, it.host, it.name, changeText(it.changes), it.status];
     })));
@@ -1755,7 +1755,8 @@
           var r = await fetch('/api/batch-edits/' + no + '/undo', { method: 'POST' });
           var j = await r.json();
           if (!r.ok) { UI.toast(j.detail || '復原失敗', 'error'); btn.disabled = false; btn.textContent = '整批復原'; return; }
-          UI.toast('第 ' + no + ' 號：復原 ' + j.reverted + ' 筆、沒復原 ' + j.kept.length + ' 筆', j.kept.length ? 'error' : 'success');
+          if (j.partial) UI.toast(j.message, 'error');
+          else UI.toast('第 ' + no + ' 號：復原 ' + j.reverted + ' 筆、沒復原 ' + j.kept.length + ' 筆', j.kept.length ? 'error' : 'success');
           UI.closeModal(); UI.closeModal();   // 這一層＋紀錄清單
           if (onDone) onDone();
           if (j.kept.length) {
@@ -1793,6 +1794,7 @@
         var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
         var j = await r.json();
         if (!r.ok) { UI.toast(j.detail || '上傳失敗', 'error'); apply.disabled = false; apply.textContent = '上傳並掛到 ' + ids.length + ' 筆'; return; }
+        if (j.partial) { UI.toast(j.message, 'error'); UI.closeModal(); if (onDone) onDone(); return; }
         UI.toast((j.batch_no ? ('批次號 ' + j.batch_no + '。') : '') + '已掛到 ' + j.applied + ' 筆' + (j.skipped.length ? ('，略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('，失敗 ' + j.failed.length) : ''), j.failed.length ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
       } catch (e) { UI.toast('上傳時發生錯誤', 'error'); apply.disabled = false; apply.textContent = '上傳並掛到 ' + ids.length + ' 筆'; }

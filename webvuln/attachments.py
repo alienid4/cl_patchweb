@@ -61,8 +61,9 @@ def counts_by_vuln_key(session: Session) -> dict:
 
 
 def save_for_finding(session: Session, finding_id: int, data: bytes, orig_name: str,
-                     kind: str | None, username: str | None) -> dict:
-    """存一個附件：驗副檔名/大小 → sha256 去重 → 寫檔(若新) → 入 metadata。回傳該筆 row。"""
+                     kind: str | None, username: str | None, commit: bool = True) -> dict:
+    """存一個附件：驗副檔名/大小 → sha256 去重 → 寫檔(若新) → 入 metadata。回傳該筆 row。
+    commit=False（批次用）：只 flush，讓呼叫端把附件跟復原紀錄放在同一個交易。"""
     f = session.get(Finding, finding_id)
     if f is None:
         raise ValueError("弱點不存在")
@@ -99,7 +100,10 @@ def save_for_finding(session: Session, finding_id: int, data: bytes, orig_name: 
         uploaded_at=dt.datetime.now(),
     )
     session.add(a)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     return _row(a)
 
 

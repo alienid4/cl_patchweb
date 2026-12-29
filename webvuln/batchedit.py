@@ -8,11 +8,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import re
 import time
 from typing import Callable, Optional
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import cases, logic, query
@@ -230,6 +232,8 @@ def items_of(db: Session, batch_id: int) -> list[BatchEditItem]:
 
 def list_batches(db: Session, username: Optional[str], all_users: bool) -> list[dict]:
     q = select(BatchEdit).order_by(BatchEdit.id.desc())
+    if not all_users and not username:   # 沒有帳號名就沒有「本人的」紀錄（免登入期間的紀錄帳號是空的）
+        return []
     if not all_users:
         q = q.where(BatchEdit.username == username)
     bs = list(db.execute(q).scalars().all())
@@ -323,10 +327,7 @@ def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict, 
         got = excel_person(db, f)
         if got is not None and field in got:
             return got[field]
-        if got is not None:             # 有原始資料但認不出這一欄：保留原值，不寫空白
-            old = getattr(c, excel_col) if getattr(c, over) else getattr(f, field)
-            return before[field] if old is None else old
-        if getattr(c, over):            # 沒有原始資料可查：有指定值時，原值記在 *_excel
+        if getattr(c, over):            # 原始資料查不到這一欄：有指定值時，原值記在 *_excel
             old = getattr(c, excel_col)
             return before[field] if old is None and same_import and not before[over] else old
         return getattr(f, field)        # 沒有指定值時，最新一批上的值就是 Excel 原值
@@ -371,65 +372,91 @@ def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list
 
 def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
          scope_ok: Callable[[Finding], bool], ip: Optional[str]) -> dict:
-    """整批復原。之後又被改過、沒權限、已不在最新一批的不動，列出來由人處理；逐筆一個交易（含稽核）。"""
+    """整批復原。之後又被改過、沒權限、已不在最新一批的不動，列出來由人處理；逐筆一個交易（含稽核）。
+    同一弱點有多列時，每一列都要在權限內。資料庫忙碌就停下，回報做到哪（partial）。"""
+    batch_id, kind = b.id, b.kind
+    todo = [(it.id, it.vuln_key, it.host, it.name) for it in items_of(db, batch_id) if it.status != "reverted"]
+    lb_id = latest_batch_id(db)
+    # 迴圈前結束查詢用的交易：之後每一筆都是「拿寫入鎖 → 重讀 → 寫 → commit」，鎖之前不碰 ORM 屬性
+    db.rollback()
     reverted, kept = 0, []
-    skipped_done = done = 0
-    for item in items_of(db, b.id):
-        if item.status == "reverted":
-            continue
+    stopped = 0
+    for done, (item_id, key, host, name) in enumerate(todo):
         yield_to_others(done)
-        done += 1
-        rows = rows_by_key.get(item.vuln_key)
-        att, touched, why = None, [], None
-        lock_for_write(db)
-        db.refresh(item)
-        if item.status == "reverted":   # 另一個復原剛做完這筆：不改它的紀錄
-            skipped_done += 1
+        try:
+            lock_for_write(db)
+            item = db.get(BatchEditItem, item_id)
+            db.refresh(item)
+            if item.status == "reverted":   # 另一個復原剛做完這筆：不改它的紀錄
+                db.commit()
+                continue
+            rows = rows_by_key.get(key)
+            att, touched, why = None, [], None
+            if not rows or latest_batch_id(db) != lb_id:
+                why = "已不在最新一批資料裡"
+            else:
+                for f in rows:
+                    db.refresh(f)
+                if not all(scope_ok(f) for f in rows):
+                    why = "沒有權限"
+                elif _is_transferred(db, item):
+                    why = "已轉單，要用轉單收回"
+                elif kind == "attach":
+                    after = item.after or {}
+                    att = db.get(Attachment, after.get("attachment_id"))
+                    # 編號會被資料庫重複使用，檔案與時間也要對得上才是當初那一筆
+                    if (att is None or att.vuln_key != item.vuln_key or att.stored_name != after.get("stored_name")
+                            or att.uploaded_at.isoformat() != after.get("uploaded_at")):
+                        why = "這份佐證已經被刪除"
+                else:
+                    now_st = state(db, rows[0])
+                    touched = [g for g, keys in GROUPS.items() if any(item.before[k] != item.after[k] for k in keys)]
+                    changed = [FIELD_LABEL[g] for g in touched
+                               if any(now_st[k] != item.after[k] for k in GROUPS[g])]
+                    if changed:
+                        why = "之後又被改過（%s）" % "、".join(changed)
+            if why:
+                item.status, item.reason = "kept", why
+                db.commit()
+                kept.append({"host": host, "name": name, "reason": why})
+                continue
+            if kind == "attach":
+                log_name = att.orig_name
+                db.delete(att)   # 只解除關聯，實體檔保留
+                db.add(AuditLog(username=username, action="attach_del", target="vuln:%s" % key,
+                                detail="復原批次修改第 %d 號：解除 %s（檔案保留）" % (batch_id, log_name), ip=ip))
+            else:
+                log = _restore_overlay(db, item, rows, touched)
+                log["batch_undo"] = batch_id
+                db.add(AuditLog(username=username, action="set_overlay", target="vuln:%s" % key,
+                                detail=str(log), ip=ip))
+            item.status, item.reason = "reverted", None
             db.commit()
-            continue
-        for f in rows or []:
-            db.refresh(f)
-        if not rows or latest_batch_id(db) != rows[0].batch_id:
-            why = "已不在最新一批資料裡"
-        elif not scope_ok(rows[0]):
-            why = "沒有權限"
-        elif _is_transferred(db, item):
-            why = "已轉單，要用轉單收回"
-        elif b.kind == "attach":
-            after = item.after or {}
-            att = db.get(Attachment, after.get("attachment_id"))
-            # 編號會被資料庫重複使用，檔案與時間也要對得上才是當初那一筆
-            if (att is None or att.vuln_key != item.vuln_key or att.stored_name != after.get("stored_name")
-                    or att.uploaded_at.isoformat() != after.get("uploaded_at")):
-                why = "這份佐證已經被刪除"
-        else:
-            now_st = state(db, rows[0])
-            touched = [g for g, keys in GROUPS.items() if any(item.before[k] != item.after[k] for k in keys)]
-            changed = [FIELD_LABEL[g] for g in touched if any(now_st[k] != item.after[k] for k in GROUPS[g])]
-            if changed:
-                why = "之後又被改過（%s）" % "、".join(changed)
-        if why:
-            item.status, item.reason = "kept", why
-            kept.append({"host": item.host, "name": item.name, "reason": why})
-            db.commit()
-            continue
-        if b.kind == "attach":
-            log_name = att.orig_name
-            db.delete(att)   # 只解除關聯，實體檔保留
-            db.add(AuditLog(username=username, action="attach_del", target="vuln:%s" % item.vuln_key,
-                            detail="復原批次修改第 %d 號：解除 %s（檔案保留）" % (b.id, log_name), ip=ip))
-        else:
-            log = _restore_overlay(db, item, rows, touched)
-            log["batch_undo"] = b.id
-            db.add(AuditLog(username=username, action="set_overlay", target="vuln:%s" % item.vuln_key,
-                            detail=str(log), ip=ip))
-        item.status, item.reason = "reverted", None
-        reverted += 1
+            reverted += 1
+        except OperationalError:
+            db.rollback()
+            logging.getLogger(__name__).exception("批次復原中途停止")
+            stopped = len(todo) - done
+            break
+    out = {"no": batch_id, "reverted": reverted, "kept": kept}
+    if stopped:
+        out["partial"] = True
+        out["message"] = ("部分復原：已復原 %d 筆，還有 %d 筆沒做到，稍後再按一次「整批復原」" % (reverted, stopped)
+                          if reverted else "資料庫忙碌，這次沒有復原任何一筆，請稍後再試")
+    if not reverted and not kept:   # 這次什麼都沒做（早就復原完、或別人剛做完）：表頭與稽核都不動
+        return out
+    detail = "復原批次修改第 %d 號：復原 %d 筆、沒復原 %d 筆" % (batch_id, reverted, len(kept))
+    if stopped:
+        detail += " partial=%d" % stopped
+    try:   # 只寫一次；寫不進去也要把做到哪回給使用者
+        lock_for_write(db)   # 跟迴圈裡一樣：先拿寫入鎖，再讀、再寫
+        if reverted:         # 一筆都沒復原回去就不蓋復原時間與復原人，只留稽核
+            head = db.get(BatchEdit, batch_id)
+            db.refresh(head)
+            head.reverted_at, head.reverted_by = dt.datetime.now(), username
+        db.add(AuditLog(username=username, action="bulk_undo", target="batch:%d" % batch_id, detail=detail, ip=ip))
         db.commit()
-    if skipped_done and not reverted and not kept:   # 整批都被別人先復原了：時間與復原人維持原樣
-        return {"no": b.id, "reverted": 0, "kept": []}
-    b.reverted_at, b.reverted_by = dt.datetime.now(), username
-    db.add(AuditLog(username=username, action="bulk_undo", target="batch:%d" % b.id,
-                    detail="復原批次修改第 %d 號：復原 %d 筆、沒復原 %d 筆" % (b.id, reverted, len(kept)), ip=ip))
-    db.commit()
-    return {"no": b.id, "reverted": reverted, "kept": kept}
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("批次復原總稽核寫入失敗：%s", detail)
+    return out

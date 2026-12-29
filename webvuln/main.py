@@ -11,6 +11,7 @@ import datetime as dt
 import json
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.gzip import GZipMiddleware
@@ -195,6 +196,11 @@ def _scope_ok(user, finding, db) -> bool:
     if role == config.ROLE_DEPT_ADMIN:
         return bool(getattr(user, "department", None)) and finding.department == user.department
     return bool(getattr(user, "display_name", None)) and (finding.owner or "") == user.display_name
+
+
+def _rows_scope_ok(user, rows, db) -> bool:
+    """批次用：同一弱點身分的每一列都在權限內才算（改一次會寫到每一列）。"""
+    return all(_scope_ok(user, f, db) for f in rows)
 
 
 def _require_scope(user, finding, db):
@@ -776,7 +782,7 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
         tgt = rows_by_key[k][0] if k in rows_by_key else None
         if tgt is None:
             failed.append({"id": fid, "error": "不在最新一批資料裡"}); continue
-        if not _scope_ok(user, tgt, db):
+        if not _rows_scope_ok(user, rows_by_key[k], db):
             skipped.append({"id": fid, "error": "無權限"}); continue
         if chk is not None and not chk["ok"] and not directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)["ok"]:
             failed.append({"id": fid, "error": chk["error"]}); continue
@@ -840,8 +846,8 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         for key in dict.fromkeys(list(body.expect) + list(now_ok)):
             tgt = now_ok.get(key)
             if tgt is None or body.expect.get(key) != batchedit.sig(batchedit.state(db, tgt)):
-                f = tgt or (db.get(Finding, int(key)) if key.isdigit() else None)
-                stale.append((query.display_host(f) if f else None) or key)
+                # 只有通過權限的列才講主機名；其餘（沒權限、消失、亂填的編號）只回編號
+                stale.append((query.display_host(tgt) if tgt is not None else None) or "#%s" % key[:12])
         if stale:
             raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
                 len(stale), "、".join(stale[:10]) + (" 等" if len(stale) > 10 else "")))
@@ -854,24 +860,34 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
     summary = "、".join(batchedit.FIELD_LABEL[k] for k in batchedit.FIELD_LABEL if k in fields)
     if "note" in fields:
         summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
-    for done, (fid, tgt) in enumerate(plan["ok"]):
+    # 迴圈要用的全部先轉成純值，再結束查詢用的交易：鎖之前不碰 ORM 屬性
+    todo = [(fid, tgt, cases.key_str(tgt), tgt.id, tgt.batch_id) for fid, tgt in plan["ok"]]
+    ip = _client_ip(request)
+    db.rollback()
+    for done, (fid, tgt, key, tgt_id, batch_id) in enumerate(todo):
         batchedit.yield_to_others(done)
         try:
             # 一筆一個交易：拿寫入鎖 → 重讀 → 再比一次指紋 → 寫 → commit
             batchedit.lock_for_write(db)
-            rows = rows_by_key[cases.key_str(tgt)]
+            rows = rows_by_key[key]
+            if batchedit.latest_batch_id(db) != batch_id:
+                db.rollback()
+                failed.append({"id": fid, "error": "套用途中資料換了一批，這筆沒有寫入"})
+                continue
             for f in rows:
                 db.refresh(f)
+            if not _rows_scope_ok(user, rows, db):
+                db.rollback()
+                failed.append({"id": fid, "error": "沒有權限，這筆沒有寫入"})
+                continue
             host = query.display_host(tgt)
             before = batchedit.state(db, tgt)
-            moved = batchedit.latest_batch_id(db) != tgt.batch_id
-            if moved or not _scope_ok(user, tgt, db) or (
-                    body.expect is not None and body.expect.get(str(fid)) != batchedit.sig(before)):
+            if body.expect is not None and body.expect.get(str(fid)) != batchedit.sig(before):
                 db.rollback()
                 failed.append({"id": fid, "host": host, "error": "套用途中被別人改過，這筆沒有寫入"})
                 continue
             mine = batchedit.item_fields(fields, before, body.note_mode)
-            r1 = cases.set_overlay(db, tgt.id, mine, commit=False, rows_by_key=rows_by_key) if mine else None
+            r1 = cases.set_overlay(db, tgt_id, mine, commit=False, rows_by_key=rows_by_key) if mine else None
             linked = ""
             if chk and chk.get("person") is not None and not link:
                 linked = directory.link_account(db, chk["person"], uname)
@@ -893,7 +909,7 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
                 db.commit()
             else:
                 security.log_audit(db, username=uname, action="set_overlay", target=f"vuln:{r1['vuln_key']}",
-                                   detail=str(log), ip=_client_ip(request))
+                                   detail=str(log), ip=ip)
             # commit 成功才算數
             changed += differs
             unchanged += not differs
@@ -908,9 +924,8 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
         except OperationalError:
             db.rollback()
             logging.getLogger(__name__).exception("批次套用中途停止")
-            rest = plan["ok"][done:]
-            stopped = len(rest)
-            failed += [{"id": i, "error": "資料庫忙碌，沒有寫入"} for i, _ in rest]
+            stopped = len(todo) - done
+            failed += [{"id": t[0], "error": "資料庫忙碌，沒有寫入"} for t in todo[done:]]
             break
     applied = changed + unchanged
     detail = "fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d batch=%s" % (
@@ -941,7 +956,8 @@ def _own_batch(db: Session, user, batch_no: int) -> BatchEdit:
     b = db.get(BatchEdit, batch_no)
     if b is None:
         raise HTTPException(status_code=404, detail="沒有這個批次號")
-    if not (_see_all_batches(user, db) or b.username == getattr(user, "username", None)):
+    uname = getattr(user, "username", None)
+    if not (_see_all_batches(user, db) or (uname and b.username == uname)):
         raise HTTPException(status_code=403, detail="只能查看與復原自己做的批次修改")
     return b
 
@@ -984,32 +1000,85 @@ async def api_bulk_attachment(request: Request, ids: str = "", name: str = "",
     data = await request.body()
     if not data:
         raise HTTPException(status_code=400, detail="空檔案")
+    # 同步的資料庫與檔案寫入丟到執行緒池，不卡住其他人的請求
+    return await run_in_threadpool(_attach_many, db, user, id_list, data, name, kind, _client_ip(request))
+
+
+def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind: str, ip) -> dict:
+    """批次掛附件。權限看「最新一批、同弱點身分的每一列」（不是傳進來那個舊編號）；
+    逐弱點一個交易：附件＋復原紀錄一起 commit；無權限只回 id、不回主機。"""
     applied, skipped, failed = 0, [], []
-    rec = None
     uname = getattr(user, "username", None)
+    rows_by_key = _latest_rows(db)
+    lb_id = batchedit.latest_batch_id(db)
+    todo, seen = [], set()
     for fid in id_list:
         f = db.get(Finding, fid)
         if f is None:
             failed.append({"id": fid, "error": "不存在"}); continue
-        if not _scope_ok(user, f, db):
-            skipped.append({"id": fid, "host": f.host, "error": "無權限"}); continue
+        key = cases.key_str(f)
+        if key in seen:
+            continue
+        seen.add(key)
+        rows = rows_by_key.get(key)
+        if not rows:
+            failed.append({"id": fid, "error": "不在最新一批資料裡"}); continue
+        if not _rows_scope_ok(user, rows, db):
+            skipped.append({"id": fid, "error": "無權限"}); continue
+        todo.append((fid, key, rows[0].id))
+    db.rollback()   # 結束查詢用的交易；鎖之前不碰 ORM 屬性
+    rec, rec_no, stopped = None, None, 0
+    for done, (fid, key, row_id) in enumerate(todo):
+        batchedit.yield_to_others(done)
+        a = None
         try:
-            r = attachments.save_for_finding(db, fid, data, name, kind, uname)
-            applied += 1
+            batchedit.lock_for_write(db)
+            rows = rows_by_key[key]
+            if batchedit.latest_batch_id(db) != lb_id:
+                db.rollback()
+                failed.append({"id": fid, "error": "上傳途中資料換了一批，這筆沒有掛上"}); continue
+            for f in rows:
+                db.refresh(f)
+            if not _rows_scope_ok(user, rows, db):
+                db.rollback()
+                skipped.append({"id": fid, "error": "無權限"}); continue
+            r = attachments.save_for_finding(db, row_id, data, name, kind, uname, commit=False)
             if rec is None:
                 rec = batchedit.new_batch(db, uname, "attach", "%s：%s" % (r["kind"], r["orig_name"]))
             a = db.get(Attachment, r["id"])
-            batchedit.add_item(db, rec, f, None, {"attachment_id": a.id, "stored_name": a.stored_name,
-                                                  "uploaded_at": a.uploaded_at.isoformat(), "orig_name": a.orig_name})
+            batchedit.add_item(db, rec, rows[0], None, {"attachment_id": a.id, "stored_name": a.stored_name,
+                                                        "uploaded_at": a.uploaded_at.isoformat(),
+                                                        "orig_name": a.orig_name})
+            no = rec.id
             db.commit()
+            applied, rec_no = applied + 1, no
         except ValueError as e:
+            db.rollback()
+            if a is not None and a in db:
+                db.expunge(a)   # 這筆交易裡重讀出來的物件，rollback 不會自己清掉（編號會被下一筆重用）
+            if rec_no is None:
+                rec = None
             failed.append({"id": fid, "error": str(e)})
-    security.log_audit(db, username=getattr(user, "username", None), action="attach_bulk",
-                       target=f"count:{applied}", detail="%s %dB skipped=%d failed=%d" % (
-                           (name or "")[:80], len(data), len(skipped), len(failed)),
-                       ip=_client_ip(request))
+        except OperationalError:
+            db.rollback()
+            logging.getLogger(__name__).exception("批次上傳中途停止")
+            stopped = len(todo) - done
+            failed += [{"id": t[0], "error": "資料庫忙碌，沒有掛上"} for t in todo[done:]]
+            break
+    detail = "%s %dB skipped=%d failed=%d batch=%s" % (
+        (name or "")[:80], len(data), len(skipped), len(failed), rec_no if rec_no is not None else "-")
+    message = ""
+    if stopped:
+        detail += " partial=%d" % stopped
+        message = ("部分套用：已掛上 %d 筆（批次號 %d，可到「批次修改紀錄」整批復原），其餘 %d 筆沒有掛上" % (applied, rec_no, stopped)
+                   if rec_no is not None else "資料庫忙碌，%d 筆沒有掛上，請稍後再試" % stopped)
+    try:   # 只寫一次；寫不進去也要把結果回給使用者
+        security.log_audit(db, username=uname, action="attach_bulk", target=f"count:{applied}", detail=detail, ip=ip)
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("批次上傳總稽核寫入失敗：%s", detail)
     return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(id_list),
-            "batch_no": rec.id if rec else None}
+            "batch_no": rec_no, "partial": bool(stopped), "message": message}
 
 
 # ── 申請佐證文件（展延／例外的 WBS、理由說明…）：掛弱點(vuln_key)、重匯不洗、對 Excel 唯讀 ──
