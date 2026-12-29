@@ -707,12 +707,13 @@ def api_cases_restore(body: CaseRestoreIn, request: Request, db: Session = Depen
                       user: User = Depends(require_super)):
     from . import casebackup
     db_path = config.DB_URL[len("sqlite:///"):] if config.DB_URL.startswith("sqlite:///") else None
+    uname = getattr(user, "username", None)   # 套用時會結束目前交易，之後不靠 ORM 物件
     try:
         rep = casebackup.restore(db, body.data, overwrite=body.overwrite, apply=body.apply, db_path=db_path)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if rep["applied"]:
-        _audit_after_commit(db, username=getattr(user, "username", None), action="case_restore", target="case",
+        _audit_after_commit(db, username=uname, action="case_restore", target="case",
                            detail=f"new={rep['new']} overwritten={rep['overwritten']} skipped={rep['skipped_conflict']} "
                                   f"unmatched={rep['unmatched']} backup={rep['db_backup']}", ip=_client_ip(request))
         db.commit()
@@ -723,8 +724,9 @@ def api_cases_restore(body: CaseRestoreIn, request: Request, db: Session = Depen
 def api_purge_orphans(request: Request, db: Session = Depends(get_db),
                       user: User = Depends(require_super)):
     """清除『已消失』(orphan) 案件：來源已無此弱點的舊案件紀錄。需寫入權限，留稽核。"""
+    uname = user.username   # purge_orphans 會結束目前交易，之後不靠 ORM 物件
     n = cases.purge_orphans(db)
-    _audit_after_commit(db, username=user.username, action="purge_orphans",
+    _audit_after_commit(db, username=uname, action="purge_orphans",
                        target="case", detail=f"deleted={n}", ip=_client_ip(request))
     return {"deleted": n}
 

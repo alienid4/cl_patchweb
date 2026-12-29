@@ -1169,67 +1169,46 @@ def row_sig(rows) -> int:
 
 
 def apply_history(session: Session, keys: set) -> dict:
-    """展延／例外申請歷程（V2.115，使用者 2026-11-26：「沒地方統計我們申請多少筆了」）。
-    不新增資料表：從操作紀錄回推。每筆弱點依時間走一遍——
-      - set_overlay 的 progress 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型與起算日跟著改）
+    """展延／例外申請歷程（V2.115；W16 起讀申請事件表，清案件、弱點鍵轉換、換機還原後累計不倒退）。
+    每筆弱點依時間走一遍——
+      - 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型與起算日跟著改）
       - auto_resolve_submit「資安已核准」＝核准；「已結案」＝結案；沒有開著的申請（還原或早於紀錄）也補記一筆、開始時間留空
       - 送審中被人工改成別的：改「資安已確認」記 confirmed，其他記 cancel
     回 {key: [{type, start, end, result}]}；result None＝還開著。"""
-    import ast
     from .logic import PROGRESS_SUBMITTED, PROGRESS_SEC_CONFIRMED
-    from .models import AuditLog
+    from .models import ApplyEvent
     from .cases import AUTO_RESOLVE_ACTION
     if not keys:
         return {}
-    tg = sorted("vuln:" + k for k in keys)
-    base = select(AuditLog).where(AuditLog.action.in_(("set_overlay", AUTO_RESOLVE_ACTION)))
-    if len(tg) <= 500:   # 鍵少：只讀要的；鍵多：一次讀完再用集合過濾（target 沒索引，分批反而重掃多次）
-        logs = session.execute(base.where(AuditLog.target.in_(tg))).scalars().all()
-    else:
-        want = set(tg)
-        logs = [a for a in session.execute(base).scalars().all() if a.target in want]
-    logs.sort(key=lambda a: (a.at or dt.datetime.min, a.id))
-    # 被「整批復原」的變更當作沒發生過：原變更（batch_no）跟復原（batch_undo）整對略過，申請起算日不變
-    undone = set()
-    for a in logs:
-        if "batch_undo" in (a.detail or ""):
-            try:
-                undone.add((a.target, ast.literal_eval(a.detail)["batch_undo"]))
-            except (ValueError, SyntaxError, KeyError, TypeError):
-                pass
+    events = [e for e in session.execute(select(ApplyEvent)).scalars().all() if e.vuln_key in keys]
+    events.sort(key=lambda e: (e.at or dt.datetime.min, e.id))
+    # 被「整批復原」的變更當作沒發生過：原變更（batch_no）跟復原（undo_of）整對略過，申請起算日不變
+    undone = {(e.vuln_key, e.undo_of) for e in events if e.undo_of is not None}
     out: dict = {}
-    for a in logs:
-        if "progress" not in (a.detail or ""):
+    for e in events:
+        no = e.batch_no if e.batch_no is not None else e.undo_of
+        if (e.vuln_key, no) in undone:
             continue
-        try:
-            d = ast.literal_eval(a.detail or "{}")
-        except (ValueError, SyntaxError):
-            continue
-        if not isinstance(d, dict) or "progress" not in d:
-            continue
-        if (a.target, d.get("batch_no", d.get("batch_undo"))) in undone:
-            continue
-        k = (a.target or "")[5:]
-        p = str(d.get("progress") or "")
-        apps = out.setdefault(k, [])
+        p = e.progress or ""
+        apps = out.setdefault(e.vuln_key, [])
         opened = apps[-1] if (apps and apps[-1]["result"] is None) else None
-        if a.action == AUTO_RESOLVE_ACTION:
+        if e.action == AUTO_RESOLVE_ACTION:
             if opened is None:
                 opened = {"type": "展延" if "展延" in p else "例外", "start": None, "end": None, "result": None}
                 apps.append(opened)
-            opened["end"] = a.at
+            opened["end"] = e.at
             opened["result"] = "ok" if "已核准" in p else ("closed" if "已結案" in p else "cancel")
             continue
         if p in PROGRESS_SUBMITTED:
             t = "展延" if "展延" in p else "例外"
             if opened is None:
-                apps.append({"type": t, "start": a.at, "end": None, "result": None})
+                apps.append({"type": t, "start": e.since or e.at, "end": None, "result": None})
             elif opened["type"] != t:
                 # 展延↔例外改送：算同一次申請，但起算日跟著改（同畫面上的等待天數，既有規則：改進度就重算）
                 opened["type"] = t
-                opened["start"] = a.at
+                opened["start"] = e.since or e.at
         elif opened is not None:
-            opened["end"] = a.at
+            opened["end"] = e.at
             opened["result"] = "confirmed" if p == PROGRESS_SEC_CONFIRMED else "cancel"
     return out
 
@@ -1450,8 +1429,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
 
         def _case_ok(c) -> bool:
             # 不在最新一批的歷史案：用承辦紀錄上的部門／負責人（覆蓋優先）判斷看得到看不到（Antigravity 檢核 #1/#2/#17）
-            dep = (c.department_override or c.department or "")
-            own = (c.owner_override or c.owner or "").strip()
+            dep = (getattr(c, "department_override", None) or c.department or "")
+            own = (getattr(c, "owner_override", None) or c.owner or "").strip()
             if _sc:
                 kind, val = _sc
                 if kind == "owner" and not (val and own == val):
@@ -1467,15 +1446,21 @@ def weekly_report(session: Session, department: Optional[str] = None,
             if _sheet and (c.sheet_key or "") != _sheet:
                 return False
             return True
-        _cases = {c.vuln_key: c for c in session.execute(select(Case)).scalars().all()
-                  if c.vuln_key in _kf or _case_ok(c)}
-        _hist = apply_history(session, set(_cases) | set(_kf))
+        from .models import ApplyEvent
+        _all = session.execute(select(Case)).scalars().all()
+        _cases = {c.vuln_key: c for c in _all if c.vuln_key in _kf or _case_ok(c)}
+        # 案件已清掉（或鍵已不在）的申請：用事件裡記的歸屬判斷看不看得到（W16）
+        _known = {c.vuln_key for c in _all} | set(_kf)
+        _ghost = {e.vuln_key: e for e in session.execute(select(ApplyEvent).order_by(ApplyEvent.id)).scalars().all()
+                  if e.vuln_key not in _known}
+        _ghost = {k: e for k, e in _ghost.items() if _case_ok(e)}
+        _hist = apply_history(session, set(_cases) | set(_kf) | set(_ghost))
 
         def _light(k):
             f = _kf.get(k)
             if f is not None:
                 return _detail(f)
-            c = _cases.get(k)
+            c = _cases.get(k) or _ghost.get(k)
             return {"id": None, "readonly": True, "host": (c.host if c else None), "owner": (c.owner if c else None),
                     "department": (c.department if c else None), "name": None, "plugin_id": (c.plugin_id if c else None),
                     "severity": None, "effective_due": None, "overdue_days": None, "progress": "", "progress_state": None}

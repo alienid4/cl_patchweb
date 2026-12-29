@@ -11,7 +11,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import logic, query
+from . import applyevents, logic, query  # noqa: F401  applyevents：掛上操作紀錄→事件
 from .models import Case, Finding, ImportBatch
 
 
@@ -423,13 +423,16 @@ def list_cases(session: Session, status: Optional[str] = None, department: Optio
 
 def purge_orphans(session: Session) -> int:
     """刪除所有『已消失』(is_orphan) 案件：來源快照已無此弱點的舊案件紀錄。
-    回傳刪除筆數。不影響現有弱點(finding)與仍在來源的案件。"""
+    回傳刪除筆數。不影響現有弱點(finding)與仍在來源的案件。申請事件保留，同一交易寫入歸屬（W16）。"""
+    from . import batchedit
+    session.rollback()   # 先結束讀取交易，拿到寫入鎖才讀
+    batchedit.lock_for_write(session)
     orphans = session.execute(select(Case).where(Case.is_orphan.is_(True))).scalars().all()
     n = len(orphans)
     for c in orphans:
+        applyevents.stamp(session, c)
         session.delete(c)
-    if n:
-        session.commit()
+    session.commit()
     return n
 
 

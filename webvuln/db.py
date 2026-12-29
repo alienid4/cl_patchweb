@@ -118,6 +118,7 @@ def init_db(target_engine: Engine | None = None) -> None:
     _migrate_rowkey(eng)
     _backfill_excel_src(eng)
     _backfill_changes(eng)
+    _backfill_apply_events(eng)
     _cleanup_legacy_departments(eng)
 
 
@@ -171,6 +172,21 @@ def _backfill_changes(eng: Engine) -> None:
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[changes] !! 補算失敗：{e!r}")
+    finally:
+        s.close()
+
+
+def _backfill_apply_events(eng: Engine) -> None:
+    """申請事件補建（W16，冪等）：把操作紀錄裡還沒有事件的進度變化補上。失敗不影響開機，下次開機再補。"""
+    from . import applyevents
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        n = applyevents.backfill(s)
+        if n:
+            print(f"[apply_event] 補建 {n} 筆申請事件")
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[apply_event] !! 補建失敗：{safe_error(e)}")
     finally:
         s.close()
 

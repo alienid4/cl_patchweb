@@ -181,6 +181,28 @@ class Case(Base):
     confirm_basis: Mapped[str | None] = mapped_column(String(500))   # 依據：email 主旨／iForm 編號…
 
 
+class ApplyEvent(Base):
+    """申請事件（W16，見 applyevents.py）：處理進度每變一次一列，只新增不刪，不跟案件／批次連動。"""
+    __tablename__ = "apply_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)   # 來源操作紀錄；還原寫的＝空
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    since: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 還原帶來的原始標記時間（起算日用）
+    action: Mapped[str] = mapped_column(String(50))
+    progress: Mapped[str] = mapped_column(String(200), default="")
+    batch_no: Mapped[int | None] = mapped_column(Integer)         # 批次修改第幾號
+    undo_of: Mapped[int | None] = mapped_column(Integer)          # 這列是復原第幾號批次
+    username: Mapped[str | None] = mapped_column(String(100))
+    # 事件當下的歸屬：案件被清掉後靠這幾欄顯示與判斷權限範圍
+    sheet_key: Mapped[str | None] = mapped_column(String(100))
+    plugin_id: Mapped[str | None] = mapped_column(String(50))
+    host: Mapped[str | None] = mapped_column(String(200))
+    department: Mapped[str | None] = mapped_column(String(200))
+    owner: Mapped[str | None] = mapped_column(String(100))
+
+
 class AppSetting(Base):
     """系統設定(key-value，value 存 JSON 字串)。AD 連線設定等放這，Super Admin 於畫面編輯、免重部署。"""
     __tablename__ = "app_setting"

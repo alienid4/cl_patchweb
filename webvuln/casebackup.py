@@ -19,7 +19,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import rowkey
+from . import applyevents, rowkey
 from .dbbackup import backup_sqlite
 from .logic import CLOSE_OPEN, PROGRESS_RESCAN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
@@ -105,6 +105,10 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
     if data.get("key_scheme") != here:
         raise ValueError(f"兩台的識別碼版本不同（備份檔 {data.get('key_scheme')}，這台 {here}），"
                          "請兩台都升到同一版再做")
+    if apply:   # 寫入：先結束讀取交易、拿寫入鎖，比對與寫入在同一交易
+        from . import batchedit
+        session.rollback()
+        batchedit.lock_for_write(session)
     b = latest_batch(session)
     live_keys = set()
     live_close: dict = {}
@@ -174,10 +178,13 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
             c = Case(vuln_key=k, sheet_key=it.get("sheet_key"), plugin_id=it.get("plugin_id"), host=it.get("host"),
                      department=it.get("department"), owner=it.get("owner"), status="", is_orphan=False)
             session.add(c)
+        old_status = c.status if c.status in PROGRESS_VALUES else ""
         for f, v in new.items():
             setattr(c, f, v if f != "status" else (v or ""))
         # 沿用來源機的推進時間（可疑聲稱判定要比對它跟匯入時間）；沒有才用現在
         c.status_changed_at = datetime.fromisoformat(sca) if sca else now
+        if "status" in new and (new["status"] or "") != old_status:   # 申請事件跟案件同一交易（W16）
+            applyevents.record(session, k, new["status"] or "", "case_restore", since=c.status_changed_at)
     # 改過的負責人／部門要同時套到目前這批弱點資料，畫面與統計才會照新的算
     # （2026-10-05 漏了這步：還原後 221 的資訊架構部仍算進已改到別部門的 6 筆）
     # 兩者同一交易（P17）：中途遇忙整筆退回，不會「案件改了、弱點資料沒改」

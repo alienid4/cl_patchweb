@@ -186,6 +186,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
         a.vuln_key = targets[0]
         report["attachments_moved"] += 1
 
+    from . import applyevents
+    report["events_moved"] = applyevents.rename(session, fan)   # 申請事件同一交易改掛（W16）
     session.add(AppSetting(key=MIGRATION_FLAG, value=json.dumps(report, ensure_ascii=False)))
     session.commit()
     report["copied_manual"] = sum(1 for x in report["copied"] if x["manual"])
