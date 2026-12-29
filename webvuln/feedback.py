@@ -4,7 +4,7 @@
 - 誰算管理員由呼叫端決定（main.py：super_admin）。一般登入者可提出、留言、+1。
 - 「含機密畫面」：只有提出人與管理員看得到（含截圖），設了就不能改回公開。
 - 截圖只收 PNG／JPG（看檔頭，不信副檔名），放附件目錄 config.UPLOAD_DIR，單檔不超過附件上限。
-- 每個動作都進處理紀錄；不刪資料。不寄信。這裡的函式都不 commit，由呼叫端決定交易。
+- 提出、留言、改狀態等進處理紀錄（+1／收回不記，目前是誰看投票人清單）；回報資料不刪。不寄信。這裡的函式都不 commit，由呼叫端決定交易。
 """
 from __future__ import annotations
 
@@ -16,23 +16,24 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import appsettings, config
-from .models import FeedbackComment, FeedbackEvent, FeedbackImage, FeedbackItem, FeedbackVote
+from .models import FeedbackComment, FeedbackEvent, FeedbackImage, FeedbackItem, FeedbackVote, User
 
 KINDS = {"bug": "Bug 回報", "wish": "許願"}
 STATUS_TEXT = {"new": "新", "doing": "處理中", "fixed": "已修", "wontfix": "不做"}
 TRANSITIONS = {"new": ("doing", "fixed", "wontfix"), "doing": ("fixed", "wontfix"),
                "fixed": ("doing",), "wontfix": ("doing",)}
 NEEDS_REASON = {"wontfix"}
-ACTION_TEXT = {"created": "提出", "comment": "留言", "vote": "+1", "unvote": "收回 +1", "reply": "回覆",
+ACTION_TEXT = {"created": "提出", "comment": "留言", "reply": "回覆",
                "image": "附上截圖", "confidential": "設為含機密畫面"}
-DAILY_LIMIT = 30          # 一個人一天最多提幾筆（防灌爆資料庫）
-MAX_PIXELS = 10000        # 截圖寬、高上限（擋小檔大解析度的解壓炸彈）
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UPLOAD_MB = max(1, config.UPLOAD_MAX_BYTES // (1024 * 1024))
 
 SETTING_KEY = "feedback"
-DEFAULTS = {"enabled": True, "max_images": 5, "max_image_mb": _UPLOAD_MB, "total_mb": 300}
-_RANGES = {"max_images": (0, 20), "max_image_mb": (1, _UPLOAD_MB), "total_mb": (10, 10000)}
+# daily_limit＝每人每天「新增回報＋留言」合計（防灌爆資料庫）；max_pixels＝截圖寬、高上限（擋小檔大解析度的解壓炸彈）
+DEFAULTS = {"enabled": True, "max_images": 5, "max_image_mb": min(5, _UPLOAD_MB), "total_mb": 1000,
+            "daily_limit": 30, "max_pixels": 10000}
+_RANGES = {"max_images": (0, 20), "max_image_mb": (1, _UPLOAD_MB), "total_mb": (10, 10000),
+           "daily_limit": (1, 1000), "max_pixels": (100, 20000)}
 
 
 class Forbidden(Exception):
@@ -105,6 +106,27 @@ def _require_open(db) -> dict:
     return cfg
 
 
+def _check_daily(db: Session, user: str) -> None:
+    """新增回報與留言共用一個「每人每日上限」。"""
+    limit = get_settings(db)["daily_limit"]
+    today = dt.datetime.combine(dt.date.today(), dt.time.min)
+    n = sum(db.execute(select(func.count()).select_from(m).where(who == user, m.created_at >= today)).scalar()
+            for m, who in ((FeedbackItem, FeedbackItem.reporter), (FeedbackComment, FeedbackComment.author)))
+    if n >= limit:
+        raise ValueError(f"今天的回報加留言已經 {n} 次，一人一天最多 {limit} 次")
+
+
+def voters(db: Session, item_id: int, user: str, admin: bool) -> list[dict]:
+    """目前 +1 的人（筆數＝清單上的數字）。含機密畫面的不列名單，只留筆數。"""
+    it = _get(db, item_id, user, admin)
+    rows = db.execute(select(FeedbackVote.username, User.display_name)
+                      .outerjoin(User, User.username == FeedbackVote.username)
+                      .where(FeedbackVote.item_id == it.id)
+                      .order_by(FeedbackVote.created_at, FeedbackVote.username)).all()
+    return [{"no": f"V{n}", "name": "（機密：不列名單）" if it.confidential else (name or uname)}
+            for n, (uname, name) in enumerate(rows, 1)]
+
+
 def _get(db: Session, item_id: int, user: str, admin: bool) -> FeedbackItem:
     it = db.get(FeedbackItem, int(item_id))
     if it is None or (it.confidential and not admin and it.reporter != user):
@@ -147,11 +169,10 @@ def detail(db: Session, item_id: int, user: str, admin: bool) -> dict:
     evs = db.execute(select(FeedbackEvent).where(FeedbackEvent.item_id == it.id).order_by(FeedbackEvent.id)).scalars()
     history = []
     for n, e in enumerate(evs, 1):
-        actor = "（機密：不列名單）" if it.confidential and e.action in ("vote", "unvote") else e.actor
         what = ACTION_TEXT.get(e.action, e.action)
         if e.action == "status":
             what = f"{STATUS_TEXT.get(e.before_status, e.before_status)} → {STATUS_TEXT.get(e.after_status, e.after_status)}"
-        history.append({"no": f"H{n}", "at": _time(e.at), "actor": actor, "action": what, "reason": e.reason or ""})
+        history.append({"no": f"H{n}", "at": _time(e.at), "actor": e.actor, "action": what, "reason": e.reason or ""})
     return {**r, "body": it.body, "app_version": it.app_version, "browser": it.browser,
             "image_list": [{"position": i.position, "filename": i.orig_name, "size": i.size} for i in imgs],
             "comment_list": [{"no": f"C{n}", "author": c.author_name or c.author, "body": c.body,
@@ -171,11 +192,7 @@ def create(db: Session, user: str, name: str, data: dict) -> FeedbackItem:
         raise ValueError("請選類型（Bug 回報／許願）")
     title = _text(data.get("title"), "標題", 200, True)
     body = _text(data.get("body"), "說明", 5000)
-    today = dt.datetime.combine(dt.date.today(), dt.time.min)
-    n = db.execute(select(func.count()).select_from(FeedbackItem)
-                   .where(FeedbackItem.reporter == user, FeedbackItem.created_at >= today)).scalar()
-    if n >= DAILY_LIMIT:
-        raise ValueError(f"今天已經提了 {n} 筆，一天最多 {DAILY_LIMIT} 筆；同一件事可以在原本那筆留言補充")
+    _check_daily(db, user)
     now = dt.datetime.now()
     it = FeedbackItem(kind=kind, title=title, body=body, page=_text(data.get("page"), "畫面", 100),
                       app_version=_text(data.get("app_version"), "版本", 40),
@@ -212,7 +229,7 @@ def _dims(data: bytes, mime: str) -> tuple[int, int]:
     return 0, 0
 
 
-def _image_type(data: bytes) -> tuple[str, str]:
+def _image_type(data: bytes, max_pixels: int) -> tuple[str, str]:
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         mime, ext = "image/png", ".png"
     elif data.startswith(b"\xff\xd8\xff"):
@@ -222,8 +239,8 @@ def _image_type(data: bytes) -> tuple[str, str]:
     w, h = _dims(data, mime)
     if not w or not h:
         raise ValueError("截圖檔案不完整，讀不到寬高")
-    if w > MAX_PIXELS or h > MAX_PIXELS:
-        raise ValueError(f"截圖太大（{w}×{h}），寬高最多 {MAX_PIXELS}")
+    if w > max_pixels or h > max_pixels:
+        raise ValueError(f"截圖太大（{w}×{h}），寬高最多 {max_pixels}")
     return mime, ext
 
 
@@ -238,7 +255,7 @@ def add_image(db: Session, item_id: int, user: str, admin: bool, data: bytes, or
         raise ValueError("空檔案")
     if len(data) > cfg["max_image_mb"] * 1024 * 1024:
         raise ValueError("每張截圖最大 %d MB" % cfg["max_image_mb"])
-    mime, ext = _image_type(data)
+    mime, ext = _image_type(data, cfg["max_pixels"])
     count, last = db.execute(select(func.count(), func.max(FeedbackImage.position))
                              .where(FeedbackImage.item_id == it.id)).one()
     if count >= cfg["max_images"]:
@@ -275,6 +292,7 @@ def image_path(db: Session, item_id: int, position: int, user: str, admin: bool)
 def comment(db: Session, item_id: int, user: str, name: str, admin: bool, text) -> None:
     it = _get(db, item_id, user, admin)
     body = _text(text, "留言", 2000, True)
+    _check_daily(db, user)
     db.add(FeedbackComment(item_id=it.id, author=user, author_name=name, body=body, created_at=dt.datetime.now()))
     it.updated_at = dt.datetime.now()
     _event(db, it.id, user, "comment", reason=body[:200])
@@ -287,12 +305,10 @@ def vote(db: Session, item_id: int, user: str, admin: bool, want: bool) -> None:
     have = db.get(FeedbackVote, (it.id, user))
     if want and have is None:
         db.add(FeedbackVote(item_id=it.id, username=user, created_at=dt.datetime.now()))
-        _event(db, it.id, user, "vote")
     elif not want and have is not None:
         if it.reporter == user:
             raise Conflict("提出人自己的那一票不能收回")
         db.delete(have)
-        _event(db, it.id, user, "unvote")
     db.flush()
 
 
@@ -331,7 +347,8 @@ def handle(db: Session, item_id: int, user: str, admin: bool, status, reply, exp
         _event(db, it.id, user, "status", before=it.status, after=status, reason=reply)
         what = f"{STATUS_TEXT[it.status]}→{STATUS_TEXT[status]}"
         it.status = status
-        it.resolution = reply or None
+        if reply:                       # 沒填回覆：保留原本的回覆，不清掉
+            it.resolution = reply
     it.updated_at = dt.datetime.now()
     db.flush()
     return what

@@ -2556,6 +2556,13 @@ def api_feedback_detail(item_id: int, db: Session = Depends(get_db), user: User 
         return feedback.detail(db, item_id, uname, admin)
 
 
+@app.get("/api/feedback/{item_id}/votes")
+def api_feedback_voters(item_id: int, db: Session = Depends(get_db), user: User = Depends(require_real_user)):
+    uname, _, admin = _fb_who(user)
+    with _fb_errors():
+        return {"items": feedback.voters(db, item_id, uname, admin)}
+
+
 @app.post("/api/feedback")
 def api_feedback_create(body: FeedbackIn, request: Request, db: Session = Depends(get_db),
                         who: tuple = Depends(_fb_writer)):

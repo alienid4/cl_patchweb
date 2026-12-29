@@ -1,5 +1,8 @@
 """Bug 回報與許願池（W22）：登入者新增／附截圖／留言／+1；管理員改狀態與回覆；開關與上限；機密；跳脫。"""
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -147,3 +150,91 @@ def test_xss_strings_stay_data(client, people):
     block = js[js.index("Bug 回報與許願池（W22）"):]
     assert all(v == "''" for v in re.findall(r"innerHTML\s*\+?=\s*([^;]+);", block))
     assert "insertAdjacentHTML" not in block and "html:" not in block
+
+
+# ── W22-F1（獨立審查後修正）──
+def _block():
+    js = (Path(__file__).resolve().parents[1] / "frontend" / "js" / "webext.js").read_text(encoding="utf-8")
+    return js[js.index("Bug 回報與許願池（W22）"):]
+
+
+def test_status_change_without_reply_keeps_previous_reply(client, people):
+    bug = _new(people("amy"))
+    c = people("boss")
+    c.put(f"/api/feedback/{bug['id']}", json={"status": "doing", "reply": "下版處理"})
+    d = c.put(f"/api/feedback/{bug['id']}", json={"status": "fixed"}).json()
+    assert d["status"] == "fixed" and d["resolution"] == "下版處理"
+    assert c.put(f"/api/feedback/{bug['id']}", json={"status": "doing", "reply": "又壞了"}).json()["resolution"] == "又壞了"
+
+
+def test_csv_export_has_bom_keeps_order_and_neutralises_formulas():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("這台沒有 node")
+    block = _block()
+    fn = block[block.index("// <fbCsv>"):block.index("// </fbCsv>")]
+    rows = [{"code": "F2", "kind_text": "許願", "title": '=HYPERLINK("x")', "page": "總覽", "reporter_name": "甲",
+             "status_text": "新", "votes": 1, "comments": 0, "updated_at": "2026-12-30 01:00:00"},
+            {"code": "F1", "kind_text": "Bug 回報", "title": "逗號,引號\"換\n行", "page": "", "reporter_name": "乙",
+             "status_text": "已修", "votes": 3, "comments": 2, "updated_at": "2026-12-29 01:00:00"}]
+    r = subprocess.run([node, "-e", fn + "\nprocess.stdout.write(fbCsv(" + json.dumps(rows) + "));"],
+                       capture_output=True, check=True)
+    out = r.stdout.decode("utf-8")
+    assert out.startswith("﻿編號,類型,標題,畫面,提出人,狀態,同意數（+1）,留言,最後更新\r\n")
+    assert out.index("F2,") < out.index("F1,")
+    assert '"\'=HYPERLINK(""x"")"' in out and '"逗號,引號""換\n行"' in out
+    # 全站會把「匯出…CSV」按鈕改成匯出整包弱點 Excel，回報的匯出鈕要排除
+    assert "data-wx-list-export" in block
+
+
+def test_voter_drill_down(client, people):
+    bug = _new(people("amy"))
+    secret = _new(people("amy"), confidential=True)
+    people("bob").post(f"/api/feedback/{bug['id']}/vote", json={"vote": True})
+    v = people("bob").get(f"/api/feedback/{bug['id']}/votes").json()
+    assert [x["name"] for x in v["items"]] == ["AMY", "BOB"]
+    assert people("bob").get(f"/api/feedback/{secret['id']}/votes").status_code == 404
+    for who in ("amy", "boss"):
+        v = people(who).get(f"/api/feedback/{secret['id']}/votes").json()
+        assert len(v["items"]) == 1 and v["items"][0]["name"] == "（機密：不列名單）"
+
+
+def test_vote_toggling_leaves_no_history(client, people):
+    bug = _new(people("amy"))
+    c = people("bob")
+    for want in (True, False, True, False, True):
+        d = c.post(f"/api/feedback/{bug['id']}/vote", json={"vote": want}).json()
+    assert d["votes"] == 2 and [h["action"] for h in d["history"]] == ["提出"]
+
+
+def test_daily_limit_counts_new_items_and_comments_and_is_adjustable(client, people, engine):
+    assert people("boss").post("/api/feedback-settings", json={"daily_limit": 2}).status_code == 200
+    bug = _new(people("amy"))
+    c = people("amy")
+    assert c.post(f"/api/feedback/{bug['id']}/comments", json={"body": "一"}).status_code == 200
+    assert c.post(f"/api/feedback/{bug['id']}/comments", json={"body": "二"}).status_code == 400
+    assert c.post("/api/feedback", json={"kind": "bug", "title": "t"}).status_code == 400
+    assert people("boss").post("/api/feedback-settings", json={"daily_limit": 0}).status_code == 400
+    with Session(engine) as s:
+        assert any("daily_limit=2" in (a.detail or "") for a in s.query(AuditLog).all())
+
+
+def test_max_pixels_is_adjustable(client, people):
+    assert people("boss").post("/api/feedback-settings", json={"max_pixels": 100}).status_code == 200
+    bug = _new(people("amy"))
+    wide = PNG[:16] + (101).to_bytes(4, "big") + PNG[20:]
+    c = people("amy")
+    assert c.post(f"/api/feedback/{bug['id']}/images", content=wide).status_code == 400
+    assert c.post(f"/api/feedback/{bug['id']}/images", content=PNG).status_code == 200
+
+
+def test_default_limits(client, people):
+    s = people("amy").get("/api/feedback").json()["settings"]
+    assert (s["max_image_mb"], s["total_mb"], s["daily_limit"], s["max_images"], s["max_pixels"]) == (5, 1000, 30, 5, 10000)
+
+
+def test_page_explanations_are_behind_note_button():
+    block = _block()
+    for text in ("同樣的問題請按 +1", "只有你與管理員看得到，設了不能改回公開"):
+        lines = [ln for ln in block.splitlines() if text in ln]
+        assert lines and all("fbNote(" in ln for ln in lines), text

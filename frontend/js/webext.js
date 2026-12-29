@@ -5793,6 +5793,56 @@
     return U.el('div', { style: 'overflow-x:auto' }, [t]);
   }
 
+  // 說明文字收在「註」後面，點了才展開
+  function fbNote(text) {
+    var more = U.el('span', { class: 'empty-hint hidden', style: 'margin:0 0 0 6px', text: text });
+    var b = U.el('button', { type: 'button', class: 'btn btn-secondary btn-sm', text: '註', title: '說明' });
+    b.addEventListener('click', function (e) { e.preventDefault(); more.classList.toggle('hidden'); });
+    return U.el('span', {}, [b, more]);
+  }
+
+  // <fbCsv>（測試會單獨拿這段用 node 跑）
+  function fbCsv(rows) {
+    var cols = [['編號', 'code'], ['類型', 'kind_text'], ['標題', 'title'], ['畫面', 'page'], ['提出人', 'reporter_name'],
+      ['狀態', 'status_text'], ['同意數（+1）', 'votes'], ['留言', 'comments'], ['最後更新', 'updated_at']];
+    function cell(v) {
+      var s = (v === null || v === undefined) ? '' : String(v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;   // 使用者打的字不能被 Excel 當公式執行
+      return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    }
+    var lines = [cols.map(function (c) { return c[0]; })].concat(rows.map(function (r) {
+      return cols.map(function (c) { return r[c[1]]; });
+    }));
+    return '\uFEFF' + lines.map(function (l) { return l.map(cell).join(','); }).join('\r\n');
+  }
+  // </fbCsv>
+
+  // 匯出目前分頁、照畫面上目前的排序（資料就是清單 API 給的，看不到的本來就不在裡面）
+  function fbExport(label, rows, table) {
+    var byCode = {};
+    rows.forEach(function (r) { byCode[r.code] = r; });
+    var ordered = Array.prototype.map.call(table.querySelectorAll('tbody tr'), function (tr) { return byCode[tr.cells[0].textContent]; });
+    var url = URL.createObjectURL(new Blob([fbCsv(ordered)], { type: 'text/csv;charset=utf-8;' }));
+    var a = U.el('a', { href: url, download: '回報與許願_' + label + '.csv' });
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    UI.toast('已匯出 CSV（' + ordered.length + ' 筆）', 'success');
+  }
+
+  // +1 下鑽：目前是哪些人（筆數＝畫面上的數字）
+  async function fbVoters(id, code, stack) {
+    var v;
+    try { v = await fbCall('/api/feedback/' + id + '/votes'); }
+    catch (e) { UI.toast('打不開：' + e.message, 'error'); return; }
+    UI.openModal(code + '　+1 共 ' + v.items.length + ' 人',
+      fbTable([['項次', function (r) { return r.no; }], ['誰', function (r) { return r.name; }, true]], v.items, '還沒有人'),
+      { stack: stack, narrow: !stack });
+  }
+  function fbCount(n, onClick) {
+    var b = U.el('button', { class: 'btn btn-secondary btn-sm', text: String(n), title: '點我看是誰' });
+    b.addEventListener('click', onClick); return b;
+  }
+
   async function fbRender(host) {
     if (!host) return;
     host.innerHTML = ''; host.classList.remove('webext-rpt');
@@ -5815,7 +5865,7 @@
       set.addEventListener('click', function () { fbOpenSettings(data, reload); });
       bar.appendChild(set);
     }
-    bar.appendChild(U.el('span', { class: 'empty-hint', style: 'margin:0', text: '點標題看內容；同樣的問題請按 +1，不用重複提。' }));
+    bar.appendChild(fbNote('點標題看內容、點 +1 的數字看是誰；同樣的問題請按 +1，不用重複提。'));
     host.appendChild(bar);
 
     var cols = [
@@ -5829,14 +5879,23 @@
       ['畫面', function (r) { return r.page; }],
       ['提出人', function (r) { return r.reporter_name; }],
       ['狀態', function (r) { return r.status_text; }],
-      ['+1', function (r) { return r.votes; }],
+      ['+1', function (r) { return fbCount(r.votes, function () { fbVoters(r.id, r.code, false); }); }],
       ['留言', function (r) { return r.comments; }],
       ['最後更新', function (r) { return r.updated_at.slice(0, 16); }],
     ];
     function tab(label, keep) {
       var rows = data.items.filter(keep);
       return { label: label + ' ' + rows.length, zero: !rows.length,
-        render: function (body) { body.appendChild(fbTable(cols, rows, '這一頁沒有項目')); } };
+        render: function (body) {
+          var list = fbTable(cols, rows, '這一頁沒有項目');
+          if (rows.length) {
+            var out = U.el('button', { class: 'btn btn-secondary btn-sm', text: '匯出 CSV', style: 'margin:0 0 8px' });
+            out.setAttribute('data-wx-list-export', '1');   // 不要被全站匯出改成匯出整包弱點
+            out.addEventListener('click', function () { fbExport(label, rows, list.querySelector('table')); });
+            body.appendChild(out);
+          }
+          body.appendChild(list);
+        } };
     }
     var box = U.el('div'); host.appendChild(box);
     renderTabs(box, [
@@ -5864,7 +5923,7 @@
     var kind = U.el('select', {}, Object.keys(data.kinds).map(function (k) { return U.el('option', { value: k, text: data.kinds[k] }); }));
     var title = U.el('input', { type: 'text', maxlength: '200', placeholder: '一句話講是什麼' });
     var page = U.el('input', { type: 'text', maxlength: '100', value: fbScreen });
-    var text = U.el('textarea', { rows: '5', maxlength: '5000', placeholder: '做了什麼、看到什麼、希望怎樣；可以直接 Ctrl+V 貼截圖' });
+    var text = U.el('textarea', { rows: '5', maxlength: '5000', placeholder: '做了什麼、看到什麼、希望怎樣' });
     [kind, title, page, text].forEach(function (n) { n.style.cssText = FB_INPUT; });
     var list = U.el('div', { style: 'margin:4px 0' });
     var pick = U.el('input', { type: 'file', accept: 'image/png,image/jpeg', multiple: 'multiple' });
@@ -5898,8 +5957,9 @@
     var body = U.el('div', {}, [
       U.el('label', { text: '類型' }), kind, U.el('label', { text: '標題' }), title,
       U.el('label', { text: '發生在哪個畫面' }), page, U.el('label', { text: '說明' }), text,
-      U.el('label', { text: '截圖（PNG、JPG；每張 ' + mb + ' MB 以內，最多 ' + max + ' 張）' }), U.el('div', {}, [pick]), list,
-      U.el('label', { style: 'display:flex;gap:8px;align-items:center;margin-top:8px' }, [secret, U.el('span', { text: '含機密畫面（只有你與管理員看得到，設了不能改回公開）' })]),
+      U.el('label', { text: '截圖 ' }), fbNote('PNG、JPG；每張 ' + mb + ' MB 以內，最多 ' + max + ' 張；說明框可直接 Ctrl+V 貼圖'), U.el('div', {}, [pick]), list,
+      U.el('div', { style: 'margin-top:8px' }, [
+        U.el('label', {}, [secret, U.el('span', { text: ' 含機密畫面 ' })]), fbNote('只有你與管理員看得到，設了不能改回公開')]),
       err]);
     var send = U.el('button', { class: 'btn btn-primary', text: '送出' });
     send.addEventListener('click', async function () {
@@ -5956,7 +6016,7 @@
       if (d.voted && d.reporter === me.username) { UI.toast('提出人自己的那一票不能收回', 'error'); return; }
       act(function () { return fbCall(base + '/vote', 'POST', { vote: !d.voted }); }, d.voted ? '已收回' : '已 +1');
     }, d.voted ? 'btn-secondary' : 'btn-primary'));
-    ops.appendChild(U.el('span', { text: '共 ' + d.votes + ' 人' }));
+    ops.appendChild(U.el('span', {}, [U.el('span', { text: '+1 人數 ' }), fbCount(d.votes, function () { fbVoters(d.id, d.code, true); })]));
     if (d.can_attach) {
       var pick = U.el('input', { type: 'file', accept: 'image/png,image/jpeg', multiple: 'multiple' });
       pick.addEventListener('change', async function () {
@@ -6006,15 +6066,18 @@
     var on = U.el('input', { type: 'checkbox' }); on.checked = s.enabled;
     function num(v, lo, hi) { var n = U.el('input', { type: 'number', min: String(lo), max: String(hi), value: String(v) }); n.style.cssText = FB_INPUT + ';max-width:160px'; return n; }
     var cnt = num(s.max_images, 0, 20), mb = num(s.max_image_mb, 1, data.max_mb_limit), total = num(s.total_mb, 10, 10000);
+    var day = num(s.daily_limit, 1, 1000), px = num(s.max_pixels, 100, 20000);
     var body = U.el('div', {}, [
       U.el('label', { style: 'display:flex;gap:8px;align-items:center;margin-bottom:10px' }, [on, U.el('span', { text: '開放新增回報／許願' })]),
       U.el('label', { text: '每筆最多幾張截圖（0～20，0＝不收截圖）' }), cnt,
       U.el('label', { text: '每張截圖上限 MB（1～' + data.max_mb_limit + '，不超過附件上限）' }), mb,
-      U.el('label', { text: '全部截圖合計上限 MB（10～10000）' }), total]);
+      U.el('label', { text: '全部截圖合計上限 MB（10～10000）' }), total,
+      U.el('label', { text: '每人每天最多幾次（新增回報＋留言合計，1～1000）' }), day,
+      U.el('label', { text: '截圖寬、高上限像素（100～20000）' }), px]);
     var save = U.el('button', { class: 'btn btn-primary', text: '儲存' });
     save.addEventListener('click', async function () {
       try {
-        await fbCall('/api/feedback-settings', 'POST', { enabled: on.checked, max_images: Number(cnt.value), max_image_mb: Number(mb.value), total_mb: Number(total.value) });
+        await fbCall('/api/feedback-settings', 'POST', { enabled: on.checked, max_images: Number(cnt.value), max_image_mb: Number(mb.value), total_mb: Number(total.value), daily_limit: Number(day.value), max_pixels: Number(px.value) });
         UI.closeModal(); UI.toast('已儲存', 'success'); reload();
       } catch (e) { UI.toast('儲存失敗：' + e.message, 'error'); }
     });
