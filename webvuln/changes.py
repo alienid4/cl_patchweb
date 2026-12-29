@@ -531,7 +531,8 @@ _AUDIT_LABEL = {"progress": "處理進度", "note": "追蹤備註", "target_date
                 # 送審中自動解除（cases.auto_resolve_submitted，2026-10-19）
                 "stage": "處置階段", "due": "到期日", "close_status": "結案狀態",
                 # 資安已確認結案的證據（2026-10-28）
-                "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據"}
+                "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據",
+                "batch_undo": "復原批次修改第幾號"}
 
 
 _AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link"}   # 內部欄位，不給人看（V3.001）

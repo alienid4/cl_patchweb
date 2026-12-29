@@ -266,6 +266,37 @@ class Finding(Base):
     batch: Mapped["ImportBatch"] = relationship(back_populates="findings")
 
 
+class BatchEdit(Base):
+    """一次批次修改（W24）：id＝畫面上的批次號；可整批復原。紀錄不自動清除。"""
+    __tablename__ = "batch_edit"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
+    username: Mapped[str | None] = mapped_column(String(100), index=True)
+    kind: Mapped[str] = mapped_column(String(10))                 # overlay＝改欄位／attach＝掛附件
+    summary: Mapped[str | None] = mapped_column(Text)             # 改了什麼（白話）
+    reverted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 最近一次按復原
+    reverted_by: Mapped[str | None] = mapped_column(String(100))
+
+
+class BatchEditItem(Base):
+    """批次修改裡的一筆：用弱點身分(vuln_key)對應（finding id 會隨匯入重生，不能用）。"""
+    __tablename__ = "batch_edit_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_edit_id: Mapped[int] = mapped_column(
+        ForeignKey("batch_edit.id", ondelete="CASCADE"), index=True
+    )
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    host: Mapped[str | None] = mapped_column(String(200))
+    name: Mapped[str | None] = mapped_column(Text)
+    import_batch_id: Mapped[int | None] = mapped_column(Integer)   # 修改當時是哪一批匯入
+    before: Mapped[dict | None] = mapped_column(JSON)              # 修改前的值
+    after: Mapped[dict | None] = mapped_column(JSON)               # 修改後的值（判斷之後有沒有又被改）
+    status: Mapped[str] = mapped_column(String(10), default="applied")   # applied／reverted／kept(沒復原)
+    reason: Mapped[str | None] = mapped_column(String(200))        # 沒復原的原因
+
+
 # ── 匯入間的變化紀錄（2026-10-07 使用者：5 天後套新 Excel，要知道變了什麼） ──
 class ChangeRun(Base):
     """一次「這批 vs 前一批」的比對紀錄：比過了就有一列（冪等用），也記上一批被換掉當下的時間。"""

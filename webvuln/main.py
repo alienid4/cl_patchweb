@@ -19,9 +19,9 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import ad, adimport, appsettings, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
-from .models import AuditLog, Finding, MailLog, User, UserSession
+from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
@@ -746,27 +746,26 @@ class BulkOverlayIn(BaseModel):
     set_note: bool = False
     set_target: bool = False
     set_progress: bool = False
+    note_mode: str = "append"               # append＝接在舊備註後面（預設）／replace＝取代
+    expect: dict[str, str] | None = None    # 預檢回傳的指紋；有帶就比對，預檢後被改過整批不套用
 
 
-@app.post("/api/findings/bulk-overlay")
-def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depends(get_db),
-                     user: User = Depends(require_write_role)):
-    """批次改多筆弱點的疊加欄（負責人／部門／備註／預計完成日／處理進度）：一次套同一個值。
-    權限看最新一批的同身分那一列；逐筆一個交易（疊加層＋稽核）；無權限只回 id、不回主機。
-    回 requested（送來幾筆）／unique（去重後的弱點數）／changed／unchanged／failed。"""
+def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
+    """預檢與套用共用：欄位檢查、上限、逐筆分類（可改／沒權限／不存在／欄位不合格）。"""
     fields = _overlay_fields(body)
     if not fields:
         raise HTTPException(status_code=400, detail="沒有要改的欄位")
+    if body.note_mode not in ("append", "replace"):
+        raise HTTPException(status_code=400, detail="追蹤備註的寫法只能是「接在後面」或「取代」")
     if not body.ids:
         raise HTTPException(status_code=400, detail="未選取任何弱點")
-    if len(body.ids) > 1000:
-        raise HTTPException(status_code=400, detail="一次最多 1000 筆")
+    if len(body.ids) > batchedit.MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.ids)))
     chk = directory.check_owner(db, body.owner, None, body.owner_pick) if body.set_owner else None
     derr = directory.check_department(db, body.department, None) if body.set_department else None
     targets = _latest_targets(db)
-    changed, unchanged, skipped, failed = 0, 0, [], []
+    ok, skipped, failed = [], [], []
     seen: set = set()
-    link = ""
     for fid in body.ids:
         f = db.get(Finding, fid)
         if f is None:
@@ -784,30 +783,152 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
             failed.append({"id": fid, "error": chk["error"]}); continue
         if derr and directory.check_department(db, body.department, tgt.department):
             failed.append({"id": fid, "error": derr}); continue
+        ok.append((fid, tgt))
+    return {"fields": fields, "chk": chk, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen)}
+
+
+@app.post("/api/findings/bulk-overlay/preview")
+def api_bulk_preview(body: BulkOverlayIn, db: Session = Depends(get_db),
+                     user: User = Depends(require_write_role)):
+    """套用前預檢：照正式套用同一套規則試跑一次再整個退回（什麼都不寫入），回「原值 → 新值」。"""
+    plan = _bulk_plan(db, user, body)
+    items, expect, hosts = [], {}, set()
+    skipped, failed = plan["skipped"], plan["failed"]
+    will_change = unchanged = 0
+    try:
+        for fid, tgt in plan["ok"]:
+            before = batchedit.state(db, tgt)
+            expect[str(fid)] = batchedit.sig(before)
+            host, name = query.display_host(tgt), tgt.name or tgt.plugin_id
+            fields = batchedit.item_fields(plan["fields"], before, body.note_mode)
+            chg = []
+            if fields:
+                try:
+                    cases.set_overlay(db, tgt.id, fields, commit=False)
+                except ValueError as e:
+                    failed.append({"id": fid, "error": str(e)}); continue
+                after = batchedit.state(db, tgt)
+                chg = batchedit.changes_between(before, after)
+                differs = batchedit.sig(before) != batchedit.sig(after)
+            else:
+                differs = False
+            will_change += differs
+            unchanged += not differs
+            hosts.update(batchedit.host_names(host))
+            items.append({"id": fid, "host": host, "name": name, "changes": chg})
+    finally:
+        db.rollback()   # 預檢絕不寫入
+    summary: dict = {}
+    for it in items:
+        for c in it["changes"]:
+            key = (c["label"], c["old"], c["new"])
+            summary[key] = summary.get(key, 0) + 1
+    return {"requested": len(body.ids), "unique": plan["unique"], "hosts": len(hosts),
+            "will_change": will_change, "unchanged": unchanged,
+            "no_permission": len(skipped), "missing": sum(1 for x in failed if x["error"] in ("不存在", "不在最新一批資料裡")),
+            "skipped": skipped, "failed": failed, "items": items, "expect": expect,
+            "summary": [{"label": k[0], "old": k[1], "new": k[2], "count": n} for k, n in summary.items()]}
+
+
+@app.post("/api/findings/bulk-overlay")
+def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depends(get_db),
+                     user: User = Depends(require_write_role)):
+    """批次改多筆弱點的疊加欄（負責人／部門／備註／預計完成日／處理進度）：一次套同一個值（備註可附加）。
+    權限看最新一批的同身分那一列；逐筆一個交易（疊加層＋稽核＋復原用紀錄）；無權限只回 id、不回主機。
+    回 requested（送來幾筆）／unique（去重後的弱點數）／changed／unchanged／failed／batch_no（批次號）。"""
+    plan = _bulk_plan(db, user, body)
+    fields, chk, skipped, failed = plan["fields"], plan["chk"], plan["skipped"], plan["failed"]
+    uname = getattr(user, "username", None)
+    if body.expect is not None:
+        stale = [{"id": fid, "host": query.display_host(tgt)} for fid, tgt in plan["ok"]
+                 if body.expect.get(str(fid)) != batchedit.sig(batchedit.state(db, tgt))]
+        if stale:
+            raise HTTPException(status_code=409, detail="預檢之後有 %d 筆資料被改過（%s），這次一筆都沒有套用；請重新預檢再看一次" % (
+                len(stale), "、".join((x["host"] or "") for x in stale[:10]) + (" 等" if len(stale) > 10 else "")))
+    changed, unchanged = 0, 0
+    link = ""
+    rec = None   # 有東西真的改到才建批次號
+    hosts: set = set()
+    summary = "、".join(batchedit.FIELD_LABEL[k] for k in batchedit.FIELD_LABEL if k in fields)
+    if "note" in fields:
+        summary += "（備註%s）" % ("取代" if body.note_mode == "replace" else "接在後面")
+    for fid, tgt in plan["ok"]:
         try:
-            before = _overlay_sig(db, tgt)
-            r1 = cases.set_overlay(db, tgt.id, fields, commit=False)
+            host = query.display_host(tgt)
+            before = batchedit.state(db, tgt)
+            mine = batchedit.item_fields(fields, before, body.note_mode)
+            r1 = cases.set_overlay(db, tgt.id, mine, commit=False) if mine else None
             if chk and chk.get("person") is not None and not link:
-                link = directory.link_account(db, chk["person"], getattr(user, "username", None))
+                link = directory.link_account(db, chk["person"], uname)
             db.flush()
-            if _overlay_sig(db, tgt) == before:
+            after = batchedit.state(db, tgt)
+            if batchedit.sig(after) == batchedit.sig(before):
                 unchanged += 1
             else:
                 changed += 1
-            security.log_audit(db, username=getattr(user, "username", None), action="set_overlay",
-                               target=f"vuln:{r1['vuln_key']}", detail=str({k2: v for k2, v in r1.items() if (k2 in fields or k2.startswith("confirm_"))
+                if rec is None:
+                    rec = batchedit.new_batch(db, uname, "overlay", summary)
+                batchedit.add_item(db, rec, tgt, before, after)
+            hosts.update(batchedit.host_names(host))
+            if r1 is None:
+                db.commit()
+                continue
+            security.log_audit(db, username=uname, action="set_overlay",
+                               target=f"vuln:{r1['vuln_key']}", detail=str({k2: v for k2, v in r1.items() if (k2 in mine or k2.startswith("confirm_"))
                                                  and not (k2 == "progress" and r1.get("progress_changed") is False)}),
                                ip=_client_ip(request))
         except ValueError as e:
             db.rollback()   # 失敗的這筆什麼都不留（2026-10-19）
             failed.append({"id": fid, "error": str(e)})
     applied = changed + unchanged
-    security.log_audit(db, username=getattr(user, "username", None), action="bulk_overlay",
-                       target=f"count:{applied}", detail="fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d" % (
-                           list(fields.keys()), len(body.ids), len(seen), changed, unchanged, len(skipped), len(failed)),
+    security.log_audit(db, username=uname, action="bulk_overlay",
+                       target=f"count:{applied}", detail="fields=%s requested=%d unique=%d changed=%d unchanged=%d skipped=%d failed=%d batch=%s" % (
+                           list(fields.keys()), len(body.ids), plan["unique"], changed, unchanged, len(skipped), len(failed),
+                           rec.id if rec else "-"),
                        ip=_client_ip(request))
-    return {"requested": len(body.ids), "unique": len(seen), "changed": changed, "unchanged": unchanged,
-            "applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids), "owner_link": link}
+    return {"requested": len(body.ids), "unique": plan["unique"], "changed": changed, "unchanged": unchanged,
+            "applied": applied, "skipped": skipped, "failed": failed, "total": len(body.ids), "owner_link": link,
+            "hosts": len(hosts), "batch_no": rec.id if rec else None}
+
+
+# ── 批次修改紀錄與整批復原（W24）──
+def _see_all_batches(user, db) -> bool:
+    return _open_mode(db) or config.canon_role(getattr(user, "role", "")) == config.ROLE_SUPER
+
+
+def _own_batch(db: Session, user, batch_no: int) -> BatchEdit:
+    b = db.get(BatchEdit, batch_no)
+    if b is None:
+        raise HTTPException(status_code=404, detail="沒有這個批次號")
+    if not (_see_all_batches(user, db) or b.username == getattr(user, "username", None)):
+        raise HTTPException(status_code=403, detail="只能查看與復原自己做的批次修改")
+    return b
+
+
+@app.get("/api/batch-edits")
+def api_batch_edits(db: Session = Depends(get_db), user: User = Depends(require_view)):
+    everyone = _see_all_batches(user, db)
+    return {"scope": "全部" if everyone else "本人",
+            "items": batchedit.list_batches(db, getattr(user, "username", None), everyone)}
+
+
+@app.get("/api/batch-edits/{batch_no}")
+def api_batch_edit_detail(batch_no: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
+    return batchedit.detail(db, _own_batch(db, user, batch_no))
+
+
+@app.post("/api/batch-edits/{batch_no}/undo")
+def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(get_db),
+                        user: User = Depends(require_write_role)):
+    b = _own_batch(db, user, batch_no)
+    rows: dict = {}
+    latest = query.latest_batch(db)
+    if latest:
+        for f in db.execute(select(Finding).where(Finding.batch_id == latest.id)
+                            .order_by(Finding.id)).scalars().all():
+            rows.setdefault(cases.key_str(f), []).append(f)
+    return batchedit.undo(db, b, getattr(user, "username", None), rows,
+                          lambda f: _scope_ok(user, f, db), _client_ip(request))
 
 
 @app.post("/api/attachments/bulk")
@@ -819,8 +940,8 @@ async def api_bulk_attachment(request: Request, ids: str = "", name: str = "",
     id_list = [int(x) for x in ids.replace(" ", "").split(",") if x.strip().isdigit()]
     if not id_list:
         raise HTTPException(status_code=400, detail="未選取任何弱點")
-    if len(id_list) > 1000:
-        raise HTTPException(status_code=400, detail="一次最多 1000 筆")
+    if len(id_list) > batchedit.MAX_ITEMS:
+        raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(id_list)))
     clen = request.headers.get("content-length")
     if clen and clen.isdigit() and int(clen) > config.UPLOAD_MAX_BYTES:
         raise HTTPException(status_code=413, detail="檔案過大（上限 %d MB）" % (config.UPLOAD_MAX_BYTES // (1024 * 1024)))
@@ -828,6 +949,8 @@ async def api_bulk_attachment(request: Request, ids: str = "", name: str = "",
     if not data:
         raise HTTPException(status_code=400, detail="空檔案")
     applied, skipped, failed = 0, [], []
+    rec = None
+    uname = getattr(user, "username", None)
     for fid in id_list:
         f = db.get(Finding, fid)
         if f is None:
@@ -835,15 +958,22 @@ async def api_bulk_attachment(request: Request, ids: str = "", name: str = "",
         if not _scope_ok(user, f, db):
             skipped.append({"id": fid, "host": f.host, "error": "無權限"}); continue
         try:
-            attachments.save_for_finding(db, fid, data, name, kind, getattr(user, "username", None))
+            r = attachments.save_for_finding(db, fid, data, name, kind, uname)
             applied += 1
+            if rec is None:
+                rec = batchedit.new_batch(db, uname, "attach", "%s：%s" % (r["kind"], r["orig_name"]))
+            a = db.get(Attachment, r["id"])
+            batchedit.add_item(db, rec, f, None, {"attachment_id": a.id, "stored_name": a.stored_name,
+                                                  "uploaded_at": a.uploaded_at.isoformat(), "orig_name": a.orig_name})
+            db.commit()
         except ValueError as e:
             failed.append({"id": fid, "error": str(e)})
     security.log_audit(db, username=getattr(user, "username", None), action="attach_bulk",
                        target=f"count:{applied}", detail="%s %dB skipped=%d failed=%d" % (
                            (name or "")[:80], len(data), len(skipped), len(failed)),
                        ip=_client_ip(request))
-    return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(id_list)}
+    return {"applied": applied, "skipped": skipped, "failed": failed, "total": len(id_list),
+            "batch_no": rec.id if rec else None}
 
 
 # ── 申請佐證文件（展延／例外的 WBS、理由說明…）：掛弱點(vuln_key)、重匯不洗、對 Excel 唯讀 ──
@@ -1115,6 +1245,7 @@ def api_send_reminders_sample(owner: str | None = None, department: str | None =
 _ACTION_LABEL = {
     "set_overlay": "變更弱點（負責人／備註／預計完成／進度）",
     "bulk_overlay": "批次變更弱點",
+    "bulk_undo": "復原批次修改",
     "attach_add": "上傳佐證文件",
     "attach_bulk": "批次上傳佐證文件",
     "attach_del": "刪除佐證文件",
@@ -1150,7 +1281,8 @@ def _bulk_text(detail) -> str:
         return d
     lab = {"progress": "處理進度", "note": "追蹤備註", "target_date": "預計完成日", "owner": "負責人", "department": "部門"}
     fs = [lab.get(x.strip(" '\""), x.strip(" '\"")) for x in m.group(1).split(",") if x.strip()]
-    return "改了 %s；送出 %s 筆，變更 %s、沒變 %s、略過 %s、失敗 %s" % (
+    no = _re.search(r"batch=(\d+)", d)
+    return ("批次號 %s：" % no.group(1) if no else "") + "改了 %s；送出 %s 筆，變更 %s、沒變 %s、略過 %s、失敗 %s" % (
         "、".join(fs) or "（無）", nums.get("requested", "?"), nums.get("changed", "?"), nums.get("unchanged", "?"),
         nums.get("skipped", "0"), nums.get("failed", "0"))
 
@@ -1199,6 +1331,8 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         det = audit_text(a.detail) if vuln else a.detail
         if a.action == "bulk_overlay":
             det, tgt = _bulk_text(a.detail), ""
+        elif a.action == "bulk_undo":
+            tgt = ""
         out.append({"at": a.at.isoformat(timespec="seconds") if a.at else None,
                     "username": a.username, "action": a.action,
                     "action_label": _ACTION_LABEL.get(a.action, a.action),

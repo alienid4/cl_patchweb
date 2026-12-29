@@ -829,8 +829,10 @@
         rows.sort(function (a, b) {
           var x = a.cells[ci].textContent.trim(), y = b.cells[ci].textContent.trim();
           var nx = parseFloat(x.replace(/[^\d.-]/g, '')), ny = parseFloat(y.replace(/[^\d.-]/g, ''));
-          var both = !isNaN(nx) && !isNaN(ny) && x !== '' && y !== '';
-          var r = both ? (nx - ny) : (x > y ? 1 : x < y ? -1 : 0);
+          // 日期時間、IP 不能當單一數字比（parseFloat 只吃到年份／前兩段）
+          var seg = /^\d{4}-\d\d-\d\d|^\d{1,3}(\.\d{1,3}){3}/;
+          var both = !isNaN(nx) && !isNaN(ny) && x !== '' && y !== '' && !seg.test(x) && !seg.test(y);
+          var r = both ? (nx - ny) : (seg.test(x) && seg.test(y)) ? x.localeCompare(y, undefined, { numeric: true }) : (x > y ? 1 : x < y ? -1 : 0);
           return asc ? r : -r;
         });
         clearInd();
@@ -923,7 +925,7 @@
     // 存檔／批次套用後的刷新：保留搜尋字、到期篩選、檢視方式、統計下鑽、捲動位置（2026-10-12 使用者：容易跳出）
     var self = function () {
       var mb = document.getElementById('modal-body');
-      openFindings(title, params, { q: qInput.value, dueOn: Object.assign({}, dueOn), mode: mode, statKey: statKey,
+      openFindings(title, params, { q: qInput.value, pq: pInput.value, dueOn: Object.assign({}, dueOn), mode: mode, statKey: statKey,
         scroll: mb ? mb.scrollTop : 0 });
     };
     function nPluginOf(rs) { var s = {}; rs.forEach(function (r) { s[(r.plugin_id || '') + '|' + (r.name || '')] = 1; }); return Object.keys(s).length; }
@@ -1017,53 +1019,70 @@
     // 搜尋：可一次貼一整欄 IP（從 Excel 複製，換行／空白／逗號分隔都行）
     //   IP → 跟主機欄「完全相同」才算（避免 .2 誤中 .22）；其他字 → 主機／負責人／弱點／Plugin／部門／處理進度／追蹤備註／預計完成日 包含即中
     // 用 textarea 不用 input：單行 input 貼上時會把換行直接吃掉，Excel 一欄 IP 會黏成一串
-    var qInput = U.el('textarea', { rows: '1', placeholder: '搜尋：可直接貼上 Excel 一整欄 IP（多筆）；或輸入負責人、弱點、Plugin、部門、處理進度（如 處理中）、追蹤備註',
+    var qInput = U.el('textarea', { rows: '1', placeholder: '搜尋：可直接貼上 Excel 一整欄 IP（多筆，可寫區間如 10.1.1.111-116）；或輸入負責人、弱點、Plugin、部門、處理進度（如 處理中）、追蹤備註',
       style: 'flex:1;min-width:280px;padding:7px 10px;border:1px solid #cfd8d3;border-radius:6px;font-size:15px;resize:vertical;max-height:120px;line-height:1.4;font-family:inherit' });
     function fitQ() { qInput.style.height = 'auto'; qInput.style.height = Math.min(qInput.scrollHeight + 2, 120) + 'px'; }
     var qClear = U.el('button', { class: 'btn btn-secondary btn-sm', text: '清除' });
+    var pInput = U.el('input', { type: 'text', placeholder: '弱點編號（可多個）', title: '跟左邊的 IP／關鍵字要同時符合，只留這些弱點編號',
+      style: 'width:190px;padding:7px 10px;border:1px solid #cfd8d3;border-radius:6px;font-size:15px;font-family:inherit' });
     var qInfo = U.el('div', { style: 'font-size:14px;margin-top:4px;color:#6b7a73' });
-    stickyTop.appendChild(U.el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, [qInput, qClear]));
+    stickyTop.appendChild(U.el('div', { style: 'display:flex;gap:8px;align-items:center;margin-top:10px' }, [qInput, pInput, qClear]));
     stickyTop.appendChild(qInfo);
     var batchHost = U.el('div', { style: 'margin-top:8px' }); stickyTop.appendChild(batchHost);
     var listBox = U.el('div'); box.appendChild(listBox);
 
-    var IP_RE = /^\d{1,3}(\.\d{1,3}){3}$/;
-    function hostIps(h) { return String(h || '').match(/\d{1,3}(?:\.\d{1,3}){3}/g) || []; }
     var dueHid = 0;   // 被到期篩選藏掉的筆數（V3.001 U19）
+    function hayOf(r) {
+      return [r.host, r.owner, r.name, r.plugin_id, r.department, r.progress, cellVal(r, 'progress'), r.progress_state, r.track_note, r.target_date, r.stage]
+        .map(function (v) { return String(v == null ? '' : v).toLowerCase(); }).join('\n');
+    }
+    function searchNow() {   // 目前搜尋框＋弱點編號 → 一列的比對函式
+      var q = IpSearch.parse(qInput.value), plugins = IpSearch.parsePlugins(pInput.value);
+      return { q: q, plugins: plugins, hit: function (r) { return IpSearch.match(r, q, plugins, q.words.length ? hayOf(r) : ''); } };
+    }
     function applyFilter() {
-      var toks = qInput.value.split(/[\s,;，；、]+/).map(function (t) { return t.trim(); }).filter(Boolean);
-      var uniq = {}; toks = toks.filter(function (t) { var k = t.toLowerCase(); if (uniq[k]) return false; uniq[k] = 1; return true; });
+      var s = searchNow(), q = s.q;
       var base = allRows.filter(passDue);
-      if (!toks.length) { rows = base; dueHid = allRows.length - base.length; qInfo.textContent = ''; return; }
-      var ips = toks.filter(function (t) { return IP_RE.test(t); });
-      var words = toks.filter(function (t) { return !IP_RE.test(t); }).map(function (t) { return t.toLowerCase(); });
-      var ipSet = {}; ips.forEach(function (ip) { ipSet[ip] = 1; });
-      var hitTok = {};
-      function hitRow(r, mark) {
-        var ok = false;
-        hostIps(r.host).forEach(function (ip) { if (ipSet[ip]) { ok = true; if (mark) hitTok[ip] = 1; } });
-        if (words.length) {
-          var hay = [r.host, r.owner, r.name, r.plugin_id, r.department, r.progress, cellVal(r, 'progress'), r.progress_state, r.track_note, r.target_date, r.stage].map(function (v) { return String(v == null ? '' : v).toLowerCase(); }).join('\n');
-          words.forEach(function (w) { if (hay.indexOf(w) >= 0) { ok = true; if (mark) hitTok[w] = 1; } });
-        }
-        return ok;
-      }
-      rows = base.filter(function (r) { return hitRow(r, true); });
-      dueHid = allRows.filter(function (r) { return hitRow(r, false); }).length - rows.length;
-      // 查無的要講出來：「沒找到」跟「沒查」看起來一樣是 0，必須分得出來
-      var miss = ips.filter(function (ip) { return !hitTok[ip]; }).concat(words.filter(function (w) { return !hitTok[w]; }));
       qInfo.innerHTML = '';
-      qInfo.appendChild(U.el('span', { text: '查了 ' + toks.length + ' 個條件，符合 ' + rows.length + ' 筆。' }));
+      if (!q.count && !s.plugins.length) { rows = base; dueHid = allRows.length - base.length; return; }
+      rows = base.filter(function (r) { return s.hit(r).ok; });
+      // 命中／查無看整個視窗（含被到期篩選藏起來的）：藏起來另外講，不能算成查無
+      var hitIp = {}, hitWord = {}, total = 0;
+      allRows.forEach(function (r) {
+        var m = s.hit(r);
+        if (!m.ok) return;
+        total++;
+        m.ips.forEach(function (ip) { hitIp[ip] = 1; });
+        m.words.forEach(function (w) { hitWord[w] = 1; });
+      });
+      dueHid = total - rows.length;
+      qInfo.appendChild(U.el('span', { text: '查了 ' + q.count + ' 個條件' + (s.plugins.length ? ('、弱點編號 ' + s.plugins.length + ' 個') : '') + '，符合 ' + rows.length + ' 筆。' }));
+      var missIp = q.ips.filter(function (ip) { return !hitIp[ip]; });
+      if (q.ips.length) {
+        qInfo.appendChild(U.el('span', { style: 'margin-left:8px;font-weight:600',
+          text: 'IP 展開後 ' + q.ips.length + ' 台、命中 ' + (q.ips.length - missIp.length) + ' 台、查無 ' + missIp.length + ' 台。' }));
+      }
+      // 查無的要講出來：「沒找到」跟「沒查」看起來一樣是 0，必須分得出來
+      var miss = missIp.concat(q.words.filter(function (w) { return !hitWord[w]; }));
       if (miss.length) {
         qInfo.appendChild(U.el('span', { style: 'color:#c0392b;margin-left:8px',
-          text: '查無 ' + miss.length + ' 個：' + miss.slice(0, 30).join('、') + (miss.length > 30 ? ' …' : '') +
-            '（這個視窗只含目前的篩選範圍，例如未結案、所選部門）' }));
+          text: '查無：' + miss.slice(0, 30).join('、') + (miss.length > 30 ? (' …等 ' + miss.length + ' 個') : '') +
+            '（這個視窗只含目前的篩選範圍，例如未結案、所選部門' + (s.plugins.length ? '、指定的弱點編號' : '') + '）' }));
       }
+      if (q.errors.length) {
+        qInfo.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:600', text: '這些寫法有錯、沒有拿去查：' + q.errors.join('、') }));
+      }
+    }
+    // 符合搜尋、但被到期篩選藏起來又沒勾到的（批次套用前要提醒）
+    function dueHiddenRows() {
+      var s = searchNow();
+      return allRows.filter(function (r) { return !passDue(r) && !selected[r.id] && s.hit(r).ok; });
     }
     var _qTimer = null;
     qInput.addEventListener('input', function () { fitQ(); clearTimeout(_qTimer); _qTimer = setTimeout(function () { applyFilter(); draw(); }, 200); });
     qInput.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) e.preventDefault(); });   // Enter 不換行（貼上的換行照收）
-    qClear.addEventListener('click', function () { qInput.value = ''; fitQ(); applyFilter(); draw(); qInput.focus(); });
+    pInput.addEventListener('input', function () { clearTimeout(_qTimer); _qTimer = setTimeout(function () { applyFilter(); draw(); }, 200); });
+    qClear.addEventListener('click', function () { qInput.value = ''; pInput.value = ''; fitQ(); applyFilter(); draw(); qInput.focus(); });
     var mode = 'byowner';
     function setMode(m, btn) { mode = m; [bO, bP, bH].forEach(function (b) { b.classList.remove('active'); }); btn.classList.add('active'); draw(); }
     bO.addEventListener('click', function () { setMode('byowner', bO); });
@@ -1106,7 +1125,7 @@
     }
     // 有搜尋（合計 300 筆內）或只剩一組時自動展開，搜到的那幾筆直接看得到（2026-10-06 使用者：搜尋後下方沒出現）
     function autoExpand() {
-      var searching = !!String(qInput.value || '').trim();
+      var searching = !!String((qInput.value || '') + (pInput.value || '')).trim();
       var nGroups = 0, seen = {};
       shown.forEach(function (r) { var g = mode === 'byplugin' ? ((r.plugin_id || '') + '|' + (r.name || '')) : (((r.owner || '').trim()) || '— 未指派'); if (!seen[g]) { seen[g] = 1; nGroups++; } });
       return (searching && shown.length <= 300) || nGroups === 1;
@@ -1136,15 +1155,24 @@
       function onDone() { self(); }
       var bStatus = U.el('button', { class: 'btn btn-primary btn-sm', text: '批次改狀態' });
       var bAttach = U.el('button', { class: 'btn btn-secondary btn-sm', text: '批次上傳佐證' });
-      bStatus.addEventListener('click', function () { var ids = selIds(); if (!ids.length) { UI.toast('請先勾選項目', 'error'); return; } openBatchStatus(ids, onDone); });
-      bAttach.addEventListener('click', function () { var ids = selIds(); if (!ids.length) { UI.toast('請先勾選項目', 'error'); return; } openBatchAttach(ids, onDone); });
+      function start(open) {
+        var ids = selIds();
+        if (!ids.length) { UI.toast('請先勾選項目', 'error'); return; }
+        if (ids.length > BATCH_MAX) { UI.toast('一次最多 ' + BATCH_MAX + ' 筆，你選了 ' + ids.length + ' 筆；請分批處理', 'error'); return; }
+        var pick = {}; ids.forEach(function (id) { pick[id] = 1; });
+        open(ids, onDone, { hosts: IpSearch.hostCount(allRows.filter(function (r) { return pick[r.id]; })), hidden: dueHiddenRows().length });
+      }
+      bStatus.addEventListener('click', function () { start(openBatchStatus); });
+      bAttach.addEventListener('click', function () { start(openBatchAttach); });
+      var bHist = U.el('button', { class: 'btn btn-secondary btn-sm', text: '批次修改紀錄' });
+      bHist.addEventListener('click', function () { openBatchEdits(onDone); });
       var bSelAll = U.el('button', { class: 'btn btn-secondary btn-sm', text: '全選全部（' + shown.length + ' 筆）',
         title: '選目前畫面上全部負責人的 ' + shown.length + ' 筆。只要選某一個人的：展開他，勾明細表頭的「選」' });
       var bSelNone = U.el('button', { class: 'btn btn-secondary btn-sm', text: '全不選' });
       bSelAll.addEventListener('click', function () { shown.forEach(function (r) { selected[r.id] = true; }); draw(); });
       bSelNone.addEventListener('click', function () { selected = {}; draw(); });
       return U.el('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:nowrap;overflow-x:auto;padding:6px 12px;background:#f0f6f3;border:1px solid #cfe3d8;border-radius:8px', title: '三種檢視都能勾（勾「弱點」或「負責人」＝選到其底下全部）→ 一次改狀態或掛同一份佐證' }, [
-        bSelAll, bSelNone, cntEl, bStatus, bAttach,
+        bSelAll, bSelNone, cntEl, bStatus, bAttach, bHist,
         U.el('span', { class: 'empty-hint', style: 'margin:0;white-space:nowrap', text: '勾負責人／弱點＝選其底下全部' }),
       ]);
     }
@@ -1462,6 +1490,7 @@
     if (keep) {   // 刷新：還原剛才的畫面
       dueOn = keep.dueOn || {}; paintDue();
       if (keep.q) { qInput.value = keep.q; fitQ(); }
+      if (keep.pq) pInput.value = keep.pq;
       if (keep.statKey && STAT_DEFS[keep.statKey]) statKey = keep.statKey;
       if (keep.mode) { mode = keep.mode; [bO, bP, bH].forEach(function (b) { b.classList.remove('active'); });
         ({ byowner: bO, byplugin: bP, byhost: bH }[mode] || bO).classList.add('active'); }
@@ -1504,11 +1533,65 @@
     };
   }
 
-  // 批次改狀態：對已勾選 N 筆套同一組疊加欄（負責人／部門／進度／預計完成日／備註）。詳細預覽後才套。
-  async function openBatchStatus(ids, onDone) {
+  var BATCH_MAX = 1000;   // 跟後端 batchedit.MAX_ITEMS 一致
+
+  // 批次視窗最上面的「選了幾筆幾台」；有被到期篩選藏起來的，要勾「我知道」才能做
+  function selectionNotice(box, ids, info) {
+    info = info || { hosts: 0, hidden: 0 };
+    box.appendChild(U.el('p', { style: 'font-weight:700;margin:0 0 6px', text: '已選 ' + ids.length + ' 筆／' + info.hosts + ' 台' +
+      (info.hidden ? ('；另有 ' + info.hidden + ' 筆符合搜尋但被到期篩選隱藏') : '') }));
+    if (!info.hidden) return function () { return true; };
+    var ack = U.el('input', { type: 'checkbox' });
+    box.appendChild(U.el('label', { style: 'display:flex;gap:8px;align-items:center;background:#fff4e5;border:1px solid #f0a33a;color:#8a4b00;border-radius:6px;padding:6px 10px;margin:0 0 8px' },
+      [ack, U.el('span', { text: '我知道那 ' + info.hidden + ' 筆這次不會改到' })]));
+    return function () {
+      if (ack.checked) return true;
+      UI.toast('有 ' + info.hidden + ' 筆被到期篩選隱藏，請先勾「我知道」（或回清單取消到期篩選再重選）', 'error');
+      return false;
+    };
+  }
+
+  function plainTable(heads, rows) {
+    var table = U.el('table', { class: 'tracking-table' });
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, heads.map(function (h) { return U.el('th', { text: h }); }))]));
+    var tb = U.el('tbody');
+    rows.forEach(function (cells) {
+      tb.appendChild(U.el('tr', { class: 'wx-pgu' }, cells.map(function (c) {
+        return (c && c.nodeType) ? U.el('td', {}, [c]) : U.el('td', { text: c == null ? '' : String(c), style: 'white-space:pre-wrap;text-align:left' });
+      })));
+    });
+    table.appendChild(tb); makeSortable(table);
+    return U.el('div', {}, [U.el('div', { class: 'table-scroll' }, [table]), pager(table)]);
+  }
+
+  function changeText(changes) {
+    return changes.length ? changes.map(function (c) { return c.label + '：' + c.old + ' → ' + c.new; }).join('\n') : '（沒有變化）';
+  }
+
+  // 預檢結果：原值 → 新值摘要、沒權限／找不到幾筆、逐筆明細
+  function renderPreview(host, p) {
+    host.innerHTML = '';
+    host.appendChild(U.el('div', { style: 'font-weight:700;color:#1a7f4b;margin:10px 0 4px', text: '預檢結果（還沒有改任何資料）：' + p.unique + ' 筆弱點／' + p.hosts + ' 台' }));
+    host.appendChild(U.el('div', { text: '會改 ' + p.will_change + ' 筆、沒有變化 ' + p.unchanged + ' 筆、沒權限 ' + p.no_permission + ' 筆、不存在 ' + p.missing + ' 筆、欄位不合格 ' + (p.failed.length - p.missing) + ' 筆。' }));
+    var errs = {};
+    p.failed.forEach(function (f) { errs[f.error] = (errs[f.error] || 0) + 1; });
+    Object.keys(errs).forEach(function (e) { host.appendChild(U.el('div', { style: 'color:#c0392b', text: e + '（' + errs[e] + ' 筆，不會改）' })); });
+    if (p.summary.length) {
+      host.appendChild(U.el('div', { style: 'font-weight:600;margin:8px 0 2px', text: '改什麼' }));
+      host.appendChild(plainTable(['欄位', '原值', '新值', '筆數'], p.summary.map(function (s) { return [s.label, s.old, s.new, s.count]; })));
+    }
+    if (p.items.length) {
+      host.appendChild(U.el('div', { style: 'font-weight:600;margin:8px 0 2px', text: '逐筆明細' }));
+      host.appendChild(plainTable(['項次', '主機', '弱點', '原值 → 新值'], p.items.map(function (it, i) { return [i + 1, it.host, it.name, changeText(it.changes)]; })));
+    }
+  }
+
+  // 批次改狀態：對已勾選 N 筆套同一組疊加欄（負責人／部門／進度／預計完成日／備註）。先預檢、看過才套。
+  async function openBatchStatus(ids, onDone, info) {
     await ensureLists();
     var box = U.el('div');
-    box.appendChild(U.el('p', { class: 'empty-hint', text: '只勾「要改」的欄位才會套用；其餘保持不動。已選 ' + ids.length + ' 筆。' }));
+    var acked = selectionNotice(box, ids, info);
+    box.appendChild(U.el('p', { class: 'empty-hint', text: '只勾「要改」的欄位才會套用；其餘保持不動。' }));
     var FS = 'padding:6px 10px;border:1px solid #cdd5dd;border-radius:6px;font-size:14px;width:100%';
     function rowField(labelText, inputEl, keepStyle) {
       var use = U.el('input', { type: 'checkbox' });
@@ -1532,7 +1615,11 @@
     function updBConf() { bConf.show(fProg.use.checked && progSel.value === CONF_PROG); }
     progSel.addEventListener('change', updBConf); fProg.use.addEventListener('change', updBConf);
     var fTarget = rowField('預計完成日', U.el('input', { type: 'date' }));
-    var fNote = rowField('追蹤備註', U.el('input', { placeholder: '管理追蹤備註' }));
+    var noteInput = U.el('input', { placeholder: '管理追蹤備註', style: FS });
+    var noteMode = U.el('select', { style: FS + ';width:auto' }, [
+      U.el('option', { value: 'append', text: '接在舊備註後面（加日期）' }), U.el('option', { value: 'replace', text: '取代舊備註' })]);
+    var fNote = rowField('追蹤備註', U.el('div', { style: 'display:flex;gap:6px' }, [noteInput, noteMode]), true);
+    fNote.el = noteInput;
     box.appendChild(_datalist('webext-owners', _ownerList));
     box.appendChild(_datalist('webext-depts', _deptList));
     var preview = U.el('div', { class: 'empty-hint', style: 'margin-top:8px' });
@@ -1557,10 +1644,19 @@
         }
       }
       if (fTarget.use.checked) { body.set_target = true; body.target_date = fTarget.el.value; changes.push('預計完成日 → ' + (body.target_date || '（清除）')); }
-      if (fNote.use.checked) { body.set_note = true; body.note = fNote.el.value; changes.push('追蹤備註 → ' + (body.note || '（清除）')); }
+      // 接在後面但沒打字＝不改；要清除備註得選「取代」
+      if (fNote.use.checked && (noteMode.value === 'replace' || noteInput.value.trim())) {
+        body.set_note = true; body.note = noteInput.value; body.note_mode = noteMode.value;
+        changes.push(noteMode.value === 'replace' ? ('追蹤備註取代為 → ' + (body.note.trim() || '（清除）')) : ('追蹤備註後面加上 → ' + body.note.trim()));
+      }
       return { body: body, changes: changes };
     }
+    var checked = null;   // 預檢回傳；欄位一改就作廢
+    var result = U.el('div'); box.appendChild(result);
+    var apply = U.el('button', { class: 'btn btn-primary', text: '預檢（先看會改什麼）' });
+    function reset() { checked = null; result.innerHTML = ''; apply.disabled = false; apply.textContent = '預檢（先看會改什麼）'; }
     function refresh() {
+      reset();
       var c = collect();
       preview.innerHTML = '';
       if (!c.changes.length) { preview.textContent = '尚未勾選要改的欄位。'; return; }
@@ -1569,31 +1665,102 @@
       preview.appendChild(U.el('div', { class: 'empty-hint', style: 'margin-top:4px', text: '（無權限的筆數會自動略過並列出）' }));
     }
     [fOwner, fDept, fProg, fTarget, fNote].forEach(function (f) { f.use.addEventListener('change', refresh); f.el.addEventListener('input', refresh); f.el.addEventListener('change', refresh); });
+    noteMode.addEventListener('change', refresh);
     [bConf.by, bConf.date, bConf.basis].forEach(function (el) { el.addEventListener('input', refresh); el.addEventListener('change', refresh); });
     refresh();
 
-    var apply = U.el('button', { class: 'btn btn-primary', text: '確認套用' });
+    async function post(url, body) {
+      var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      var j = await r.json();
+      return { ok: r.ok, status: r.status, data: j };
+    }
     apply.addEventListener('click', async function () {
       var c = collect();
       if (!c.changes.length) { UI.toast('請至少勾一個要改的欄位', 'error'); return; }
       if (fOwner.use.checked && !bOwnerP.valid()) { UI.toast('負責人須從名錄選擇：請打字搜尋後點選一筆', 'error'); return; }
       if (c.body.progress === CONF_PROG && bConf.missing().length) { UI.toast('資安已確認結案要附證據，缺：' + bConf.missing().join('、'), 'error'); return; }
-      if (!window.confirm('對 ' + ids.length + ' 筆套用：\n' + c.changes.join('\n') + '\n\n確定？')) return;
-      apply.disabled = true; apply.textContent = '套用中…';
+      if (!acked()) return;
+      apply.disabled = true;
       try {
-        var r = await fetch('/api/findings/bulk-overlay', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c.body) });
-        var j = await r.json();
-        if (!r.ok) { UI.toast(j.detail || '失敗', 'error'); apply.disabled = false; apply.textContent = '確認套用'; return; }
-        UI.toast('送出 ' + j.requested + ' 筆（弱點 ' + j.unique + '）：有變更 ' + j.changed + '、沒變 ' + j.unchanged + (j.skipped.length ? ('、略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('、失敗 ' + j.failed.length + '：' + (j.failed[0].error || '')) : ''), j.failed.length ? 'error' : 'success');
+        if (!checked) {
+          apply.textContent = '預檢中…';
+          var pv = await post('/api/findings/bulk-overlay/preview', c.body);
+          if (!pv.ok) { UI.toast(pv.data.detail || '預檢失敗', 'error'); reset(); return; }
+          checked = pv.data;
+          renderPreview(result, checked);
+          apply.textContent = '確定套用（改 ' + checked.will_change + ' 筆）';
+          apply.disabled = !checked.will_change;
+          result.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (!window.confirm('套用後會改 ' + checked.will_change + ' 筆：\n' + c.changes.join('\n') + '\n\n確定？')) { apply.disabled = false; return; }
+        apply.textContent = '套用中…';
+        var res = await post('/api/findings/bulk-overlay', Object.assign({ expect: checked.expect }, c.body));
+        var j = res.data;
+        if (!res.ok) { UI.toast(j.detail || '失敗', 'error'); reset(); return; }
+        UI.toast((j.batch_no ? ('批次號 ' + j.batch_no + '（改錯可到「批次修改紀錄」整批復原）。') : '') +
+          '送出 ' + j.requested + ' 筆（弱點 ' + j.unique + '）：有變更 ' + j.changed + '、沒變 ' + j.unchanged + (j.skipped.length ? ('、略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('、失敗 ' + j.failed.length + '：' + (j.failed[0].error || '')) : ''), j.failed.length ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
-      } catch (e) { UI.toast('套用時發生錯誤', 'error'); apply.disabled = false; apply.textContent = '確認套用'; }
+      } catch (e) { UI.toast('套用時發生錯誤', 'error'); reset(); }
     });
-    UI.openModal('批次改狀態', box, { footer: apply, stack: true, sticky: true });
+    UI.openModal('批次改狀態', box, { footer: apply, stack: true, sticky: true, wide: true });
+  }
+
+  // 批次修改紀錄：可排序、點批次號看逐筆、可整批復原（自己的；Super Admin 看得到全部）
+  async function openBatchEdits(onDone) {
+    var data;
+    try { data = await jget('/api/batch-edits'); }
+    catch (e) { UI.toast('讀取批次修改紀錄失敗', 'error'); return; }
+    var box = U.el('div');
+    box.appendChild(U.el('p', { class: 'empty-hint', text: '範圍：' + data.scope + '　·　共 ' + data.items.length + ' 次。點批次號看改了哪幾筆、或整批復原。' }));
+    if (!data.items.length) box.appendChild(U.el('p', { class: 'empty-hint', text: '還沒有批次修改。' }));
+    else box.appendChild(plainTable(['批次號', '時間', '誰', '類型', '改了什麼', '筆數', '台數', '狀態'], data.items.map(function (b) {
+      var no = U.el('button', { class: 'btn btn-secondary btn-sm', text: String(b.no) });
+      no.addEventListener('click', function () { openBatchEdit(b.no, onDone); });
+      return [no, fmtMin(b.at), b.username || '', b.kind, b.summary || '', b.count, b.hosts, b.status];
+    })));
+    UI.openModal('批次修改紀錄', box, { stack: true, sticky: true, wide: true });
+  }
+
+  async function openBatchEdit(no, onDone) {
+    var d;
+    try { d = await jget('/api/batch-edits/' + no); }
+    catch (e) { UI.toast('讀取失敗', 'error'); return; }
+    var box = U.el('div');
+    box.appendChild(U.el('p', { class: 'empty-hint', text: fmtMin(d.at) + '　' + (d.username || '') + '　' + d.kind + '：' + (d.summary || '') + '　共 ' + d.count + ' 筆／' + d.hosts + ' 台　' + d.status +
+      (d.reverted_at ? ('（' + fmtMin(d.reverted_at) + ' ' + (d.reverted_by || '') + ' 復原）') : '') }));
+    box.appendChild(plainTable(['項次', '主機', '弱點', '原值 → 新值', '結果'], d.items.map(function (it) {
+      return [it.seq, it.host, it.name, changeText(it.changes), it.status];
+    })));
+    var opts = { stack: true, sticky: true, wide: true };
+    if (canWrite() && d.reverted < d.count) {
+      var btn = U.el('button', { class: 'btn btn-primary', text: '整批復原' });
+      btn.addEventListener('click', async function () {
+        if (!window.confirm('把第 ' + no + ' 號改過的 ' + (d.count - d.reverted) + ' 筆改回原值？\n之後又被改過的不會覆蓋，會列出來。')) return;
+        btn.disabled = true; btn.textContent = '復原中…';
+        try {
+          var r = await fetch('/api/batch-edits/' + no + '/undo', { method: 'POST' });
+          var j = await r.json();
+          if (!r.ok) { UI.toast(j.detail || '復原失敗', 'error'); btn.disabled = false; btn.textContent = '整批復原'; return; }
+          UI.toast('第 ' + no + ' 號：復原 ' + j.reverted + ' 筆、沒復原 ' + j.kept.length + ' 筆', j.kept.length ? 'error' : 'success');
+          UI.closeModal(); UI.closeModal();   // 這一層＋紀錄清單
+          if (onDone) onDone();
+          if (j.kept.length) {
+            var left = U.el('div', {}, [U.el('p', { text: '下面這幾筆沒有復原，請人工確認：' }),
+              plainTable(['項次', '主機', '弱點', '原因'], j.kept.map(function (k, i) { return [i + 1, k.host, k.name, k.reason]; }))]);
+            UI.openModal('沒復原的項目（第 ' + no + ' 號）', left, { stack: true, sticky: true, wide: true });
+          }
+        } catch (e) { UI.toast('復原時發生錯誤', 'error'); btn.disabled = false; btn.textContent = '整批復原'; }
+      });
+      opts.footer = btn;
+    }
+    UI.openModal('批次修改第 ' + no + ' 號', box, opts);
   }
 
   // 批次上傳佐證：一份檔案掛已勾選的 N 筆（實體檔去重只存一份）。
-  function openBatchAttach(ids, onDone) {
+  function openBatchAttach(ids, onDone, info) {
     var box = U.el('div');
+    var acked = selectionNotice(box, ids, info);
     box.appendChild(U.el('p', { class: 'empty-hint', text: '選一個檔案，掛到已勾選的 ' + ids.length + ' 筆弱點（只上傳一次、系統建 ' + ids.length + ' 筆關聯、硬碟只存一份）。' }));
     var kindSel = U.el('select', { style: 'padding:6px 10px;border:1px solid #cdd5dd;border-radius:6px;font-size:14px' });
     ATTACH_KINDS.forEach(function (k) { kindSel.appendChild(U.el('option', { value: k, text: k })); });
@@ -1604,6 +1771,7 @@
     apply.addEventListener('click', async function () {
       var f = fileInp.files && fileInp.files[0];
       if (!f) { UI.toast('請先選檔案', 'error'); return; }
+      if (!acked()) return;
       if (!window.confirm('把「' + f.name + '」掛到已勾選的 ' + ids.length + ' 筆？')) return;
       apply.disabled = true; apply.textContent = '上傳中…';
       try {
@@ -1612,7 +1780,7 @@
         var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: buf });
         var j = await r.json();
         if (!r.ok) { UI.toast(j.detail || '上傳失敗', 'error'); apply.disabled = false; apply.textContent = '上傳並掛到 ' + ids.length + ' 筆'; return; }
-        UI.toast('已掛到 ' + j.applied + ' 筆' + (j.skipped.length ? ('，略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('，失敗 ' + j.failed.length) : ''), j.failed.length ? 'error' : 'success');
+        UI.toast((j.batch_no ? ('批次號 ' + j.batch_no + '。') : '') + '已掛到 ' + j.applied + ' 筆' + (j.skipped.length ? ('，略過 ' + j.skipped.length + '（無權限）') : '') + (j.failed.length ? ('，失敗 ' + j.failed.length) : ''), j.failed.length ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
       } catch (e) { UI.toast('上傳時發生錯誤', 'error'); apply.disabled = false; apply.textContent = '上傳並掛到 ' + ids.length + ' 筆'; }
     });
@@ -4136,6 +4304,7 @@
     // ② 我的（登入者；免登入時也顯示我的紀錄）
     var cMine = card('我的');
     item(cMine, '我的操作紀錄', '查我何時申請／上傳／變更了什麼', openMyActivity);
+    if (canWrite()) item(cMine, '批次修改紀錄', '查批次改過什麼、改錯整批復原', function () { openBatchEdits(null); });
     if (me.authenticated && me.role === 'dept_admin') {
       var wcb = U.el('input', { type: 'checkbox' }); wcb.checked = !!me.weekly_report;
       wcb.addEventListener('change', async function () {
