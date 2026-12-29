@@ -135,6 +135,60 @@ def test_frontend_resend_warning_only_when_mail_went_out(resp, shown):
     assert out == {"box": want, "toast": want}          # box＝常駐在結果區
 
 
+# ── P17-6：寄信端點遇 503，提示要常駐在畫面上（浮動框 2.6 秒就消失，使用者會重按）──
+MAIL_BUSY = "系統忙碌：信件可能已經寄出，請先到寄送紀錄確認，不要直接重寄"
+_FAKE_UI = r"""
+function node(tag, attrs, kids) {
+  var n = { tag: tag, text: (attrs || {}).text || '', value: (attrs || {}).value || '', kids: [], on: {},
+    appendChild: function (c) { n.kids.push(c); }, addEventListener: function (e, f) { n.on[e] = f; } };
+  Object.defineProperty(n, 'textContent', { get: function () { return n.text; }, set: function (v) { n.text = v; } });
+  Object.defineProperty(n, 'innerHTML', { set: function () { n.kids = []; n.text = ''; } });
+  if (tag === 'select') n.value = 'D1';
+  (kids || []).forEach(n.appendChild);
+  return n;
+}
+function all(n) { return n.text + n.kids.map(all).join(''); }
+var U = { el: node }, toasts = [], modal = null, closed = false;
+var UI = { toast: function (m) { toasts.push(m); }, openModal: function (t, body, o) { modal = { body: body, go: o.footer }; }, closeModal: function () { closed = true; } };
+function confirm() { return true; }
+function fetch() { return Promise.resolve({ ok: false, status: 503, json: function () { return Promise.resolve({ detail: DETAIL }); } }); }
+"""
+
+
+def _cut(src, start, end):
+    return src[src.index(start):src.index(end, src.index(start))]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="沒有 node，前端函式測不了")
+@pytest.mark.parametrize("what", ["run-now", "test", "test-run", "send-reminders"])
+def test_frontend_mail_busy_message_stays_on_screen(what):
+    src = (APP / "frontend" / "js" / "webext.js").read_text(encoding="utf-8")
+    helpers = _cut(src, "  function warnRecordPending(", "  async function jget(")
+    if what == "send-reminders":
+        js = ("var blocked=false,checks={a:{checked:true}},data={},result=node('div'),box=node('div');"
+              "function qd(){return ''}\n" + helpers +
+              _cut(src, "    var sending = false;\n    var sendBtn", "    UI.openModal('一鍵發送（催辦信）'") +
+              "(async function(){await sendBtn.on.click();"
+              "process.stdout.write(JSON.stringify({shown:all(result),btn:sendBtn.textContent,disabled:sendBtn.disabled}))})()")
+    else:
+        press = {"run-now": "await bNow.on.click(); var shown=all(out), btn=bNow;",
+                 "test": "bSample.on.click(); await modal.go.on.click(); var shown=all(modal.body), btn=modal.go;",
+                 "test-run": "bFull.on.click(); await modal.go.on.click(); var shown=all(modal.body), btn=modal.go;"}[what]
+        js = ("var data={departments:['D1']},tt={},pv={},jobs=[];"
+              "var bSample=node('b'),bFull=node('b'),bNow=node('b'),out=node('div');"
+              "function myTestAddr(){return 'me@corp.test'} function showResult(){} function refreshBanner(){}\n" + helpers +
+              _cut(src, "  async function amSend(", "  function amTable(") +
+              _cut(src, "      // 測試收件人：自己填", "      if (!jobs.length)") +
+              "(async function(){" + press +
+              "process.stdout.write(JSON.stringify({shown:shown,btn:btn.textContent,disabled:btn.disabled,closed:closed}))})()")
+    js = "var DETAIL=" + json.dumps(MAIL_BUSY) + ";\n" + _FAKE_UI + js
+    out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, encoding="utf-8", check=True).stdout)
+    assert MAIL_BUSY in out["shown"], out
+    assert out["disabled"] is False
+    assert out["btn"] == {"run-now": "立即寄出一次", "send-reminders": "寄送失敗，請先確認寄送紀錄"}.get(what, "寄出")
+    assert not out.get("closed")     # 測試寄送的彈窗要留著，訊息才看得到
+
+
 # ── 案件還原／AD 名單：同一筆交易，遇忙整筆退回 ──
 def _restore_data(tmp_path):
     """跟 client 同一個 DB；備份檔要把 A 列改給王小明／證券資訊部。"""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import sqlite3
 
 import pytest
 from sqlalchemy import text
@@ -12,7 +13,7 @@ from sqlalchemy.orm import Session
 
 import test_auto_mail
 import test_mailer
-from webvuln import appsettings, mailer, security
+from webvuln import appsettings, automail, mailer, security
 from webvuln.models import AuditLog, ImportBatch, User
 
 BUSY = "系統忙碌，請稍候再試"
@@ -210,3 +211,41 @@ def test_account_saved_then_audit_busy_still_succeeds(client, engine, session, m
     with Session(engine) as s:
         assert [u.username for u in s.query(User)] == (["new1"] if what == "create" else [])
     assert _logged_missing_audit(caplog, "local_user" if what == "create" else "delete_user"), caplog.text
+
+
+# ── P17-5：寄信端點遇忙 → 不能叫人「稍候再試」（信可能已寄出，重按會重複寄）──
+MAIL_BUSY = "系統忙碌：信件可能已經寄出，請先到寄送紀錄確認，不要直接重寄"
+MAIL_ENDPOINTS = [   # (端點, 參數, 寄信函式所在模組, 函式名)
+    ("email-test", {"json": {}}, mailer, "send_test"),
+    ("send-reminders", {"json": {"owners": ["喬峰"]}}, mailer, "send_plan"),
+    ("send-weekly", {}, mailer, "send_weekly"),
+    ("auto-mail/test", {"json": {"to": "me@corp.test", "department": test_auto_mail.DEPT}}, automail, "sample_test"),
+    ("auto-mail/test-run", {"json": {"to": "me@corp.test"}}, automail, "test_run"),
+    ("auto-mail/run-now", {"json": {"confirm": True}}, automail, "run_now"),
+]
+
+
+@pytest.mark.parametrize("path,kwargs,module,func", MAIL_ENDPOINTS, ids=[c[0] for c in MAIL_ENDPOINTS])
+def test_mail_endpoint_busy_warns_not_to_resend(client, session, monkeypatch, path, kwargs, module, func):
+    _prepare_mail(session, "send-weekly" if path.startswith("send-") else "auto-mail/test")
+    _smtp(monkeypatch)
+
+    def _locked(*a, **kw):
+        raise OperationalError("UPDATE x", {}, sqlite3.OperationalError("database is locked"))
+
+    monkeypatch.setattr(module, func, _locked)
+    r = client.post("/api/" + path, **kwargs)
+    assert r.status_code == 503 and r.json() == {"detail": MAIL_BUSY}, r.text
+
+
+def test_run_now_busy_after_mail_sent_warns_not_to_resend(client, engine, session, monkeypatch):
+    """真的佔鎖：寄第一封時別人拿走寫入鎖、一直不放。"""
+    _prepare_mail(session, "auto-mail/run-now")
+    holders = []
+    sent = _smtp(monkeypatch, on_send=lambda: holders.append(_hold_lock(engine)))
+    try:
+        r = client.post("/api/auto-mail/run-now", json={"confirm": True})
+    finally:
+        for h in holders:
+            _release(h)
+    assert sent and r.status_code == 503 and r.json() == {"detail": MAIL_BUSY}, r.text

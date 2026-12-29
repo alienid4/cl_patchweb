@@ -562,6 +562,11 @@
     if (box) box.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700', text: msg }));
     UI.toast(msg, 'error');
   }
+  // 寄信請求失敗：訊息常駐在結果區（只跳浮動框，2.6 秒就消失，使用者會以為沒反應而重按）
+  function showSendError(box, msg) {
+    box.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700', text: msg }));
+    UI.toast(msg, 'error');
+  }
   async function jget(u) { var r = await fetch(u, { cache: 'no-store' });   // 資料一律現抓，不吃瀏覽器快取（2026-10-12 匯入後看到舊數字）
     if (!r.ok) throw new Error(u + ' ' + r.status); return r.json(); }
   // 讀「左側目前選的部門」（沿用原本 #my-dept-select），承辦管線各面板都要吃它
@@ -3792,7 +3797,7 @@
       try {
         await fetch('/api/email-settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(collect()) });
         var r = await (await fetch('/api/email-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: tTo.value.trim() || null }) })).json();
-        tOut.textContent = (r.ok ? '✅ ' : '⚠️ ') + (r.message || ''); tOut.style.color = r.ok ? '#1a7f4b' : '#c0392b';
+        tOut.textContent = (r.ok ? '✅ ' : '⚠️ ') + (r.message || r.detail || ''); tOut.style.color = r.ok ? '#1a7f4b' : '#c0392b';
       } catch (e) { tOut.textContent = '測試失敗'; tOut.style.color = '#c0392b'; }
     });
     box.appendChild(U.el('div', { style: 'display:flex;align-items:center;margin:8px 0' }, [tBtn, tOut]));
@@ -3894,9 +3899,12 @@
       sending = true; sendBtn.disabled = true; sendBtn.textContent = '寄送中…';
       try {
         var r = await fetch('/api/send-reminders?' + qd(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ owners: owners, department: data.scope && data.scope !== '全部' ? data.scope : null }) });
-        var j = await r.json();
-        if (!r.ok) { UI.toast(j.detail || '寄送失敗', 'error'); return; }
+        var j = await r.json().catch(function (e) { if (r.ok) throw e; return {}; });
         result.innerHTML = '';
+        if (!r.ok) {
+          showSendError(result, j.detail || '寄送失敗');
+          sendBtn.disabled = false; sendBtn.textContent = '寄送失敗，請先確認寄送紀錄'; return;
+        }
         result.appendChild(U.el('div', { class: 'scope-info' + (j.failed > 0 ? '' : ''), style: 'font-weight:600' }, [U.el('span', { text:
           '完成：寄出 ' + j.sent + '　轉窗口 ' + j.fallback + '　略過 ' + j.skipped + '　失敗 ' + j.failed })]));
         (j.details || []).forEach(function (d) {
@@ -4269,15 +4277,16 @@
           fb.appendChild(U.el('label', { text: '用哪個部門的資料當範例', style: 'font-weight:600;display:block;margin-top:10px' }));
           fb.appendChild(sel);
         } else if (extra) { fb.appendChild(U.el('p', { class: 'empty-hint', text: extra })); }
+        var err = U.el('div', { style: 'margin-top:10px' }); fb.appendChild(err);
         var go = U.el('button', { class: 'btn btn-primary', text: '寄出' });
         go.addEventListener('click', async function () {
           var list = amEmails(ta.value); var bad = amBadEmails(list);
           if (!list.length) { UI.toast('請填測試收件信箱', 'error'); return; }
           if (bad.length) { UI.toast('信箱格式不正確：' + bad.slice(0, 3).join('、'), 'error'); return; }
           if (sel && !sel.value) { UI.toast('請選部門', 'error'); return; }
-          go.disabled = true; go.textContent = '寄送中…';
+          go.disabled = true; go.textContent = '寄送中…'; err.innerHTML = '';
           try { await onGo(list, sel && sel.value); UI.closeModal(); }
-          catch (e) { UI.toast(e.message, 'error'); go.disabled = false; go.textContent = '寄出'; }
+          catch (e) { showSendError(err, e.message); go.disabled = false; go.textContent = '寄出'; }
         });
         UI.openModal(title, fb, { footer: go, stack: true, sticky: true });
       }
@@ -4298,7 +4307,7 @@
           '確認現在正式寄出 ' + (tt.mails || 0) + ' 封？（盤點週報 ' + (tt.inventory || 0) + '、到期催辦 ' + (tt.dunning || 0) + '）') +
           '\n寄出後本週排程就不會再寄。';
         if (!confirm(msg)) return;
-        bNow.disabled = true; bNow.textContent = '寄送中…';
+        bNow.disabled = true; bNow.textContent = '寄送中…'; out.innerHTML = '';
         try {
           var j;
           try { j = await amSend('POST', '/api/auto-mail/run-now', { confirm: true }); }
@@ -4308,7 +4317,7 @@
           }
           showResult(j, '立即寄出'); UI.toast('寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
           data = await jget('/api/auto-mail'); refreshBanner();   // 本週狀態／下次寄送跟著更新
-        } catch (e) { UI.toast(e.message, 'error'); }
+        } catch (e) { showSendError(out, e.message); }
         finally { bNow.disabled = false; bNow.textContent = '立即寄出一次'; }
       });
 

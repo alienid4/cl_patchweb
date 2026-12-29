@@ -47,15 +47,22 @@ app = FastAPI(title="CL_WebVuln 弱點彙總（網頁版）", version="0.1.0", l
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
+# 會寄信的端點：遇忙時信可能已經寄出，不能叫人「稍候再試」。新增寄信端點要加進來
+_MAIL_PATHS = frozenset({"/api/email-test", "/api/send-reminders", "/api/send-weekly",
+                         "/api/auto-mail/test", "/api/auto-mail/test-run", "/api/auto-mail/run-now"})
+
+
 @app.exception_handler(OperationalError)
 async def _db_busy(request: Request, exc: OperationalError):
     """寫入鎖等超過 busy_timeout、端點自己沒接住 → 503 請使用者稍後再試。其他資料庫錯誤照舊往外丟。"""
     if not _is_busy(exc):
         raise exc
     # 只記路由樣板與原始訊息，不記 SQL 參數（可能有帳號、IP 等個資）
-    logging.getLogger(__name__).warning("資料庫忙碌，回 503：%s %s（%s）", request.method,
-                                        getattr(request.scope.get("route"), "path", "?"), exc.orig)
-    return JSONResponse(status_code=503, content={"detail": "系統忙碌，請稍候再試"})
+    path = getattr(request.scope.get("route"), "path", "?")
+    logging.getLogger(__name__).warning("資料庫忙碌，回 503：%s %s（%s）", request.method, path, exc.orig)
+    detail = ("系統忙碌：信件可能已經寄出，請先到寄送紀錄確認，不要直接重寄" if path in _MAIL_PATHS
+              else "系統忙碌，請稍候再試")
+    return JSONResponse(status_code=503, content={"detail": detail})
 
 
 @app.middleware("http")
