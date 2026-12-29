@@ -329,7 +329,8 @@ def test_relative_dest_from_symlinked_cwd_is_refused(box):
 
 def _assert_link_refused(box, r, before):
     assert r.returncode != 0 and "安裝路徑含符號連結" in r.out and "沒有動任何檔案" in r.out, r.out
-    for word in ("裝過", "用 patch", "patch.sh", "✅"):
+    assert "若這台曾經裝過，請改用 patch" in r.out, r.out
+    for word in ("已經裝過", "patch.sh", "✅"):
         assert word not in r.out, (word, r.out)
     assert not [ln for ln in box.log() if ln.startswith(CHANGING)] and box.tree() == before
 
@@ -357,11 +358,55 @@ def test_symlink_path_says_how_to_rerun_and_real_path_installs(box, make, dest, 
     assert again.returncode == 0 and "安裝完成" in again.out, again.out
 
 
+# 連結擋下之前，既有安裝偵測要對看到的路徑與實際路徑都做完：查到就說已裝過、不建議重跑
+def _runsh_unit(b, path):
+    b.unit("myjob", body=f"[Service]\nExecStart=/bin/bash {path}/deploy/run.sh\n")
+
+
+def _workdir_dropin(b, path):
+    d = b.units / "myjob.service.d"
+    d.mkdir()
+    (d / "override.conf").write_text(f"[Service]\nWorkingDirectory={path}\n")
+
+
+def _real_parent_db(b):
+    (b.opt / "real" / "data").mkdir()                              # patchweb 是連結，要從實際位置放
+    (b.opt / "real" / "data" / "vuln.db").write_text("x")
+
+
+def _dest_link_to(b, target):
+    (b.opt / target).mkdir(parents=True)
+    _link(b, "patchweb/src", f"/opt/{target}")
+
+
+BEHIND_LINK = {
+    "上層連結＋unit 只寫看到的路徑": lambda b: (_link_parent(b), _runsh_unit(b, b.DEST)),
+    "上層連結＋drop-in 只寫看到的路徑": lambda b: (_link_parent(b), _workdir_dropin(b, b.DEST)),
+    "上層連結＋unit 只寫實際路徑": lambda b: (_link_parent(b), _runsh_unit(b, "/opt/real/src")),
+    "上層連結＋實際位置有資料庫": lambda b: (_link_parent(b), _real_parent_db(b)),
+    "DEST 是連結＋看到的上一層有資料庫": lambda b: (_link_empty(b), b.put("data/vuln.db")),
+    "DEST 是連結＋實際的上一層有資料庫": lambda b: (_dest_link_to(b, "x/src"), b.put("../x/data/vuln.db")),
+    "DEST 是連結＋目標不是空的": lambda b: (_link_empty(b), b.put("../empty/old.py")),
+    "DEST 是連結＋目標在解壓目錄裡": lambda b: _link(b, "patchweb/src", str(b.src / "deploy")),
+    "斷掉的連結＋看到的上一層有資料庫": lambda b: (_link(b, "patchweb/src", "/opt/gone"), b.put("data/vuln.db")),
+    "斷掉的連結＋unit 寫看到的路徑": lambda b: (_link(b, "patchweb/src", "/opt/gone"), _runsh_unit(b, b.DEST)),
+}
+
+
+@pytest.mark.parametrize("make", BEHIND_LINK.values(), ids=BEHIND_LINK.keys())
+def test_existing_install_behind_a_link_is_refused_on_first_run(box, make):
+    make(box)
+    before = box.tree()
+    r = box.run()
+    _assert_refused(box, r, before)
+    assert "DEST=" not in r.out.split("\n!! ", 1)[1] and "安裝路徑含符號連結" not in r.out, r.out
+
+
 def test_real_path_behind_a_link_still_goes_through_detection(box):
     _link_parent(box)
+    suggested = _suggested_dest(box.run().out)     # 乾淨時拿到建議路徑，重跑前實際位置才出現資料庫
     (box.opt / "real" / "data").mkdir()
     (box.opt / "real" / "data" / "vuln.db").write_text("x")
-    suggested = _suggested_dest(box.run().out)
     before = box.tree()
     _assert_refused(box, box.run(DEST=suggested), before)
 

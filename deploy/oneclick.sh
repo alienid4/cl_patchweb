@@ -57,34 +57,30 @@ refuse() {
   exit 1
 }
 
-# 安裝位置或它任何一層上層是符號連結就擋：真正寫到哪裡、舊資料在哪裡都看不準。
-# 這不代表裝過（有些系統的 /opt 本來就是連結），所以不用 refuse，另外說明怎麼改
+# 安裝位置含符號連結時一律不安裝，但這裡只先記下來：下面的既有安裝偵測要全部做完才提示，
+# 否則照提示改用實際路徑重跑時，只寫原路徑的舊設定就查不到了
+LINK_PART=""
 part="$DEST"
 while [ "$part" != "/" ]; do
-  if [ -L "$part" ]; then
-    echo
-    echo "!! 安裝路徑含符號連結： $part 指向 $(readlink -- "$part")"
-    echo "   （例如 /opt 指向 /var/opt）為避免裝錯地方，請改用實際路徑重跑。沒有停任何服務、沒有動任何檔案。"
-    if [ -e "$part" ]; then
-      echo "   照下面這行重跑（原本有帶 SVC、PORT、NO_AUTH 等設定的話一起帶上）："
-      printf '     sudo DEST=%q bash %q\n' "$(realpath -m -- "$DEST")" "$SRC/deploy/oneclick.sh"
-    else
-      echo "   這個連結指到不存在的地方（可能是磁碟沒掛上）。請先修好連結或掛載磁碟，再重跑。"
-    fi
-    exit 1
-  fi
+  if [ -L "$part" ]; then LINK_PART="$part"; break; fi
   part="$(dirname "$part")"
 done
-case "$DEST/" in "$SRC"/*) refuse "安裝位置 $DEST 和解壓目錄是同一個地方（或在它裡面）。首次安裝請先解壓到別處（例如 /tmp）" ;; esac
+CHECK_PATHS=("$DEST")                          # 要查的路徑：看到的那條，加上連結展開後的那條
+if [ -n "$LINK_PART" ] && [ -e "$LINK_PART" ]; then CHECK_PATHS+=("$(realpath -m -- "$DEST")"); fi
 
-if [ -e "$DEST" ] || [ -L "$DEST" ]; then
-  [ -d "$DEST" ] || refuse "$DEST 已經存在，而且不是目錄"
-  [ ! -e "$DEST/.git" ] || refuse "$DEST 底下有 .git（開發工作區）"
-  LEFT="$(ls -A -- "$DEST")" || refuse "讀不到 $DEST"
-  [ -z "$LEFT" ] || refuse "$DEST 不是空的： $(printf '%s' "$LEFT" | tr '\n' ' ' | cut -c1-200)"
-fi
-OUTSIDE_DB="$(dirname "$DEST")/data/vuln.db"
-[ ! -e "$OUTSIDE_DB" ] && [ ! -L "$OUTSIDE_DB" ] || refuse "已經有資料庫： $OUTSIDE_DB"
+DEST_RE=""
+for path in "${CHECK_PATHS[@]}"; do
+  case "$path/" in "$SRC"/*) refuse "安裝位置 $path 和解壓目錄是同一個地方（或在它裡面）。首次安裝請先解壓到別處（例如 /tmp）" ;; esac
+  if [ -e "$path" ]; then                      # 斷掉的連結沒有目標可看
+    [ -d "$path" ] || refuse "$path 已經存在，而且不是目錄"
+    [ ! -e "$path/.git" ] || refuse "$path 底下有 .git（開發工作區）"
+    LEFT="$(ls -A -- "$path/")" || refuse "讀不到 $path"
+    [ -z "$LEFT" ] || refuse "$path 不是空的： $(printf '%s' "$LEFT" | tr '\n' ' ' | cut -c1-200)"
+  fi
+  OUTSIDE_DB="$(dirname "$path")/data/vuln.db"
+  [ ! -e "$OUTSIDE_DB" ] && [ ! -L "$OUTSIDE_DB" ] || refuse "已經有資料庫： $OUTSIDE_DB"
+  DEST_RE="${DEST_RE:+$DEST_RE|}$(printf '%s' "$path" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+done
 
 # systemd：問它認不認得同名服務，再翻所有 unit 檔（含 drop-in）
 command -v systemctl >/dev/null 2>&1 || { echo "!! 這台沒有 systemctl，這支只支援有 systemd 的 Linux"; exit 1; }
@@ -95,7 +91,6 @@ for name in "$SVC" "$SVC-weekly" "$SVC-weekly.timer" webvuln webvuln-weekly webv
   [[ $'\n'"$state"$'\n' == *$'\nLoadState=not-found\n'* && $'\n'"$state"$'\n' == *$'\nActiveState=inactive\n'* ]] ||
     refuse "systemd 裡已經有 $name（$(printf '%s' "${state:-沒有回應}" | tr '\n' ' ')）"
 done
-DEST_RE="$(printf '%s' "$DEST" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
 for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
   [ -d "$dir" ] || continue
   files="$(find -H "$dir" \( -name '*.service' -o -name '*.timer' -o -name '*.conf' \))" || refuse "讀不完整 $dir"
@@ -103,7 +98,7 @@ for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system
     [ -f "$f" ] || continue                       # 指到 /dev/null 或斷掉的連結
     [ -r "$f" ] || refuse "讀不到 $f"
     found=0                                        # grep：0＝有、1＝沒有、其他＝沒查成
-    grep -qE -e "webvuln\.(main|weekly)|${DEST_RE}(/|[[:space:]\"']|\$)" -- "$f" || found=$?
+    grep -qE -e "webvuln\.(main|weekly)|(${DEST_RE})(/|[[:space:]\"']|\$)" -- "$f" || found=$?
     case "$found" in
       1) : ;;
       0) refuse "已經有相關的 systemd 設定： $f" ;;
@@ -124,6 +119,21 @@ for p in /proc/[0-9]*; do
   fi
 done
 echo "    ✓ 沒有發現既有安裝"
+
+# 偵測全部通過，但路徑含符號連結（有些系統的 /opt 本來就是連結，不代表裝過）：不安裝，說明怎麼改
+if [ -n "$LINK_PART" ]; then
+  echo
+  echo "!! 安裝路徑含符號連結： $LINK_PART 指向 $(readlink -- "$LINK_PART")"
+  echo "   （例如 /opt 指向 /var/opt）為避免裝錯地方，請改用實際路徑重跑。沒有停任何服務、沒有動任何檔案。"
+  echo "   若這台曾經裝過，請改用 patch，不要重跑這支。"
+  if [ -e "$LINK_PART" ]; then
+    echo "   全新的機器照下面這行重跑（原本有帶 SVC、PORT、NO_AUTH 等設定的話一起帶上）："
+    printf '     sudo DEST=%q bash %q\n' "$(realpath -m -- "$DEST")" "$SRC/deploy/oneclick.sh"
+  else
+    echo "   這個連結指到不存在的地方（可能是磁碟沒掛上）。請先修好連結或掛載磁碟，再重跑。"
+  fi
+  exit 1
+fi
 
 # 自動找 >=3.10 的 python（這台的 python3 可能太舊，例如 3.9）
 PYBIN=""
