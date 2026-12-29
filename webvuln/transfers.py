@@ -476,7 +476,7 @@ def conflicts(db: Session, user, see_all: bool) -> list[dict]:
         if it.status != "applied" or it.conflict_batch_id != latest_id:
             continue
         c = cases_of(db, it.vuln_key)
-        if c is None:
+        if c is None or not (c.owner_override or c.department_override):
             continue
         if not see_all and _n(c.department_override) != dept:
             continue
