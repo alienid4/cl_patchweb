@@ -314,7 +314,12 @@ STALE_RUNNING = dt.timedelta(minutes=30)    # 「寄送中」超過 30 分鐘＝
 
 
 def _claim_raw(db: Session, week: str) -> Optional[str]:
-    v = appsettings.get_json(db, CLAIM_PREFIX + week, None)
+    # 只取欄位值：整列 ORM 物件會留在 session 裡（expire_on_commit=False），讀到別人改之前的舊值
+    v = db.execute(select(AppSetting.value).where(AppSetting.key == CLAIM_PREFIX + week)).scalar()
+    try:
+        v = json.loads(v) if v else None
+    except ValueError:
+        return None
     return v if isinstance(v, str) else None
 
 
@@ -337,25 +342,31 @@ def claim_status(db: Session, week: str) -> Optional[str]:
     return _claim_parts(_claim_raw(db, week))[0]
 
 
-def try_claim(db: Session, week: str, status: str, at: Optional[dt.datetime] = None) -> bool:
-    """插入認領列；key unique → 同一週只有一個能插成功（跨執行緒、跨重啟都成立）。"""
+def try_claim(db: Session, week: str, status: str, at: Optional[dt.datetime] = None,
+              commit: bool = True) -> bool:
+    """插入認領列；key unique → 同一週只有一個能插成功（跨執行緒、跨重啟都成立）。
+    commit=False＝併入呼叫者的交易（開輪用）；插不進時整個交易一起 rollback。"""
     import json as _json
     db.add(AppSetting(key=CLAIM_PREFIX + week, value=_json.dumps(_stamp(status, at), ensure_ascii=False)))
     try:
-        db.commit()
+        db.flush()
+        if commit:
+            db.commit()
         return True
     except IntegrityError:
         db.rollback()
         return False
 
 
-def _cas_claim(db: Session, week: str, old_raw: str, new_raw: str) -> bool:
-    """compare-and-set（old_raw／new_raw 為完整值，含時間戳）：只有目前是 old 才改成 new。"""
+def _cas_claim(db: Session, week: str, old_raw: str, new_raw: str, commit: bool = True) -> bool:
+    """compare-and-set（old_raw／new_raw 為完整值，含時間戳）：只有目前是 old 才改成 new。
+    commit=False＝併入呼叫者的交易。"""
     import json as _json
     r = db.execute(update(AppSetting).where(AppSetting.key == CLAIM_PREFIX + week,
                                             AppSetting.value == _json.dumps(old_raw, ensure_ascii=False))
                    .values(value=_json.dumps(new_raw, ensure_ascii=False)))
-    db.commit()
+    if commit:
+        db.commit()
     return (r.rowcount or 0) == 1
 
 
