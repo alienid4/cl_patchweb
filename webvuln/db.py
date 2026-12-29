@@ -56,14 +56,15 @@ _ENSURE_COLUMNS = {
                  ("ad_bound_by", "VARCHAR(100)"), ("ad_bound_at", "DATETIME"),
                  ("department_source", "VARCHAR(20)")],   # V2.112 部門自動對應（deptmap.py）
     # row_key：每一列的穩定識別碼（2026-10-05，見 rowkey.py）
-    "finding": [("row_key", "VARCHAR(500)")],
+    "finding": [("row_key", "VARCHAR(500)"), ("excel_src", "JSON")],
     # 員工名錄（V2.113 新表；V2.114 加 AD 登入時間）
     "directory_person": [("last_seen", "DATETIME"), ("created_at", "DATETIME"), ("disabled_reason", "VARCHAR(20)"),
                          ("absent_count", "INTEGER DEFAULT 0"), ("login_conflict", "VARCHAR(300)")],
     # rules_version／import_report：規則版本與匯入檢核報告（V2.110，見 importcheck.py）
     "import_batch": [("rules_version", "VARCHAR(40)"), ("import_report", "JSON")],
     # 整批轉單（W26）：刪掉讓轉單「追上 Excel」的那批時要補回指定值
-    "transfer_item": [("synced_batch_id", "INTEGER"), ("synced_override", "JSON")],
+    "transfer_item": [("synced_batch_id", "INTEGER"), ("synced_override", "JSON"),
+                      ("origin_owner", "VARCHAR(100)"), ("origin_department", "VARCHAR(200)")],
 }
 
 
@@ -82,6 +83,9 @@ def _ensure_columns(eng: Engine) -> None:
             for name, decl in cols:
                 if name not in have:
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            if table == "transfer_item" and "origin_owner" not in have:   # 舊轉單列：原值＝當時的比對基準
+                conn.exec_driver_sql("UPDATE transfer_item SET origin_owner=excel_owner, "
+                                     "origin_department=excel_department")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='finding'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_row_key ON finding (row_key)")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='app_user'").fetchone():
@@ -96,6 +100,7 @@ def init_db(target_engine: Engine | None = None) -> None:
     Base.metadata.create_all(eng)
     _ensure_columns(eng)
     _migrate_rowkey(eng)
+    _backfill_excel_src(eng)
     _backfill_changes(eng)
     _cleanup_legacy_departments(eng)
 
@@ -113,6 +118,28 @@ def _cleanup_legacy_departments(eng: Engine) -> None:
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[deptmap] !! 舊部門清理失敗：{e!r}")
+    finally:
+        s.close()
+
+
+def _backfill_excel_src(eng: Engine) -> None:
+    """升版一次性：舊資料列補上「當批 Excel 原值」（冪等；失敗不影響開機，之後改寫前會逐列補）。"""
+    from sqlalchemy import select
+    from . import cases
+    from .models import Finding
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        ids = [i for (i,) in s.execute(select(Finding.id).where(Finding.excel_src.is_(None))).all()]
+        for n in range(0, len(ids), 500):
+            for f in s.execute(select(Finding).where(Finding.id.in_(ids[n:n + 500]))).scalars().all():
+                cases.keep_src(s, f)
+            s.commit()
+            s.expunge_all()
+        if ids:
+            print(f"[excel_src] 補上 {len(ids)} 列的 Excel 原值")
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[excel_src] !! 補值失敗：{e!r}")
     finally:
         s.close()
 

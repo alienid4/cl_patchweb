@@ -619,6 +619,444 @@ def test_admin_is_told_to_transfer_back_when_touched(client, engine, world):
     assert _undo(client, no).json()["kept"][0]["reason"] == "之後又被改過，請用轉單改回"
 
 
+# ── 獨立檢查第 2 輪（W26-3）──
+def _t8(ip, unit, owner=None):
+    """表八式：單位欄「部門-人名」，沒有負責人欄。"""
+    return _row(ip, owner, unit.split("-")[0], raw={"部門": unit, "主機": ip})
+
+
+T8 = [_t8("h1", A), _t8("h2", A + "-王大明", "王大明")]
+
+
+def _t8_world(client, engine, monkeypatch, imports=2):
+    for _ in range(imports):
+        _import(client, T8)
+    _users(engine)
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    _login(client, "boss")
+    return _by_host(client)["h1"]["id"]
+
+
+def _oldest_id(engine):
+    from webvuln.models import ImportBatch
+    with _db(engine) as s:
+        return s.query(ImportBatch.id).order_by(ImportBatch.id).first()[0]
+
+
+def _conflicts(client):
+    return client.get("/api/transfers/conflicts").json()["items"]
+
+
+@pytest.mark.parametrize("dept", [A, B])
+def test_no_owner_column_delete_batch_keeps_transfer(client, engine, monkeypatch, dept):
+    """Q1／Q6：沒有負責人欄、原本沒指名——刪舊批不能把轉單判成「Excel 已追上」或冒出假不一致。"""
+    fid = _t8_world(client, engine, monkeypatch)
+    no = _transfer(client, [fid], owner="李小華", dept=dept)["transfer_no"]
+    _delete_batch(client, _oldest_id(engine))
+    assert _item(engine).status == "applied" and _conflicts(client) == []
+    assert _h1(client) == (dept, "李小華")
+    _import(client, T8)
+    assert _item(engine).status == "applied" and _conflicts(client) == []
+    assert _undo(client, no).json()["reverted"] == 1
+    assert _h1(client) == (A, None)
+
+
+def test_no_owner_column_second_transfer_has_no_false_conflict(client, engine, monkeypatch):
+    """Q7：轉兩次後匯入同一份 Excel，不能冒出不一致。"""
+    fid = _t8_world(client, engine, monkeypatch, imports=1)
+    _transfer(client, [fid], owner="李小華", dept=A)
+    _transfer(client, [fid], owner="陳丙", dept=A)
+    _import(client, T8)
+    assert _conflicts(client) == [] and _h1(client) == (A, "陳丙")
+
+
+def test_legacy_override_without_recorded_original_is_not_washed(client, engine, monkeypatch):
+    """V2.113 以前的指定值沒記原值：缺欄表上轉單、匯入、刪批都不能把轉單值洗掉。"""
+    fid = _t8_world(client, engine, monkeypatch)
+    client.post("/api/findings/%d/overlay" % fid, json={"set_owner": True, "owner": "王大明"})
+    with _db(engine) as s:
+        c = s.query(Case).filter(Case.host == "h1").first()
+        c.owner_excel = None
+        s.commit()
+    _transfer(client, [_by_host(client)["h1"]["id"]], owner="李小華", dept=B)
+    _import(client, T8)
+    _delete_batch(client, _oldest_id(engine))
+    assert _item(engine).status == "applied" and _conflicts(client) == []
+    assert _h1(client) == (B, "李小華")
+
+
+ORIG = [_xrow("h1"), _xrow("h2"), _xrow("h3"), _xrow("z1", "陳丙", C)]
+THIRD = [_xrow("h1", "陳丙", C)] + ORIG[1:]
+
+
+def _resolve_third(client, world, choice):
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    _import(client, ORIG)
+    _import(client, THIRD)
+    r = client.post("/api/transfers/conflicts/resolve",
+                    json={"item_ids": [_conflicts(client)[0]["item_id"]], "choice": choice})
+    assert r.json()["done"] == 1, r.text
+
+
+def test_keep_system_then_delete_third_batch_accepts_original(client, engine, world):
+    """Q2"""
+    _resolve_third(client, world, "system")
+    _delete_batch(client, _latest_id(engine))
+    assert _conflicts(client) == [] and _h1(client) == (B, "李小華")
+    _import(client, THIRD)      # 維持系統的之後，同一個第三人也不再提醒過原負責人
+    _import(client, ORIG)
+    assert _conflicts(client) == []
+
+
+def test_use_excel_then_delete_that_batch_restores_transfer(client, engine, world):
+    """Q3"""
+    _resolve_third(client, world, "excel")
+    assert _h1(client) == (C, "陳丙")
+    _delete_batch(client, _latest_id(engine))
+    assert _item(engine).status == "applied" and _conflicts(client) == []
+    assert _h1(client) == (B, "李小華")
+    _import(client, ORIG)
+    assert _h1(client) == (B, "李小華")
+
+
+def test_conflict_is_dropped_when_latest_batch_lost_the_row(client, engine, world):
+    """Q4"""
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    _import(client, THIRD)
+    mid = _latest_id(engine)
+    _import(client, ORIG[1:])
+    _delete_batch(client, mid)
+    assert _conflicts(client) == []
+    assert _item(engine).conflict_batch_id is None
+
+
+# ── Antigravity 第 3 輪（W26-4）──
+def _latest_view(engine, host="h1"):
+    """另開一個連線看「現在對外看得到什麼」：(最新批, 部門, 負責人)。"""
+    from webvuln.models import Finding, ImportBatch
+    with _db(engine) as s:
+        bid = s.query(ImportBatch.id).filter(ImportBatch.is_latest.is_(True)).scalar()
+        f = s.query(Finding).filter(Finding.batch_id == bid, Finding.host == host).first()
+        return bid, f.department, f.owner
+
+
+def _batch_count(engine):
+    from webvuln.models import ImportBatch
+    with _db(engine) as s:
+        return s.query(ImportBatch).count()
+
+
+def _case_h1(engine):
+    with _db(engine) as s:
+        return s.query(Case).filter(Case.host == "h1").first()
+
+
+def test_reverted_transfer_does_not_come_back_after_deleting_latest_batch(client, engine, world):
+    """高1-1：轉單→匯入→收回→刪最新批，舊批不能殘留轉單值。"""
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    _login(client, "boss")
+    _import(client, ORIG)
+    assert _undo(client, no).json()["reverted"] == 1
+    _delete_batch(client, _latest_id(engine))
+    assert _h1(client) == (A, "王大明")
+    c = _case_h1(engine)
+    assert (c.department, c.owner, c.owner_override) == (A, "王大明", None)
+    _login(client, "winB")
+    assert "h1" not in _by_host(client)
+
+
+def test_second_transfer_then_delete_batch_keeps_excel_original(client, engine, world):
+    """高1-2：連續轉單後刪批，系統記的 Excel 原值不能變成上一次轉單值。"""
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    _import(client, ORIG)
+    _transfer(client, [_by_host(client)["h1"]["id"]], owner="陳丙", dept=C)
+    _delete_batch(client, _latest_id(engine))
+    c = _case_h1(engine)
+    assert (c.owner_override, c.owner_excel, c.department_excel) == ("陳丙", "王大明", A)
+    assert _h1(client) == (C, "陳丙")
+
+
+def test_delete_old_batch_does_not_override_use_excel_choice(client, engine, world):
+    """中2-1：刪舊批不推翻人選的「改用 Excel」；之後那種 Excel 批全刪掉才補回。"""
+    _resolve_third(client, world, "excel")
+    chosen = _latest_id(engine)
+    _import(client, THIRD)
+    _delete_batch(client, chosen)
+    assert _item(engine).status == "excel" and _h1(client) == (C, "陳丙")
+    _delete_batch(client, _latest_id(engine))
+    assert _item(engine).status == "applied" and _h1(client) == (B, "李小華")
+
+
+@pytest.mark.parametrize("later,status,expected", [
+    ([_xrow("h1", "陳丙", C)], "synced", (C, "陳丙")),          # 之後又合法改派：不復活舊轉單
+    ([], "synced", None),                                       # 那筆不見了
+    ([_xrow("h1", "李小華", B)], "synced", (B, "李小華")),      # 仍是新值：改記最新批
+    ([_xrow("h1")], "applied", (B, "李小華")),                  # 退回原值：補回轉單值
+])
+def test_delete_old_synced_batch_follows_latest_excel(client, engine, world, later, status, expected):
+    """中2-2"""
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    _import(client, [_xrow("h1", "李小華", B)] + ORIG[1:])
+    synced_at = _latest_id(engine)
+    _import(client, later + ORIG[1:])
+    _delete_batch(client, synced_at)
+    it = _item(engine)
+    assert it.status == status
+    assert it.synced_batch_id == (_latest_id(engine) if later and expected == (B, "李小華") and status == "synced" else None)
+    if expected:
+        assert _h1(client) == expected
+
+
+def test_table8_delete_wrong_batch_leaves_no_ghost_conflict(client, engine, monkeypatch):
+    """中3-1：有部門欄、沒負責人欄；匯錯檔寫了第三人，刪掉後不能殘留。"""
+    fid = _t8_world(client, engine, monkeypatch, imports=1)
+    no = _transfer(client, [fid], owner="李小華", dept=B)["transfer_no"]
+    _import(client, [_t8("h1", A + "-陳丙", "陳丙"), T8[1]])
+    assert [x["excel"] for x in _conflicts(client)] == ["%s／陳丙" % A]
+    _delete_batch(client, _latest_id(engine))
+    assert _conflicts(client) == [] and _h1(client) == (B, "李小華")
+    assert _undo(client, no).json()["reverted"] == 1 and _h1(client) == (A, None)
+
+
+def test_rows_without_raw_leave_no_ghost_conflict(client, engine, world):
+    """中3-2：沒有整列原始資料。"""
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    _login(client, "boss")
+    _import(client, [_row("h1", "陳丙", C)] + GOOD[1:])
+    assert len(_conflicts(client)) == 1
+    _delete_batch(client, _latest_id(engine))
+    assert _conflicts(client) == []
+    _login(client, "winA")
+    assert _undo(client, no).json()["reverted"] == 1
+
+
+def test_new_batch_is_invisible_until_overrides_are_applied(client, engine, world, monkeypatch):
+    """中4-1：匯入途中外部看到的仍是上一批（含轉單值）。"""
+    from webvuln import cases
+    _transfer(client, [world["h1"]])
+    before = _latest_view(engine)
+    seen = []
+    for name in ("reconcile", "apply_owner_overrides", "auto_resolve_confirmed"):
+        def hooked(*a, _orig=getattr(cases, name), **kw):
+            seen.append(_latest_view(engine))
+            r = _orig(*a, **kw)
+            seen.append(_latest_view(engine))
+            return r
+        monkeypatch.setattr(cases, name, hooked)
+    _login(client, "boss")
+    _import(client, ORIG)
+    assert seen == [before] * 6
+    assert _latest_view(engine)[1:] == (B, "李小華") and _latest_view(engine)[0] != before[0]
+
+
+@pytest.mark.parametrize("step", ["reconcile", "apply_owner_overrides", "auto_resolve_confirmed"])
+def test_failed_import_leaves_nothing(client, engine, world, monkeypatch, step):
+    """中4-2：匯入中途失敗不留半套。"""
+    from webvuln import cases
+    _transfer(client, [world["h1"]])
+    before, count = _latest_view(engine), _batch_count(engine)
+    _login(client, "boss")
+
+    def boom(*a, **kw):
+        raise RuntimeError("中途當掉")
+    monkeypatch.setattr(cases, step, boom)
+    with pytest.raises(RuntimeError):
+        client.post("/api/import", json={"findings": THIRD})
+    assert _latest_view(engine) == before and _batch_count(engine) == count
+    assert _item(engine).conflict_batch_id is None and _case_h1(engine).owner_override == "李小華"
+
+
+def test_report_failure_does_not_stop_import(client, engine, world, monkeypatch):
+    from webvuln import importcheck
+
+    def boom(*a, **kw):
+        raise RuntimeError("報告壞掉")
+    monkeypatch.setattr(importcheck, "build_report", boom)
+    count = _batch_count(engine)
+    _login(client, "boss")
+    _import(client, ORIG)
+    assert _batch_count(engine) == count + 1 and _latest_view(engine)[0] == _latest_id(engine)
+
+
+def test_transfer_during_import_waits_or_is_refused(client, engine, world, monkeypatch):
+    """Q5：匯入是一個交易，途中的轉單寫不進去（等不到鎖就回忙碌），不會被當成 Excel 寫的值。"""
+    from webvuln import cases
+    orig = cases.reconcile
+    got, jar = [], {}
+
+    def use(name):
+        client.cookies.clear()
+        for k, v in jar[name].items():
+            client.cookies.set(k, v)
+
+    def hooked(session, batch, **kw):
+        r = orig(session, batch, **kw)
+        if not got:
+            use("winA")
+            p = _preview(client, [world["h1"]]).json()
+            got.append(client.post("/api/transfers", json=_body([world["h1"]], expect=p["expect"])).json())
+            session.expire_all()
+            use("boss")
+        return r
+    for name in ("winA", "boss"):   # 登入要寫資料庫，先登好
+        _login(client, name)
+        jar[name] = dict(client.cookies)
+    monkeypatch.setattr(cases, "reconcile", hooked)
+    _import(client, [_row("h1"), _row("h2"), _row("h3"), _row("z1", "陳丙", C)])
+    assert got[0]["changed"] == 0 and "忙碌" in got[0]["failed"][0]["error"], got
+    assert _h1(client) == (A, "王大明")
+
+
+def test_startup_backfills_excel_original_for_old_rows(client, engine, world):
+    """升版：舊列沒存原值、舊批又殘留轉單值 → 開機從整列原始資料補回原值，刪批後不復活。"""
+    from webvuln import db as dbm
+    from webvuln.models import Finding
+    _login(client, "boss")
+    _import(client, ORIG)
+    old_batch = _latest_id(engine)
+    _import(client, ORIG)
+    with _db(engine) as s:
+        for f in s.query(Finding).all():
+            f.excel_src = None
+        f = s.query(Finding).filter(Finding.batch_id == old_batch, Finding.host == "h1").first()
+        f.owner, f.department = "李小華", B      # 舊版就地改寫留下的值
+        s.commit()
+    dbm.init_db(engine)
+    with _db(engine) as s:
+        assert s.query(Finding).filter(Finding.excel_src.is_(None)).count() == 0
+    _delete_batch(client, _latest_id(engine))
+    assert _h1(client) == (A, "王大明")
+
+
+def test_startup_backfills_origin_for_old_transfer_rows(client, engine, world):
+    """中5"""
+    from webvuln import db as dbm
+    _transfer(client, [world["h1"]])
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ALTER TABLE transfer_item DROP COLUMN origin_owner")
+        conn.exec_driver_sql("ALTER TABLE transfer_item DROP COLUMN origin_department")
+    dbm._ensure_columns(engine)
+    it = _item(engine)
+    assert (it.origin_owner, it.origin_department) == ("王大明", A)
+
+
+def test_delete_batch_is_all_or_nothing(client, engine, world, monkeypatch):
+    from webvuln import cases
+    from webvuln.models import ImportBatch
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    _import(client, [_xrow("h1", "李小華", B)] + ORIG[1:])
+    bid = _latest_id(engine)
+
+    def boom(*a, **kw):
+        raise RuntimeError("中途當掉")
+    monkeypatch.setattr(cases, "apply_owner_overrides", boom)
+    with pytest.raises(RuntimeError):
+        client.delete("/api/batches/%d" % bid)
+    with _db(engine) as s:
+        assert s.get(ImportBatch, bid) is not None
+    assert _item(engine).status == "synced"
+
+
+# ── Antigravity 第 4 輪（W26-5）──
+def _before_lock(monkeypatch, action):
+    """在下一次「取寫入鎖」之前做一件事（模擬別的連線剛好在這時提交）。"""
+    from webvuln import batchedit
+    orig = batchedit.lock_for_write
+    done = []
+
+    def hooked(db):
+        if not done:
+            done.append(1)
+            action()
+        return orig(db)
+    monkeypatch.setattr(batchedit, "lock_for_write", hooked)
+
+
+def _other_write(engine):
+    with engine.begin() as conn:
+        conn.exec_driver_sql("insert into audit_log (action, at) values ('x', '2026-12-30 00:00:00')")
+
+
+def test_import_and_delete_succeed_after_another_commit(client, engine, world, monkeypatch):
+    _login(client, "boss")
+    _before_lock(monkeypatch, lambda: _other_write(engine))
+    _import(client, ORIG)
+    _before_lock(monkeypatch, lambda: _other_write(engine))
+    _delete_batch(client, _latest_id(engine))
+
+
+def test_delete_reads_batch_list_after_taking_lock(client, engine, world, monkeypatch):
+    """讀完清單到取鎖之間有人匯入：要刪的已不是最新批，不能把它的前一批又設成最新。"""
+    from webvuln import importer
+    from webvuln.models import ImportBatch
+    from webvuln.schemas import ImportIn
+    _login(client, "boss")
+    _import(client, ORIG)
+    target = _latest_id(engine)
+
+    def other_import():
+        with _db(engine) as s:
+            importer.create_batch(s, ImportIn(findings=ORIG))
+    _before_lock(monkeypatch, other_import)
+    _delete_batch(client, target)
+    with _db(engine) as s:
+        latest = [b.id for b in s.query(ImportBatch).filter(ImportBatch.is_latest.is_(True))]
+        newest = max(b.id for b in s.query(ImportBatch))
+    assert latest == [newest]
+
+
+@pytest.mark.parametrize("what", ["import", "delete"])
+def test_busy_database_answers_503(client, engine, world, what):
+    _login(client, "boss")
+    _import(client, ORIG)
+    count, latest = _batch_count(engine), _latest_id(engine)
+    holder = engine.raw_connection()
+    try:
+        holder.cursor().execute("BEGIN IMMEDIATE")
+        r = (client.post("/api/import", json={"findings": ORIG}) if what == "import"
+             else client.delete("/api/batches/%d" % latest))
+    finally:
+        holder.rollback()
+        holder.close()
+    assert r.status_code == 503 and "資料庫忙碌，請稍後再試" in r.json()["detail"], r.text
+    assert _batch_count(engine) == count and _latest_id(engine) == latest
+
+
+@pytest.mark.parametrize("first", [
+    _row("h1"),                                                  # 沒有整列原始資料
+    _row("h1", raw={"負責人": "王大明", "主機": "h1"}),            # 缺部門欄的表
+])
+@pytest.mark.parametrize("recorded", [True, False])               # False＝V2.113 以前沒記原值
+def test_backfill_keeps_old_batch_own_value(client, engine, world, first, recorded):
+    """指定值是批 2 才設的，補值時批 1（沒被改寫過）要保留自己的原值。"""
+    from webvuln import db as dbm
+    from webvuln.models import Finding, ImportBatch
+    _login(client, "boss")
+    _import(client, [first] + GOOD[1:])
+    old_batch = _latest_id(engine)
+    second = dict(first, owner="陳丙", department=C)
+    if second.get("raw"):
+        second["raw"] = {"負責人": "陳丙", "主機": "h1"}
+    _import(client, [second] + GOOD[1:])
+    _transfer(client, [_by_host(client)["h1"]["id"]])
+    with _db(engine) as s:
+        for f in s.query(Finding).all():
+            f.excel_src = None
+        if not recorded:
+            c = s.query(Case).filter(Case.host == "h1").first()
+            c.owner_excel = c.department_excel = None
+        s.commit()
+    dbm._backfill_excel_src(engine)
+    with _db(engine) as s:
+        f = s.query(Finding).filter(Finding.batch_id == old_batch, Finding.host == "h1").first()
+        assert f.excel_src == {"owner": "王大明", "department": A}
+
+
 # ── 資料庫升版 ──
 def test_alembic_upgrade_downgrade_upgrade(tmp_path):
     # 沒裝 alembic 的直譯器略過（先把目前資料夾移出搜尋路徑，免得把 APP/alembic 資料夾當成套件）
@@ -647,14 +1085,36 @@ def test_alembic_upgrade_downgrade_upgrade(tmp_path):
             return set(inspect(eng).get_table_names())
         finally:
             eng.dispose()
-    def columns():
+    def columns(table="transfer_item"):
         eng = create_engine(url)
         try:
-            return {c["name"] for c in inspect(eng).get_columns("transfer_item")}
+            return {c["name"] for c in inspect(eng).get_columns(table)}
+        finally:
+            eng.dispose()
+
+    def sql(text):
+        eng = create_engine(url)
+        try:
+            with eng.begin() as conn:
+                r = conn.exec_driver_sql(text)
+                return [tuple(x) for x in r.fetchall()] if r.returns_rows else []
         finally:
             eng.dispose()
     run("upgrade", "head")
     assert {"transfer", "transfer_item"} <= tables()
+    run("downgrade", "d0e1f2a3b4c5")
+    assert "excel_src" not in columns("finding")
+    run("upgrade", "head")
+    assert "excel_src" in columns("finding")
+    run("downgrade", "c9d0e1f2a3b4")
+    assert not {"origin_owner", "origin_department"} & columns() and "synced_batch_id" in columns()
+    sql("insert into transfer (id, at, reason, to_owner, to_department, clear_target) "
+        "values (1, '2026-12-30 00:00:00', 'r', '乙', '乙部', 0)")
+    sql("insert into transfer_item (transfer_id, vuln_key, status, excel_owner, excel_department) "
+        "values (1, 'k', 'applied', '甲', '甲部')")
+    run("upgrade", "head")
+    assert {"origin_owner", "origin_department"} <= columns()
+    assert sql("select origin_owner, origin_department from transfer_item") == [("甲", "甲部")]
     run("downgrade", "b8c9d0e1f2a3")
     assert not {"synced_batch_id", "synced_override"} & columns()
     run("upgrade", "head")

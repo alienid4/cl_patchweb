@@ -43,14 +43,7 @@ def cross_department_error(db: Session, rows: list, fields: dict, chk: Optional[
 
     def moves_when_cleared() -> bool:
         """部門是指定過的：清掉指定值後會不會變成別部門（Excel 空白也算）。"""
-        if not (c and c.department_override):
-            return False
-        got = batchedit.excel_person(db, f) or {}
-        if "department" in got and _n(got["department"]) != cur:
-            return True
-        if c.department_excel is not None:
-            return _n(c.department_excel) != cur
-        return "department" not in got and bool(cur)   # 沒記到原值＝指定當時 Excel 是空白
+        return bool(c and c.department_override) and _n(_excel_values(db, f)[1]) != cur
 
     if "department" in fields:
         new = _n(fields["department"])
@@ -138,18 +131,10 @@ def _attach_sig(db: Session, key: str) -> list:
     return sorted([a.stored_name, a.uploaded_at.isoformat()] for a in rows)
 
 
-def _excel_values(db: Session, c: Optional[Case], f: Finding) -> tuple:
-    """這筆在資安 Excel 寫的（負責人, 部門）：先看整列原始資料，查不到才用系統記下的原值。"""
-    got = batchedit.excel_person(db, f) or {}
-    out = []
-    for field in ("owner", "department"):
-        if field in got:
-            out.append(got[field])
-        elif c is not None and getattr(c, field + "_override") and getattr(c, field + "_excel") is not None:
-            out.append(getattr(c, field + "_excel"))
-        else:
-            out.append(getattr(f, field))
-    return tuple(out)
+def _excel_values(db: Session, f: Finding) -> tuple:
+    """這筆在資安 Excel 寫的（負責人, 部門）。凡是拿 Excel 值跟轉單值比的地方都走這裡（當批原值，見 cases.src_of）。"""
+    src = cases.src_of(db, f)
+    return src.get("owner"), src.get("department")
 
 
 def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect: dict,
@@ -186,7 +171,7 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                 db.rollback()
                 failed.append({"id": fid, "host": host, "error": "轉單途中被別人改過，這筆沒有轉"})
                 continue
-            excel_owner, excel_dept = _excel_values(db, cases_of(db, key), f0)
+            excel_owner, excel_dept = _excel_values(db, f0)
             if no is None:
                 t = Transfer(at=dt.datetime.now(), username=uname, user_id=uid, by_name=by_name,
                              reason=target["reason"], to_owner=target["owner"],
@@ -217,7 +202,8 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                                 import_batch_id=f0.batch_id, before=before, after=after,
                                 attach_sig=files, audit_id=audit.id,
                                 from_owner=before["owner"], from_department=before["department"],
-                                excel_owner=excel_owner, excel_department=excel_dept, status="applied"))
+                                excel_owner=excel_owner, excel_department=excel_dept,
+                                origin_owner=excel_owner, origin_department=excel_dept, status="applied"))
             db.commit()
             no = number
             linked = "1" if person is not None else ""
@@ -410,9 +396,8 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
                 continue
             before, after = item.before, item.after
             c = cases._get_or_create_case(db, rows[0])
-            same = rows[0].batch_id == item.import_batch_id
-            owner = batchedit._restore_person(db, c, rows, "owner", before, same)
-            dept = batchedit._restore_person(db, c, rows, "department", before, same)
+            owner = batchedit._restore_person(db, c, rows, "owner", before)
+            dept = batchedit._restore_person(db, c, rows, "department", before)
             c.department = dept
             if before["target_date"] != after["target_date"]:
                 c.target_date = batchedit._parse_date(before["target_date"])
@@ -450,9 +435,15 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
 
 
 # ── 重新匯入後：跟資安 Excel 比對 ──
-def judge_excel(db: Session, batch, from_raw: bool = False) -> None:
-    """剛匯入（finding 還是 Excel 原值，套回覆蓋值之前）呼叫；刪批後重比時 from_raw=True，改看整列原始資料。
-    只處理轉過單的弱點：
+def _remember(it: TransferItem, c: Case, batch_id: int) -> None:
+    """清掉指定值之前記下來：刪掉這一批時要原樣補回。"""
+    it.synced_batch_id = batch_id
+    it.synced_override = {"owner": c.owner_override, "department": c.department_override,
+                          "owner_excel": c.owner_excel, "department_excel": c.department_excel}
+
+
+def judge_excel(db: Session, batch) -> None:
+    """跟某一批（剛匯入，或刪批後回到最新的那批）的 Excel 原值比對。只處理轉過單的弱點：
       Excel 已改成跟系統一樣（新負責人與新部門）→ 清掉覆蓋，之後跟著 Excel
       Excel 仍是原負責人與原部門             → 維持轉單值
       其他（第三人／第三單位／只改一半）      → 維持轉單值，標「與 Excel 不一致」
@@ -470,23 +461,19 @@ def judge_excel(db: Session, batch, from_raw: bool = False) -> None:
         c = cases_of(db, k)
         if c is None or not (c.owner_override or c.department_override):
             continue
-        x_owner, x_dept = f.owner, f.department
-        if from_raw:
-            if batchedit.excel_person(db, f) is None:
-                continue   # 沒有原始資料，無從得知 Excel 寫什麼，維持原狀
-            x_owner, x_dept = _excel_values(db, c, f)
+        x_owner, x_dept = _excel_values(db, f)
         excel = (_n(x_owner), _n(x_dept))
-        system = (_n(c.owner_override or f.owner), _n(c.department_override or f.department))
+        system = (_n(c.owner_override or x_owner), _n(c.department_override or x_dept))
         if excel == system:
-            it.synced_batch_id = batch.id
-            it.synced_override = {"owner": c.owner_override, "department": c.department_override}
+            _remember(it, c, batch.id)
             c.owner_override = c.department_override = None
             c.owner_excel = c.department_excel = None
             c.owner, c.department = x_owner, x_dept
             it.status, it.reason, it.conflict_batch_id = "synced", None, None
             db.add(AuditLog(username="系統", action="transfer_synced", target="vuln:%s" % k,
                             detail="資安 Excel 已改成 %s，之後跟著 Excel" % who(x_dept, x_owner)))
-        elif excel == (_n(it.excel_owner), _n(it.excel_department)):
+        elif excel in ((_n(it.excel_owner), _n(it.excel_department)),       # 目前的比對基準
+                       (_n(it.origin_owner), _n(it.origin_department))):     # 轉單當下 Excel 寫的
             it.conflict_batch_id = it.conflict_owner = it.conflict_department = None
         else:
             it.conflict_batch_id = batch.id
@@ -494,27 +481,54 @@ def judge_excel(db: Session, batch, from_raw: bool = False) -> None:
     db.flush()
 
 
-def forget_batch(db: Session, batch_id: int) -> None:
-    """刪掉某批匯入時呼叫（同一個交易、不 commit）：標在那批上的「與 Excel 不一致」改掛到刪完後的最新批
-    （有原始資料的話，之後的重新比對會再校正），再把靠那批追上的轉單補回去。"""
-    new_latest_id = batchedit.latest_batch_id(db)
+def forget_batch(db: Session, batch_id: int, was_latest: bool) -> None:
+    """刪掉某批匯入時呼叫（同一個交易、不 commit）。標在那批上的「與 Excel 不一致」一律清掉
+    （刪的是最新批時，呼叫端會跟回到最新的那批重新比對，該標的會重標）；再處理靠那批清掉指定值的轉單。"""
     for it in _latest_active(db).values():
-        if it.status == "applied" and it.conflict_batch_id == batch_id:
-            it.conflict_batch_id = new_latest_id
-    restore_synced(db, batch_id)
+        if it.conflict_batch_id == batch_id:
+            it.conflict_batch_id = it.conflict_owner = it.conflict_department = None
+    restore_synced(db, batch_id, was_latest)
 
 
-def restore_synced(db: Session, batch_id: int) -> None:
-    """刪掉某批匯入時呼叫（同一個交易、不 commit）：靠那批才判成「Excel 已追上」的轉單，把指定值補回去。
+def _latest_excel(db: Session, key: str) -> Optional[tuple]:
+    """最新一批這筆弱點 Excel 寫的（負責人, 部門）；最新批沒有這筆＝None。"""
+    lb = batchedit.latest_batch_id(db)
+    for f in db.execute(select(Finding).where(Finding.batch_id == lb).order_by(Finding.id)).scalars():
+        if cases.key_str(f) == key:
+            owner, dept = _excel_values(db, f)
+            return _n(owner), _n(dept)
+    return None
+
+
+def restore_synced(db: Session, batch_id: int, was_latest: bool) -> None:
+    """靠某批才判成「Excel 已追上」、或在那批選了「改用 Excel」的轉單，刪那批時怎麼辦（不 commit）：
+    刪最新批＝撤銷剛匯錯的 → 指定值補回去。
+    刪舊批＝最新的資料沒變，只看最新批現在寫什麼：
+      追上的：退回原值才補回；仍是新值就改記最新批；改成別的或那筆不見了就維持跟 Excel。
+      改用 Excel 的（人選過的不推翻）：最新批還是當時那種 Excel 值就改記最新批（之後刪最新批才補得回），否則不再補回。
     之後又轉過單，或又有人指定了負責人／部門的，不動。"""
+    lb = batchedit.latest_batch_id(db)
     for k, it in _latest_active(db).items():
-        if it.status != "synced" or it.synced_batch_id != batch_id:
+        if it.status not in ("synced", "excel") or it.synced_batch_id != batch_id:
             continue
         c = cases_of(db, k)
         if c is None or c.owner_override or c.department_override:
             continue
         ov = it.synced_override or {}
+        if not was_latest:
+            now = _latest_excel(db, k)
+            originals = ((_n(it.excel_owner), _n(it.excel_department)),
+                         (_n(it.origin_owner), _n(it.origin_department)))
+            if it.status == "excel":
+                it.synced_batch_id = lb if now is not None and now not in originals else None
+                continue
+            if now is None or now not in originals:
+                head = db.get(Transfer, it.transfer_id)
+                target = (_n(ov.get("owner") or head.to_owner), _n(ov.get("department") or head.to_department))
+                it.synced_batch_id = lb if now == target else None
+                continue
         c.owner_override, c.department_override = ov.get("owner"), ov.get("department")
+        c.owner_excel, c.department_excel = ov.get("owner_excel"), ov.get("department_excel")
         c.owner = c.owner_override or c.owner
         c.department = c.department_override or c.department
         it.status, it.synced_batch_id, it.synced_override = "applied", None, None
@@ -587,7 +601,9 @@ def resolve(db: Session, user, item_ids: list, choice: str, rows_by_key: dict,
             if choice == "excel":
                 owner, dept = it.conflict_owner, it.conflict_department
                 for f in rows:
+                    cases.keep_src(db, f)
                     f.owner, f.department = owner, dept
+                _remember(it, c, lb_id)
                 c.owner_override = c.department_override = None
                 c.owner_excel = c.department_excel = None
                 c.owner, c.department = owner, dept

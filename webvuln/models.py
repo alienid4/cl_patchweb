@@ -262,6 +262,8 @@ class Finding(Base):
     remark: Mapped[str | None] = mapped_column(Text)
     # 整列原始資料（原欄名→原值），供原封匯出；工具用的對映欄仍各自存於上方以利查詢
     raw: Mapped[dict | None] = mapped_column(JSON)
+    # 當批 Excel 原值 {"owner", "department"}：匯入時存下、之後不改。owner／department 是顯示值＝原值＋系統指定值。
+    excel_src: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
     batch: Mapped["ImportBatch"] = relationship(back_populates="findings")
 
@@ -377,5 +379,7 @@ class TransferItem(Base):
     conflict_department: Mapped[str | None] = mapped_column(String(200))
     synced_batch_id: Mapped[int | None] = mapped_column(Integer)        # 哪一批讓它變「Excel 已追上」（刪那批要補回）
     synced_override: Mapped[dict | None] = mapped_column(JSON)          # 當時清掉的指定值
+    origin_owner: Mapped[str | None] = mapped_column(String(100))       # 轉單當下 Excel 原值（不隨「維持系統的」改）
+    origin_department: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(10), default="applied")  # applied／reverted／synced／excel
     reason: Mapped[str | None] = mapped_column(String(200))             # 沒收回的原因

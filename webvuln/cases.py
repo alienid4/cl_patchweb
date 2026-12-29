@@ -19,7 +19,39 @@ def key_str(f: Finding) -> str:
     return "|".join(query.vuln_key(f))
 
 
-def reconcile(session: Session, batch: ImportBatch) -> dict:
+_PERSON_FIELDS = ("owner", "department")
+
+
+def src_of(session: Session, f: Finding) -> dict:
+    """這一列當批 Excel 寫的負責人／部門。匯入時就存在 f.excel_src；升版前的舊列從整列原始資料推，
+    查不到的欄位：這一列現值就是現行指定值（被指定值改寫過）才用系統記下的原值，否則目前的值就是原值
+    （指定值是後來的批次才設的，舊批沒被改過，不能拿別批的原值蓋它）。只讀不寫。"""
+    if f.excel_src is not None:
+        return f.excel_src
+    from . import batchedit, names
+    got = batchedit.excel_person(session, f) or {}
+    c, looked, out = None, False, {}
+    for field in _PERSON_FIELDS:
+        cur = getattr(f, field)
+        if field in got:
+            out[field] = cur if names.collapse(got[field]) == names.collapse(cur) else got[field]
+            continue
+        if not looked:
+            c, looked = session.execute(select(Case).where(Case.vuln_key == key_str(f))).scalars().first(), True
+        ov = getattr(c, field + "_override") if c is not None else None
+        overwritten = bool(ov) and names.collapse(cur) == names.collapse(ov)
+        out[field] = getattr(c, field + "_excel") if overwritten else cur
+    return out
+
+
+def keep_src(session: Session, f: Finding) -> dict:
+    """要改寫 finding 的負責人／部門之前一定先呼叫：把當批原值固定下來。"""
+    if f.excel_src is None:
+        f.excel_src = src_of(session, f)
+    return f.excel_src
+
+
+def reconcile(session: Session, batch: ImportBatch, commit: bool = True) -> dict:
     """把最新快照對到 case：見到的 upsert 並更新去正規化欄／source_closed；沒見到的標 orphan。
 
     回傳 {created, updated, orphaned} 計數。冪等：同一批重跑結果一致。
@@ -61,50 +93,51 @@ def reconcile(session: Session, batch: ImportBatch) -> dict:
             c.is_orphan = True
             orphaned += 1
 
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     return {"created": created, "updated": updated, "orphaned": orphaned}
 
 
-def apply_owner_overrides(session: Session, batch: ImportBatch, fresh: bool = False) -> int:
-    """把管理員改過的負責人/部門(Case.owner_override/department_override)套回本批 finding。
-    重匯後呼叫→不被 Excel 洗掉。回傳套用筆數(欄位計)。
-    fresh＝剛匯入、finding 還是 Excel 原值：轉過單的弱點先跟 Excel 比對（W26，見 transfers.judge_excel）。"""
+def apply_owner_overrides(session: Session, batch: ImportBatch, fresh: bool = False, commit: bool = True) -> int:
+    """讓本批 finding 的負責人/部門＝當批 Excel 原值＋系統指定值(Case.owner_override/department_override)。
+    重匯後指定值不被 Excel 洗掉；指定值收回／清掉後，回到舊批（刪批）也不會殘留。回傳改到的筆數(欄位計)。
+    fresh＝剛匯入：轉過單的弱點先跟 Excel 比對（W26，見 transfers.judge_excel）。"""
     if fresh:
         from . import transfers
         transfers.judge_excel(session, batch)
-        session.commit()
+        session.flush()
     cs = session.execute(select(Case).where(
         (Case.owner_override.isnot(None)) | (Case.department_override.isnot(None)))).scalars().all()
-    owners = {c.vuln_key: c.owner_override for c in cs if c.owner_override}
-    depts = {c.vuln_key: c.department_override for c in cs if c.department_override}
     by_key = {c.vuln_key: c for c in cs}
-    if not owners and not depts:
-        return 0
     n = 0
     for f in session.execute(select(Finding).where(Finding.batch_id == batch.id)).scalars().all():
-        k = key_str(f)
-        ov = owners.get(k)
-        c = by_key.get(k)
-        if ov and f.owner != ov:
-            if c is not None:
-                c.owner_excel = f.owner   # 記下這次 Excel 原值，清除覆蓋時還原
-            f.owner = ov
-            n += 1
-        dv = depts.get(k)
-        if dv and f.department != dv:
-            if c is not None:
-                c.department_excel = f.department
-            f.department = dv
-            n += 1
-    if n:
+        c = by_key.get(key_str(f))
+        for field in _PERSON_FIELDS:
+            ov = getattr(c, field + "_override") if c is not None else None
+            if ov:
+                original = keep_src(session, f).get(field)
+                setattr(c, field + "_excel", original)   # 清除覆蓋時還原用
+                want = ov
+            elif f.excel_src is not None:
+                want = f.excel_src.get(field)
+            else:
+                continue
+            if getattr(f, field) != want:
+                setattr(f, field, want)
+                n += 1
+    if commit:
         session.commit()
+    else:
+        session.flush()
     return n
 
 
 AUTO_RESOLVE_ACTION = "auto_resolve_submit"
 
 
-def auto_resolve_submitted(session: Session, batch: ImportBatch) -> int:
+def auto_resolve_submitted(session: Session, batch: ImportBatch, commit: bool = True) -> int:
     """匯入新批後，自動解除已有結論的「送審中」（2026-10-19）。冪等：解除過的就不是送審中，不會再處理。
       - 展延送審中：Excel 處置階段變成 首次展延中／例外管理中 → 資安已核准，清掉標記
       - 例外送審中：Excel 處置階段變成 例外管理中 → 資安已核准，清掉標記
@@ -156,7 +189,10 @@ def auto_resolve_submitted(session: Session, batch: ImportBatch) -> int:
                              detail=str(detail), at=now))
         n += 1
     if n:
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     return n
 
 
@@ -167,7 +203,7 @@ def _confirm_text(by, date, basis) -> str:
     return "%s／%s／%s" % (by or "", date.isoformat() if hasattr(date, "isoformat") else (date or ""), basis or "")
 
 
-def auto_resolve_confirmed(session: Session, batch: ImportBatch) -> int:
+def auto_resolve_confirmed(session: Session, batch: ImportBatch, commit: bool = True) -> int:
     """匯入新批後，自動解除「資安已確認結案」（2026-10-28）：最新一批這筆已不是未結案（Excel 終於更新了）
     → 清掉狀態與證據，留操作紀錄（含原本的確認人／日期／依據）。這批沒有這筆（來源消失）→ 留著不動。冪等。"""
     from .models import AuditLog
@@ -194,7 +230,10 @@ def auto_resolve_confirmed(session: Session, batch: ImportBatch) -> int:
                              detail=str(detail), at=now))
         n += 1
     if n:
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     return n
 
 
@@ -245,13 +284,14 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
         ov = (fields["owner"] or "").strip() or None
         targets = latest_rows()
         if ov and not c.owner_override and targets:
-            c.owner_excel = targets[0].owner   # 第一次覆蓋：記下 Excel 原值
+            c.owner_excel = src_of(session, targets[0])["owner"]   # 第一次覆蓋：記下 Excel 原值
         for f in targets:
             if ov:
+                keep_src(session, f)
                 f.owner = ov
                 out["updated"] += 1
-            elif c.owner_override and c.owner_excel is not None:   # 清除覆蓋 → 立刻還原 Excel 原值
-                f.owner = c.owner_excel
+            elif c.owner_override:   # 清除覆蓋 → 立刻還原 Excel 原值
+                f.owner = keep_src(session, f)["owner"]
                 out["updated"] += 1
         c.owner_override = ov
         out["owner"] = ov
@@ -259,14 +299,15 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
         dv = (fields["department"] or "").strip() or None
         targets = latest_rows()
         if dv and not c.department_override and targets:
-            c.department_excel = targets[0].department
+            c.department_excel = src_of(session, targets[0])["department"]
         for f in targets:
             if dv:
+                keep_src(session, f)
                 f.department = dv
-            elif c.department_override and c.department_excel is not None:
-                f.department = c.department_excel
-        if not dv and c.department_override and c.department_excel is not None:
-            c.department = c.department_excel
+            elif c.department_override:
+                f.department = keep_src(session, f)["department"]
+        if not dv and c.department_override:
+            c.department = src_of(session, targets[0])["department"] if targets else c.department_excel
         c.department_override = dv
         c.department = dv or c.department
         out["department"] = dv

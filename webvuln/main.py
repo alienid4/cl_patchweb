@@ -351,6 +351,7 @@ def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_d
         raise HTTPException(status_code=409, detail={
             "code": "latest_changed", "latest_batch_id": cur_id,
             "message": "你確認之後，目前資料剛被換過（有人匯入或刪批），請重新匯入一次再確認"})
+    uname = user.username   # create_batch 會結束目前交易，之後不靠 ORM 物件
     try:
         batch = importer.create_batch(
             db, payload, older=older,
@@ -360,10 +361,14 @@ def import_data(payload: ImportIn, request: Request, db: Session = Depends(get_d
         raise HTTPException(status_code=409, detail={
             "code": "latest_changed", "latest_batch_id": (query.latest_batch(db).id if query.latest_batch(db) else None),
             "message": "你確認之後，目前資料剛被換過（有人匯入或刪批），請重新匯入一次再確認"})
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("匯入寫入失敗")
+        raise HTTPException(status_code=503, detail="資料庫忙碌，請稍後再試")
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()   # 換了新批次 → 先算好開頁快照
     rep = batch.import_report or {}
-    security.log_audit(db, username=user.username, action="import",
+    security.log_audit(db, username=uname, action="import",
                        target=f"batch:{batch.id}",
                        detail=f"{payload.source_file or ''} {batch.row_count}筆"
                               + (f"；舊檔覆蓋已確認（{older['new_date']} < {older['latest_date']}）" if older else "")
@@ -568,12 +573,18 @@ def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_
     if db_path and Path(db_path).exists():
         backup = f"{db_path}.bak-before-delete-batch{batch_id}-{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
         backup_sqlite(db_path, backup)
+    uname = user.username   # delete_batch 會結束目前交易，之後不靠 ORM 物件
     try:
         r = changes.delete_batch(db, batch_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("刪批寫入失敗")
+        kept = "（刪批前的備份 %s 已留著）" % Path(backup).name if backup else ""
+        raise HTTPException(status_code=503, detail="資料庫忙碌，請稍後再試；這次沒有刪除任何資料" + kept)
     r["db_backup"] = backup
-    security.log_audit(db, username=user.username, action="delete_batch", target=f"batch:{batch_id}",
+    security.log_audit(db, username=uname, action="delete_batch", target=f"batch:{batch_id}",
                        detail=f"{r.get('source_file') or ''} {r.get('rows')}筆；備份 {backup}", ip=_client_ip(request))
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()

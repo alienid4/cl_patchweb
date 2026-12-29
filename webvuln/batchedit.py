@@ -135,10 +135,10 @@ def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
         over, excel = name + "_override", name + "_excel"
         if value:
             if not before[over]:
-                after[excel] = before[name]
+                after[excel] = cases.src_of(db, f)[name]
             after[name] = value
-        elif before[over] and before[excel] is not None:
-            after[name] = before[excel]
+        elif before[over]:
+            after[name] = cases.src_of(db, f)[name]
         after[over] = value
     if "note" in fields:
         after["track_note"] = (fields["note"] or "").strip() or None
@@ -315,28 +315,19 @@ def excel_person(db: Session, f: Finding) -> Optional[dict]:
     out = {}
     if unit_col:
         out["department"] = unit or None
-    if owner_col or (unit_col and _DASH.search(_cell(raw.get(unit_col)))):   # 沒有負責人欄、格子裡也沒寫＝認不得
-        out["owner"] = owner if owner and owner != "(未指定)" else None
+    # 有部門欄、沒有負責人欄的表就是單格「部門-人名」：沒有「-」＝Excel 沒寫負責人
+    out["owner"] = owner if owner and owner != "(未指定)" else None
     return out
 
 
-def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict, same_import: bool):
+def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict):
     """還原負責人／部門的系統指定值；沒有指定值時回到「最新一批那一列 Excel 寫的值」。回傳還原後的值。"""
-    over, excel_col = field + "_override", field + "_excel"
-
-    def original(f):
-        got = excel_person(db, f)
-        if got is not None and field in got:
-            return got[field]
-        if getattr(c, over):            # 原始資料查不到這一欄：有指定值時，原值記在 *_excel
-            old = getattr(c, excel_col)
-            return before[field] if old is None and same_import and not before[over] else old
-        return getattr(f, field)        # 沒有指定值時，最新一批上的值就是 Excel 原值
-    originals = [original(f) for f in rows]
+    over = field + "_override"
+    originals = [cases.keep_src(db, f)[field] for f in rows]
     for f, excel in zip(rows, originals):
         setattr(f, field, before[over] or excel)
     setattr(c, over, before[over])
-    setattr(c, excel_col, originals[0])
+    setattr(c, field + "_excel", originals[0])
     return before[over] or originals[0]
 
 
@@ -344,12 +335,11 @@ def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list
     """把一筆改回批次修改前。回傳寫進操作紀錄的內容。"""
     before = item.before
     c = cases._get_or_create_case(db, rows[0])
-    same = rows[0].batch_id == item.import_batch_id
     log: dict = {}
     if "owner" in touched:
-        log["owner"] = _restore_person(db, c, rows, "owner", before, same)
+        log["owner"] = _restore_person(db, c, rows, "owner", before)
     if "department" in touched:
-        value = _restore_person(db, c, rows, "department", before, same)
+        value = _restore_person(db, c, rows, "department", before)
         c.department = value
         log["department"] = value
     if "note" in touched:

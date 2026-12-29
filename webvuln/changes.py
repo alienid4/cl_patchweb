@@ -67,6 +67,8 @@ def eff(f: Finding, field: str):
         v = (_OV.get(field) or {}).get(key(f))
         if v:
             return v
+        if f.excel_src is not None:   # 沒有換人紀錄＝當批 Excel 原值（不看舊批可能殘留的顯示值）
+            return f.excel_src.get(field)
     return getattr(f, field, None)
 
 
@@ -157,13 +159,14 @@ def backfill(session: Session) -> int:
 def delete_batch(session: Session, batch_id: int) -> dict:
     """刪一批匯入（匯錯檔用），連同它造成的變化紀錄；刪的是最新批就讓前一批回到最新。
     之後那一批（如果有）改跟新的前一批重比。呼叫端負責先備份 DB。"""
-    from . import cases
+    from . import batchedit, cases, transfers
+    session.rollback()   # 先結束查詢用的交易；批次清單在拿到寫入鎖之後才讀（否則可能是過期的）
+    batchedit.lock_for_write(session)
     bs = _batches(session)
     ids = [b.id for b in bs]
-    if batch_id not in ids:
-        raise ValueError("找不到這批匯入")
-    if len(bs) < 2:
-        raise ValueError("只剩這一批，不能刪（刪了就沒有資料）")
+    if batch_id not in ids or len(bs) < 2:
+        session.rollback()
+        raise ValueError("找不到這批匯入" if batch_id not in ids else "只剩這一批，不能刪（刪了就沒有資料）")
     i = ids.index(batch_id)
     b = bs[i]
     prev = bs[i - 1] if i > 0 else None
@@ -181,19 +184,20 @@ def delete_batch(session: Session, batch_id: int) -> dict:
     if was_latest and prev is not None:
         prev.is_latest = True
     session.flush()
-    from . import transfers
-    transfers.forget_batch(session, b.id)
+    transfers.forget_batch(session, b.id, was_latest)
     if nxt is not None:
         compute_run(session, nxt, prev)
-    session.commit()
-    if was_latest and prev is not None:
-        cases.reconcile(session, prev)
-    # 轉過單的弱點跟刪完後的最新批重新比對（W26：不一致清單不能因刪批而消失），再套回指定值
+    # 以下到最後的 commit 都在同一個交易：中途出錯整個刪批退回，不會停在半套
+    session.flush()
     latest = session.execute(select(ImportBatch).where(ImportBatch.is_latest.is_(True))).scalars().first()
     if latest is not None:
-        transfers.judge_excel(session, latest, from_raw=True)
-        session.commit()
-        cases.apply_owner_overrides(session, latest)
+        if was_latest:
+            # 回到最新的那批：先還原成它自己的 Excel 原值＋目前的指定值，再對帳、比對
+            cases.apply_owner_overrides(session, latest, commit=False)
+            cases.reconcile(session, latest, commit=False)
+            transfers.judge_excel(session, latest)
+        cases.apply_owner_overrides(session, latest, commit=False)
+    session.commit()
     query._SNAP_CACHE.clear()
     return {"deleted": batch_id, "latest": (prev.id if was_latest and prev else None),
             "rows": b.row_count, "source_file": b.source_file}

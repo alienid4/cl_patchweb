@@ -50,9 +50,10 @@ class Client:
         self.open = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
                                                 urllib.request.ProxyHandler({}))
 
-    def call(self, path: str, body=None):
+    def call(self, path: str, body=None, method=None):
         data = None if body is None else json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": "application/json"},
+                                     method=method)
         try:
             with self.open.open(req, timeout=300) as r:
                 return r.status, json.loads(r.read().decode("utf-8") or "null")
@@ -103,7 +104,7 @@ def main() -> int:
     con = sqlite3.connect(str(db))
     columns = {r[1] for r in con.execute("pragma table_info(transfer_item)")}
     con.close()
-    check("轉單明細新欄位已建立", {"synced_batch_id", "synced_override"} <= columns)
+    check("轉單明細新欄位已建立", {"synced_batch_id", "synced_override", "origin_owner", "origin_department"} <= columns)
 
     # ── alembic 升、降、再升（另一份複本，不影響下面的流程）──
     al_db = work / "alembic.db"
@@ -112,7 +113,9 @@ def main() -> int:
             "sys.path = [p for p in sys.path if os.path.abspath(p or '.') != app]; "
             "from alembic import command; from alembic.config import Config; c = Config(); "
             "c.set_main_option('script_location', os.path.join(app, 'alembic')); "
-            "command.stamp(c, 'a7b8c9d0e1f2'); command.upgrade(c, 'head'); command.downgrade(c, 'b8c9d0e1f2a3'); "
+            "command.stamp(c, 'a7b8c9d0e1f2'); command.upgrade(c, 'head'); command.downgrade(c, 'd0e1f2a3b4c5'); "
+            "command.upgrade(c, 'head'); command.downgrade(c, 'c9d0e1f2a3b4'); "
+            "command.upgrade(c, 'head'); command.downgrade(c, 'b8c9d0e1f2a3'); "
             "command.upgrade(c, 'head'); command.downgrade(c, 'a7b8c9d0e1f2'); "
             "gone = __import__('sqlite3').connect(os.environ['AL_PATH']).execute("
             "\"select count(*) from sqlite_master where name in ('transfer','transfer_item')\").fetchone()[0]; "
@@ -124,6 +127,10 @@ def main() -> int:
     r = subprocess.run([sys.executable, "-c", code], cwd=str(APP), capture_output=True, encoding="utf-8",
                        errors="replace", env=dict(os.environ, WEBVULN_DB_URL="sqlite:///" + al_db.as_posix(),
                                                   AL_PATH=str(al_db)))
+    con = sqlite3.connect(str(db))
+    empty = con.execute("select count(*) from finding where excel_src is null").fetchone()[0]
+    con.close()
+    check("舊資料列都補上 Excel 原值", empty == 0, "" if empty == 0 else "還有 %d 列" % empty)
     check("alembic 升版／降版／再升版", r.returncode == 0, (r.stderr or "")[-400:] if r.returncode else "")
 
     # ── 準備：關寄信與 AD、建演練帳號、挑 20 筆 ──
@@ -250,17 +257,41 @@ def main() -> int:
         check("收回後統計與催辦預覽還原", stats() == s0 and reminder() == m0)
 
         no = transfer()
-        code_, j = c["boss"].call("/api/import", payload)
-        if code_ == 409:
-            latest = j["detail"].get("latest_batch_id")
-            code_, j = c["boss"].call("/api/import", dict(payload, confirm_older=True, confirm_missing_sheets=True,
-                                                          expected_latest_batch_id=latest))
-        check("重新匯入同一份資料", code_ == 200, "" if code_ == 200 else str(j)[:200])
+
+        def reimport():
+            code_, j = c["boss"].call("/api/import", payload)
+            if code_ == 409:
+                latest = j["detail"].get("latest_batch_id")
+                code_, j = c["boss"].call("/api/import", dict(payload, confirm_older=True, confirm_missing_sheets=True,
+                                                              expected_latest_batch_id=latest))
+            check("重新匯入同一份資料", code_ == 200, "" if code_ == 200 else str(j)[:200])
+            return j.get("batch_id") if code_ == 200 else None
+
+        def delete_batch(bid):
+            code_, j = c["boss"].call("/api/batches/%d" % bid, method="DELETE")
+            check("刪掉一批匯入", code_ == 200, "" if code_ == 200 else str(j)[:200])
+
+        second = reimport()
         check("重新匯入後仍是轉單值", visible("winB") == N and visible("winA") == 0 and stats() == s1)
         check("沒有誤判與 Excel 不一致", c["boss"].get("/api/transfers/conflicts")["items"] == [])
         code_, u = c["winA"].call("/api/transfers/%d/undo" % no, {})
         check("重新匯入後整批收回", code_ == 200 and u["reverted"] == N, str(u)[:200])
         check("收回後統計還原", stats() == s0)
+
+        # ── 收回後刪最新批：回到上一批，收回過的轉單不能復活 ──
+        delete_batch(second)
+        check("收回後刪批：仍是原單位", stats() == s0 and visible("winA") == N and visible("winB") == 0)
+
+        # ── 轉單後匯入兩次，刪中間那批（非最新）──
+        no = transfer()
+        middle = reimport()
+        reimport()
+        delete_batch(middle)
+        check("刪舊批後仍是轉單值", stats() == s1 and visible("winB") == N and visible("winA") == 0)
+        check("刪舊批後沒有誤判與 Excel 不一致", c["boss"].get("/api/transfers/conflicts")["items"] == [])
+        code_, u = c["winA"].call("/api/transfers/%d/undo" % no, {})
+        check("刪舊批後整批收回", code_ == 200 and u["reverted"] == N, str(u)[:200])
+        check("最後統計還原", stats() == s0)
         check("演練期間沒有新增寄信紀錄", counts(db)["mail_log"] == before_counts.get("mail_log", 0))
     finally:
         server.terminate()
