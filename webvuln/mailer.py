@@ -12,6 +12,7 @@ dept_admin 操作時只處理自己部門的負責人（範圍由端點限定，
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import smtplib
 from email.header import Header
 from email.mime.text import MIMEText
@@ -22,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import config, names, query
+from .db import safe_error
 from .logic import CLOSE_OPEN, SUBMIT_STALE, overdue_days
 from .query import display_host
 from .models import Finding, MailLog, User
@@ -252,8 +254,10 @@ def send_plan(db: Session, cfg: dict, sender, selected_owners: Optional[list] = 
                            cc=", ".join(cc) if cc else "", mode=mode, status=status,
                            count=count, error=error or None))
             db.commit()
-        except Exception:  # noqa: BLE001 - 紀錄失敗不影響寄信結果
+        except Exception as e:  # noqa: BLE001 - 紀錄失敗不影響寄信結果
             db.rollback()
+            summary["record_pending"] = True
+            logging.getLogger(__name__).error("逐封發信紀錄未寫入：%s", safe_error(e))
 
     try:
         srv = smtplib.SMTP(host, port, timeout=20)
@@ -536,8 +540,10 @@ def send_weekly(db: Session, cfg: dict, today: Optional[dt.date] = None,
             db.add(MailLog(sender="(每週排程)", owner=owner, to=to or "", cc="",
                            mode=mode, status=status, count=0, error=error or None))
             db.commit()
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             db.rollback()
+            summary["record_pending"] = True
+            logging.getLogger(__name__).error("逐封發信紀錄未寫入：%s", safe_error(e))
 
     try:
         srv = smtplib.SMTP(host, port, timeout=20)

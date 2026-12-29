@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -20,10 +21,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import rowkey
+from .db import best_effort
 from .dbbackup import backup_sqlite
 from .logic import CLOSE_OPEN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
+
+_log = logging.getLogger(__name__)
 
 FORMAT = "webvuln-case-backup"
 # confirm_*：資安已確認結案的證據（2026-10-28），跟處理進度一起搬；衝突規則同其他欄
@@ -176,6 +180,9 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
     # （2026-10-05 漏了這步：還原後 221 的資訊架構部仍算進已改到別部門的 6 筆）
     if b:
         from . import cases as _cases
-        rep["overrides_applied"] = _cases.apply_owner_overrides(session, b)
+        def _overrides():
+            rep["overrides_applied"] = _cases.apply_owner_overrides(session, b)
+
+        rep["record_pending"] = not best_effort(session, _log, "還原後套用負責人／部門", _overrides)
     rep["applied"] = True
     return rep

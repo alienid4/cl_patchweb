@@ -8,10 +8,35 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import DB_URL
 from .models import Base
+
+
+def is_busy(e: BaseException) -> bool:
+    msg = str(getattr(e, "orig", None) or "").lower()   # 只看 SQLite 的原始訊息
+    return "database is locked" in msg or "busy" in msg
+
+
+def safe_error(e: BaseException) -> str:
+    """寫進 log／紀錄／告警信用的例外摘要：資料庫錯誤只留類型與 SQLite 原始訊息，不含 SQL 與參數。"""
+    if isinstance(e, SQLAlchemyError):
+        orig = getattr(e, "orig", None)
+        return "%s: %s" % (type(e).__name__, orig) if orig is not None else type(e).__name__
+    return "%s: %s" % (type(e).__name__, str(e)[:200])
+
+
+def best_effort(db: Session, log, what: str, fn, *args, **kwargs) -> bool:
+    """主動作（寄信、commit）已完成後的附帶寫入：失敗只記 log、回 False，不讓它變成主動作失敗。"""
+    try:
+        fn(*args, **kwargs)
+        return True
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        log.error("%s未寫入（%s）：%s", what, "資料庫忙碌" if is_busy(e) else "其他錯誤", safe_error(e))
+        return False
 
 
 def _make_engine(url: str) -> Engine:
@@ -19,6 +44,7 @@ def _make_engine(url: str) -> Engine:
     eng = create_engine(
         url,
         future=True,
+        hide_parameters=True,   # 例外字串／log 不帶 SQL 參數（姓名、信箱、IP）
         connect_args={"check_same_thread": False} if is_sqlite else {},
     )
     if is_sqlite:

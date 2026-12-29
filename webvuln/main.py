@@ -23,7 +23,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
-from .db import SessionLocal, init_db
+from .db import SessionLocal, best_effort, init_db, safe_error
+from .db import is_busy as _is_busy
 from .dbbackup import backup_sqlite
 from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, Transfer, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
@@ -44,11 +45,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="CL_WebVuln 弱點彙總（網頁版）", version="0.1.0", lifespan=lifespan)
 # 回應壓縮：開頁快照 ~5MB 的長文字(Description/Plugin Output)壓縮後約剩兩成，下載最花時間的就是它
 app.add_middleware(GZipMiddleware, minimum_size=1024)
-
-
-def _is_busy(exc: OperationalError) -> bool:
-    msg = str(exc.orig).lower()   # 只看 SQLite 的原始訊息：整串例外含 SQL 參數
-    return "database is locked" in msg or "busy" in msg
 
 
 @app.exception_handler(OperationalError)
@@ -257,6 +253,15 @@ def _one_write(db: Session):
         raise
 
 
+_SAFE_TARGETS = ("batch", "transfer", "count", "week")   # 後面只有編號
+
+
+def _mask_target(target):
+    """log 用：owner:／mail:／user: 等後段可能是姓名、員編、主機，遮掉。"""
+    head, sep, _ = (target or "").partition(":")
+    return target if not sep or head in _SAFE_TARGETS else head + ":***"
+
+
 def _audit_after_commit(db: Session, *, swallow_all: bool = False, **entry) -> bool:
     """主動作（寄信、commit）完成後寫操作紀錄；遇忙不能回 503（使用者重做會重複寄信／重複匯入），
     記 log 後回 True＝紀錄未寫入。swallow_all＝原本就任何資料庫錯誤都照回結果的批次端點。"""
@@ -269,7 +274,8 @@ def _audit_after_commit(db: Session, *, swallow_all: bool = False, **entry) -> b
         db.rollback()
         # 稽核要查得到是誰做的 → 記帳號；不記姓名、信箱、detail，也不記 SQL 參數
         logging.getLogger(__name__).error("操作紀錄未寫入：username=%s action=%s target=%s（%s）",
-                                          entry.get("username"), entry.get("action"), entry.get("target"), e.orig)
+                                          entry.get("username"), entry.get("action"),
+                                          _mask_target(entry.get("target")), e.orig)
         return True
 
 
@@ -313,7 +319,7 @@ def api_login(body: LoginIn, request: Request, response: Response, db: Session =
             db.rollback()
             import logging
             logging.getLogger("webvuln.directory").exception("AD 登入寫名錄失敗：%s", user.username)
-            directory.record_login_failure(db, "%s：%r" % (user.username, e))
+            directory.record_login_failure(db, "%s：%s" % (user.username, safe_error(e)))
     return {"username": user.username, "display_name": user.display_name, "role": user.role}
 
 
@@ -1629,11 +1635,12 @@ def api_send_reminders(body: SendRemindersIn, request: Request, db: Session = De
         summary = mailer.send_plan(db, cfg, user, selected_owners=body.owners, department=dept)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    _audit_after_commit(db, username=getattr(user, "username", None), action="send_reminders",
+    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="send_reminders",
                        detail="sent=%d fallback=%d skipped=%d failed=%d dept=%s" % (
                            summary["sent"], summary["fallback"], summary["skipped"],
                            summary["failed"], dept or "全部"),
                        ip=_client_ip(request))
+    summary["record_pending"] = bool(missed or summary.get("record_pending"))
     return summary
 
 
@@ -2087,10 +2094,11 @@ def api_send_weekly(request: Request, only: str | None = None, db: Session = Dep
         summary = mailer.send_weekly(db, cfg, only_usernames=names)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    _audit_after_commit(db, username=getattr(user, "username", None), action="send_weekly",
+    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="send_weekly",
                        detail="sent=%d skipped=%d failed=%d" % (
                            summary["sent"], summary["skipped"], summary["failed"]),
                        ip=_client_ip(request))
+    summary["record_pending"] = bool(missed or summary.get("record_pending"))
     return summary
 
 
@@ -2241,10 +2249,11 @@ def api_auto_mail_test(body: AutoMailTestIn, request: Request, db: Session = Dep
     if dept not in query.departments(db):
         raise HTTPException(status_code=400, detail="請選擇部門")
     s = automail.sample_test(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs, dept)
-    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_test",
+    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_test",
                        detail="dept=%s to=%s sent=%d failed=%d %s" % (dept, ",".join(addrs), s["sent"], s["failed"],
                                                                      s.get("error") or ""),
                        ip=_client_ip(request))
+    s["record_pending"] = bool(missed or s.get("record_pending"))
     return s
 
 
@@ -2255,10 +2264,11 @@ def api_auto_mail_test_run(body: AutoMailTestIn, request: Request, db: Session =
     addrs = _test_addresses(body, user)
     s = automail.test_run(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs,
                           departments=body.departments)
-    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_test_run",
+    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_test_run",
                        detail="to=%s sent=%d failed=%d skipped=%d %s" % (
                            ",".join(addrs), s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
                        ip=_client_ip(request))
+    s["record_pending"] = bool(missed or s.get("record_pending"))
     return s
 
 
@@ -2277,11 +2287,12 @@ def api_auto_mail_run_now(body: AutoMailRunIn, request: Request, db: Session = D
         s = automail.run_now(db, dt.datetime.now(), getattr(user, "username", None) or "", force=body.force)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    _audit_after_commit(db, username=getattr(user, "username", None), action="auto_mail_run_now",
+    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_run_now",
                        detail="%sforce=%s sent=%d failed=%d skipped=%d %s" % (
                            "[測試模式] " if s["record"]["test_mode"] else "", body.force,
                            s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
                        ip=_client_ip(request))
+    s["record_pending"] = bool(missed or s.get("record_pending"))
     return s
 
 

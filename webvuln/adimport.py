@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Optional
 
@@ -31,9 +32,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, deptmap, mailer, names
+from .db import best_effort
 from .logic import CLOSE_DONE
 from .models import Finding, User
 from .query import latest_batch
+
+_log = logging.getLogger(__name__)
 
 HIST_KEY = "ad_import_history"
 KEEP = 10
@@ -533,7 +537,8 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     rep["batch_id"] = (hist[-1].get("batch_id", 0) if hist else 0) + 1
     rep.pop("token", None)
     db.commit()
-    appsettings.set_json(db, HIST_KEY, (hist + [rep])[-KEEP:])
+    saved = best_effort(db, _log, "AD 名單匯入紀錄", appsettings.set_json, db, HIST_KEY, (hist + [rep])[-KEEP:])
+    rep["record_pending"] = not saved
     return rep
 
 
@@ -590,8 +595,9 @@ def confirm_pick(db: Session, name: str, employee_id: str, batch_id: Optional[in
                                            "manager_email": row["manager_email"], "status": row["manager_status"]})
     rep.setdefault("confirmations", []).append({"name": key, "employee_id": emp, "by": who or "", "at": now.isoformat(timespec="seconds")})
     hist[-1] = rep
-    appsettings.set_json(db, HIST_KEY, hist)
-    return {"report": rep, "user": u.username, "action": action}
+    uname = u.username
+    saved = best_effort(db, _log, "AD 指定員編的匯入紀錄", appsettings.set_json, db, HIST_KEY, hist)
+    return {"report": rep, "user": uname, "action": action, "record_pending": not saved}
 
 
 def summary_text(rep: dict) -> str:

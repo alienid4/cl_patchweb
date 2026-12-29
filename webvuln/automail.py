@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import functools
+import hashlib
 import json
 import logging
 import os
@@ -26,6 +27,7 @@ import smtplib
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Callable, Optional
 
 from sqlalchemy import select, update
@@ -33,6 +35,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, mailer, query, security
+from .db import best_effort, safe_error
 from .logic import PROGRESS_RESCAN, SUBMIT_STALE
 from .models import AppSetting, MailLog, User
 
@@ -307,13 +310,64 @@ def _push_state(db: Session, run: Optional[dict] = None, missed: Optional[dict] 
     appsettings.set_json(db, STATE_KEY, st)
 
 
-def _after_send(db: Session, what: str, who: str, fn: Callable, *args, **kwargs) -> None:
-    """信已經寄出後的紀錄／狀態寫入：寫不進去只記 log，不往外丟（往外丟＝畫面叫人重試 → 重複寄信）。"""
+def _after_send(db: Session, what: str, who: str, fn: Callable, *args, **kwargs) -> bool:
+    """信已經寄出後的紀錄／狀態寫入：寫不進去只記 log、回 False（往外丟＝被當成沒寄出 → 重複寄信）。"""
+    return best_effort(db, log, "寄信後的紀錄（%s，username=%s）" % (what, who), fn, *args, **kwargs)
+
+
+# ── 待補紀錄（P17-3）：寫在資料庫旁邊的小檔，不用搶寫入鎖、重啟也還在；下一次 tick 補寫 ──
+_PENDING: dict = {}   # 檔案寫不了（或記憶體 DB）時的備援
+
+
+def _pending_base(db: Session) -> str:
+    return "%s.automail-pending-" % (db.get_bind().url.database or ":memory:")
+
+
+def _stash(db: Session, name: str, data: dict) -> None:
+    path = _pending_base(db) + name + ".json"
     try:
-        fn(*args, **kwargs)
-    except OperationalError as e:
-        db.rollback()
-        log.error("寄信後的紀錄未寫入：%s username=%s（%s）", what, who, e.orig)
+        if ":memory:" in path:
+            raise OSError("記憶體資料庫")
+        tmp = Path(path + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(tmp, path)
+        _PENDING.pop(path, None)
+    except OSError as e:
+        _PENDING[path] = data
+        log.warning("待補紀錄寫不了檔，只留在記憶體：%s", type(e).__name__)
+
+
+def _stashed(db: Session, name: str) -> Optional[dict]:
+    path = _pending_base(db) + name + ".json"
+    if path in _PENDING:
+        return _PENDING[path]
+    try:
+        v = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) else None
+
+
+def _stash_names(db: Session) -> list:
+    base = _pending_base(db)
+    names = {k[len(base):-5] for k in _PENDING if k.startswith(base)}
+    if ":memory:" not in base:
+        head = Path(base)
+        names |= {p.name[len(head.name):-5] for p in head.parent.glob("*.json") if p.name.startswith(head.name)}
+    return sorted(names)
+
+
+def _unstash(db: Session, name: str) -> None:
+    path = _pending_base(db) + name + ".json"
+    _PENDING.pop(path, None)
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("待補紀錄檔刪不掉（之後會再補寫一次，不會重寄）：%s", type(e).__name__)
+
+
+def _hid(akey: str) -> str:
+    return hashlib.sha1(akey.encode("utf-8")).hexdigest()[:16]
 
 
 # ── 本週認領（防重寄）──
@@ -342,7 +396,8 @@ def _stamp(status: str, at: Optional[dt.datetime]) -> str:
 
 
 def claim_status(db: Session, week: str) -> Optional[str]:
-    return _claim_parts(_claim_raw(db, week))[0]
+    p = _stashed(db, "week-" + week)   # 寄完但還沒寫進資料庫的，以待補紀錄為準
+    return p["status"] if p else _claim_parts(_claim_raw(db, week))[0]
 
 
 def try_claim(db: Session, week: str, status: str, at: Optional[dt.datetime] = None) -> bool:
@@ -696,8 +751,8 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                               "due_text": _due_text(r, today) if sec == SEC_DUE else NODUE_TEXT,
                               "progress_text": _progress_text(r)}
                         it["escalate"] = sec == SEC_DUE and is_escalation(it, today, esc_days)
-                    except Exception:  # noqa: BLE001 - 單列資料怪不擋整輪（記 log 略過該列）
-                        log.exception("auto_mail 組催辦項目失敗，略過：%s", r.get("host"))
+                    except Exception as e:  # noqa: BLE001 - 單列資料怪不擋整輪（記 log 略過該列）
+                        log.error("auto_mail 組催辦項目失敗，略過：%s（%s）", r.get("host"), safe_error(e))
                         continue
                     items.append(it)
                 if not items:
@@ -792,6 +847,7 @@ def deliver(db: Session, email_cfg: dict, jobs: list[dict], sender_label: str,
     include_skipped（只在測試）＝正式會略過的信也寄一份到測試信箱看內容。
     SMTP 連不上不丟例外，記在 summary.error 與每封 MailLog（排程不能因此掛掉）。"""
     s = _empty_summary()
+    s["record_pending"] = False
     from_addr = (email_cfg.get("from_default") or "").strip()
     host = (email_cfg.get("smtp_host") or "").strip()
     test = redirect is not None   # 空清單也算測試（絕不退回正式寄送；2026-10-27）
@@ -815,8 +871,10 @@ def deliver(db: Session, email_cfg: dict, jobs: list[dict], sender_label: str,
                            mode=("test" if test else ("skip" if status == "skip" else job["kind"])),
                            status=status, count=int(job.get("count") or 0), error=(error or None)))
             db.commit()
-        except Exception:  # noqa: BLE001 - 紀錄失敗不影響寄信
+        except Exception as e:  # noqa: BLE001 - 紀錄失敗不影響寄信
             db.rollback()
+            s["record_pending"] = True
+            log.error("逐封發信紀錄未寫入：%s", safe_error(e))
 
     sendable = []
     for job in jobs:
@@ -901,8 +959,8 @@ def run_real(db: Session, now: dt.datetime, trigger: str, who: str,
     label = SCHED_USER if trigger == "schedule" else (who or "(未登入)")
     s = deliver(db, email_cfg, jobs, label + ("[測試模式]" if test_redirect is not None else ""), redirect=test_redirect)
     rec = _run_record(trigger, week, now, s, test_redirect is not None, who)
-    _after_send(db, "寄送紀錄", who, _push_state, db, run=rec)
-    return {**s, "record": rec}
+    saved = _after_send(db, "寄送紀錄", who, _push_state, db, run=rec)
+    return {**s, "record": rec, "record_pending": s["record_pending"] or not saved, "state_pending": not saved}
 
 
 # ── 寄送失敗告警（V2.109；GPT 檢核 #1～#4 改版）──
@@ -956,22 +1014,36 @@ def raise_alert(db: Session, cfg: dict, week: str, key: str, subject: str, body:
           "created": now.isoformat(timespec="seconds"), "status": "pending", "attempts": 0,
           "last_try": None, "error": "", "to": "", "test_mode": False}
     try:
-        db.add(AppSetting(key=akey, value=_dumps(ev)))
-        db.commit()
-    except IntegrityError:
+        if not _insert_alert(db, akey, ev):
+            return None
+    except OperationalError as e:
         db.rollback()
+        _stash(db, "alert-" + _hid(akey), {"week": week, "key": key, "subject": subject, "body": body})
+        log.error("告警事件未建立，下次排程補建：%s", safe_error(e))
         return None
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         db.rollback()
-        log.exception("auto mail alert create failed")
+        log.error("auto mail alert create failed：%s", safe_error(e))
         return None
     return deliver_alert(db, cfg, akey, now)
+
+
+def _insert_alert(db: Session, akey: str, ev: dict) -> bool:
+    try:
+        db.add(AppSetting(key=akey, value=_dumps(ev)))
+        db.commit()
+        return True
+    except IntegrityError:
+        db.rollback()
+        return False
 
 
 def deliver_alert(db: Session, cfg: dict, akey: str, now: dt.datetime) -> Optional[dict]:
     """試寄一個告警事件。先 compare-and-set 成「寄送中」→ 兩個程序不會同時寄同一封。
     測試模式開著 → 只寄測試信箱（告警收件人寫在信件開頭）。回更新後的事件；沒寄（別人在寄／已寄過）回 None。"""
     try:
+        if _stashed(db, "done-" + _hid(akey)):   # 寄過了、只是結果還沒寫進去
+            return None
         raw, ev = _load_alert(db, akey)
         if ev is None or ev.get("status") in _ALERT_FINAL:
             return None
@@ -1022,8 +1094,13 @@ def deliver_alert(db: Session, cfg: dict, akey: str, now: dt.datetime) -> Option
             except Exception as e:  # noqa: BLE001
                 err = "告警信寄不出：%s" % str(e)[:200]
         done = dict(claim, status=status, error=err, to=", ".join(to) if real else "")
-        db.execute(update(AppSetting).where(AppSetting.key == akey).values(value=_dumps(done)))
-        db.commit()
+        try:
+            _write_alert(db, akey, done)
+        except OperationalError as e:
+            db.rollback()
+            _stash(db, "done-" + _hid(akey), {"akey": akey, "done": done})
+            log.error("告警寄送結果未寫入，下次排程補寫：%s", safe_error(e))
+            return done
         if status != "no_recipient" or int(claim["attempts"]) == 1:   # 沒收件人只記第一次，避免每 10 分鐘洗紀錄
             try:
                 if status == "no_recipient":
@@ -1039,10 +1116,15 @@ def deliver_alert(db: Session, cfg: dict, akey: str, now: dt.datetime) -> Option
             _push_state(db, alert={k: done.get(k) for k in ("week", "key", "subject", "to", "status", "error",
                                                               "test_mode", "attempts")} | {"at": done["last_try"]})
         return done
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         db.rollback()
-        log.exception("auto mail alert deliver failed")
+        log.error("auto mail alert deliver failed：%s", safe_error(e))
         return None
+
+
+def _write_alert(db: Session, akey: str, done: dict) -> None:
+    db.execute(update(AppSetting).where(AppSetting.key == akey).values(value=_dumps(done)))
+    db.commit()
 
 
 def list_alerts(db: Session) -> list[tuple]:
@@ -1116,19 +1198,12 @@ def _record_missed(db: Session, cfg: dict, week: str, now: dt.datetime, reason: 
     sched = sched or _sched_dt(cfg, now)
     m = {"week": week, "scheduled": sched.isoformat(timespec="minutes"),
          "detected_at": now.isoformat(timespec="seconds"), "reason": reason}
-    _push_state(db, missed=m)
-    security.log_audit(db, username=SCHED_USER, action=action, target="week:" + week,
-                       detail="排程 %s：%s" % (m["scheduled"], reason))
+    _after_send(db, "漏寄紀錄", SCHED_USER, _push_state, db, missed=m)
+    _after_send(db, "操作紀錄 " + action, SCHED_USER, security.log_audit, db, username=SCHED_USER, action=action,
+                target="week:" + week, detail="排程 %s：%s" % (m["scheduled"], reason))
     raise_alert(db, cfg, week, action.replace("auto_mail_", ""), "【告警】弱點自動寄信 %s 沒有完成" % week,
                 "每週自動寄信（排程 %s）沒有完成：\n%s\n\n請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n"
                 "（本信由弱點彙總系統自動發送）" % (m["scheduled"].replace("T", " "), reason), now)
-
-
-def _mark_formal_sent(db: Session, now: dt.datetime) -> None:
-    try:
-        appsettings.set_json(db, LAST_SENT_KEY, now.isoformat(timespec="seconds"))
-    except Exception:  # noqa: BLE001
-        db.rollback()
 
 
 # 本週算「完成」只有正式寄出（sent）；測試模式寄出（test）不算——正式收件人沒收到（GPT 檢核 #4）
@@ -1155,6 +1230,9 @@ def week_unsent(db: Session, cfg: dict, now: dt.datetime, back: int = 0) -> Opti
     except ValueError:
         pass
     st, at = _claim_parts(_claim_raw(db, week))
+    p = _stashed(db, "week-" + week)
+    if p:
+        st = p["status"]
     if st in _DONE:
         return None
     if st == "running" and at and now - at <= STALE_RUNNING:
@@ -1183,9 +1261,9 @@ def alert_banner(db: Session, now: Optional[dt.datetime] = None) -> list[dict]:
                             "text": "告警信沒寄出（%s）：%s。請打開「自動寄信排程 → 紀錄」查看。" % (
                                 ev.get("error") or ev.get("status"), ev.get("subject") or "")})
                 break
-    except Exception:  # noqa: BLE001 - 橫幅失敗不擋畫面
+    except Exception as e:  # noqa: BLE001 - 橫幅失敗不擋畫面
         db.rollback()
-        log.exception("auto mail banner failed")
+        log.error("auto mail banner failed：%s", safe_error(e))
     return out
 
 
@@ -1204,36 +1282,103 @@ def health_status(db: Session, now: Optional[dt.datetime] = None) -> dict:
             "alerts_undelivered": pending}
 
 
+def _finish_round(db: Session, cfg: dict, now: dt.datetime, week: str, st: str, res: dict, who: str,
+                  alert: Optional[Callable] = None) -> dict:
+    """寄完（或確定失敗）後寫本週狀態、最近寄送時間、告警。先留待補紀錄，全部寫成功才清掉。
+    這裡任何失敗都不改變 st（不會因為紀錄寫不進去就變成「沒寄出」）。"""
+    state_pending = res.pop("state_pending", False)
+    name = "week-" + week
+    _stash(db, name, {"week": week, "status": st, "now": now.isoformat(timespec="seconds"),
+                      "res": {k: res.get(k) for k in ("record", "details", "error")}})
+    ok = _write_round(db, cfg, now, week, st, res, who, alert)
+    if ok and not state_pending:
+        _unstash(db, name)
+    else:
+        res["record_pending"] = True
+    return res
+
+
+def _write_round(db: Session, cfg: dict, now: dt.datetime, week: str, st: str, res: dict, who: str,
+                 alert: Optional[Callable] = None) -> bool:
+    ok = [_after_send(db, "本週狀態 %s=%s" % (week, st), who, _set_claim, db, week, st, now if st == "retry" else None)]
+    if st == "sent":
+        ok.append(_after_send(db, "最近正式寄送時間", who, appsettings.set_json, db, LAST_SENT_KEY,
+                              now.isoformat(timespec="seconds")))
+    if st != "retry":   # 整批寄不出會重試；到截止仍失敗時由 tick → _record_missed 告警
+        ok.append(_after_send(db, "寄送告警", who, alert or (lambda: _alert_for_run(db, cfg, week, now, res))))
+    return all(ok)
+
+
+def _flush_pending(db: Session, cfg: dict, now: dt.datetime) -> None:
+    """把上次寫不進資料庫的紀錄補寫進去；這裡只寫紀錄與建告警，不重寄任何通知信。"""
+    for name in _stash_names(db):
+        data = _stashed(db, name)
+        if data is None:
+            continue
+        try:
+            if name.startswith("week-"):
+                _flush_round(db, cfg, name, data)
+            elif name.startswith("alert-"):
+                akey = _alert_key(data["week"], data["key"])
+                ev = {"week": data["week"], "key": data["key"], "subject": data["subject"], "body": data["body"],
+                      "created": now.isoformat(timespec="seconds"), "status": "pending", "attempts": 0,
+                      "last_try": None, "error": "", "to": "", "test_mode": False}
+                fresh = _insert_alert(db, akey, ev)
+                _unstash(db, name)
+                if fresh:
+                    deliver_alert(db, cfg, akey, now)
+            elif name.startswith("done-"):
+                _write_alert(db, data["akey"], data["done"])
+                _unstash(db, name)
+        except Exception as e:  # noqa: BLE001 - 下次 tick 再補
+            db.rollback()
+            log.error("待補紀錄還寫不進去：%s", safe_error(e))
+
+
+def _flush_round(db: Session, cfg: dict, name: str, data: dict) -> None:
+    week, st, res = data["week"], data["status"], data["res"]
+    now = dt.datetime.fromisoformat(data["now"])
+    if _claim_parts(_claim_raw(db, week))[0] not in (None, "running", "interrupted", "error", st):
+        _unstash(db, name)   # 已被更新的一輪蓋過
+        return
+    rec = res.get("record")
+    saved = True
+    if rec and not any(h.get("at") == rec.get("at") and h.get("trigger") == rec.get("trigger")
+                       for h in get_state(db)["history"]):
+        saved = _after_send(db, "寄送紀錄", rec.get("by") or "", _push_state, db, run=rec)
+    if _write_round(db, cfg, now, week, st, res, (rec or {}).get("by") or "") and saved:
+        _unstash(db, name)
+
+
 def _send_round(db: Session, cfg: dict, now: dt.datetime, week: str, reason: str) -> dict:
     """已認領（running）後寄一輪，依結果把本週標成 sent／test／retry／error。"""
     redirect = cfg["test_addresses"] if cfg.get("test_mode") else None
     test = redirect is not None
+    _unstash(db, "week-" + week)
+    alert = None
     try:
         res = run_real(db, now, "schedule", SCHED_USER, test_redirect=redirect)
         st = _outcome(res, test)
-        _set_claim(db, week, st, now if st == "retry" else None)
-        if st == "sent":
-            _mark_formal_sent(db, now)
-        if st != "retry":   # 整批寄不出會重試；到截止仍失敗時由 tick → _record_missed 告警
-            _alert_for_run(db, cfg, week, now, res)
     except Exception as e:  # noqa: BLE001 - 不讓排程掛掉；本週標 error，不自動重試（避免部分重寄）
         db.rollback()
-        log.exception("auto mail run failed")
-        _set_claim(db, week, "error")
+        msg = safe_error(e)[:300]
+        log.error("auto mail run failed：%s", msg)
+        st = "error"
         rec = {"week": week, "at": now.isoformat(timespec="seconds"), "trigger": "schedule", "by": SCHED_USER,
-               "test_mode": test, "sent": 0, "failed": 0, "skipped": 0,
-               "error": str(e)[:300], "summary": []}
-        _push_state(db, run=rec)
-        res = {"error": str(e)[:300], "record": rec}
-        raise_alert(db, cfg, week, "error", "【告警】弱點自動寄信 %s 執行出錯，本週沒有寄出" % week,
-                    "每週自動寄信執行時出錯（本週標為錯誤，不會自動重寄）：\n%s\n\n"
-                    "請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n（本信由弱點彙總系統自動發送）" % str(e)[:300],
-                    now)
+               "test_mode": test, "sent": 0, "failed": 0, "skipped": 0, "error": msg, "summary": []}
+        saved = _after_send(db, "寄送紀錄", SCHED_USER, _push_state, db, run=rec)
+        res = {"error": msg, "record": rec, "state_pending": not saved}
+
+        def alert():
+            raise_alert(db, cfg, week, "error", "【告警】弱點自動寄信 %s 執行出錯，本週沒有寄出" % week,
+                        "每週自動寄信執行時出錯（本週標為錯誤，不會自動重寄）：\n%s\n\n"
+                        "請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n（本信由弱點彙總系統自動發送）" % msg, now)
+    res = _finish_round(db, cfg, now, week, st, res, SCHED_USER, alert)
     r = res["record"]
-    security.log_audit(db, username=SCHED_USER, action="auto_mail_run", target="week:" + week,
-                       detail="%ssent=%d failed=%d skipped=%d %s" % (
-                           "[測試模式] " if test else "", r["sent"], r["failed"], r["skipped"],
-                           r.get("error") or ""))
+    _after_send(db, "操作紀錄 auto_mail_run", SCHED_USER, security.log_audit, db, username=SCHED_USER,
+                action="auto_mail_run", target="week:" + week,
+                detail="%ssent=%d failed=%d skipped=%d %s" % (
+                    "[測試模式] " if test else "", r["sent"], r["failed"], r["skipped"], r.get("error") or ""))
     return {"action": "send", "reason": reason, "result": res}
 
 
@@ -1258,8 +1403,8 @@ def _rules_stale(db: Session) -> Optional[str]:
         rv = getattr(b, "rules_version", None)
         if rv != _lg.RULES_VERSION:
             return "最新一批資料的判斷規則版本（%s）跟系統（%s）不同，尚未重算" % (rv or "未記錄", _lg.RULES_VERSION)
-    except Exception:  # noqa: BLE001
-        log.exception("rules version check failed")
+    except Exception as e:  # noqa: BLE001
+        log.error("rules version check failed：%s", safe_error(e))
     return None
 
 
@@ -1268,13 +1413,16 @@ def tick(db: Session, now: Optional[dt.datetime] = None) -> dict:
     now = now or dt.datetime.now()
     with _full_scope():
         cfg = get_settings(db)
+        _flush_pending(db, cfg, now)   # 上次寫不進去的紀錄先補
         try:   # 告警補寄、上週漏寄偵測：失敗不影響本週寄送
             retry_alerts(db, cfg, now)
             _check_last_week(db, cfg, now)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             db.rollback()
-            log.exception("auto mail alert housekeeping failed")
+            log.error("auto mail alert housekeeping failed：%s", safe_error(e))
         week = iso_week(now.date())
+        if _stashed(db, "week-" + week):   # 寄信已做完、紀錄還沒補上：不可標中斷、不可再寄
+            return {"action": "idle", "reason": "寄信已完成，紀錄待補"}
         raw = _claim_raw(db, week)
         st, at = _claim_parts(raw)
         # 寄送中卡太久＝程序中途死掉：標中斷、記一筆，不自動重寄（可能已寄出一部分）
@@ -1323,10 +1471,12 @@ def run_now(db: Session, now: dt.datetime, who: str, force: bool = False) -> dic
     stale = _rules_stale(db)
     if stale:
         raise ValueError(stale + "；請重新整理首頁讓系統重算後再寄")
+    _flush_pending(db, cfg, now)
+    pending = _stashed(db, "week-" + week)
     claimed = try_claim(db, week, "running", now)
     if not claimed:
         raw = _claim_raw(db, week)
-        st = _claim_parts(raw)[0]
+        st = pending["status"] if pending else _claim_parts(raw)[0]
         if st in ("missed", "retry"):
             if not _cas_claim(db, week, raw, _stamp("running", now)):
                 raise ValueError("本週狀態剛被改變，請重新整理後再試")
@@ -1334,20 +1484,15 @@ def run_now(db: Session, now: dt.datetime, who: str, force: bool = False) -> dic
             raise ValueError("本週已處理過（%s），若確定要再寄一次請勾「強制」" % st)
         else:
             _set_claim(db, week, "running", now)
+    _unstash(db, "week-" + week)   # 新的一輪蓋掉舊的待補紀錄
     redirect = cfg["test_addresses"] if cfg.get("test_mode") else None
     try:
         res = run_real(db, now, "run_now", who, test_redirect=redirect)
     except Exception:
         db.rollback()
-        _set_claim(db, week, "error")
+        _after_send(db, "本週狀態 %s=error" % week, who, _set_claim, db, week, "error")
         raise
-    st = _outcome(res, redirect is not None)
-    _after_send(db, "本週狀態 %s=%s" % (week, st), who, _set_claim, db, week, st, now if st == "retry" else None)
-    if st == "sent":
-        _mark_formal_sent(db, now)
-    if st != "retry":
-        _after_send(db, "寄送告警", who, _alert_for_run, db, cfg, week, now, res)
-    return res
+    return _finish_round(db, cfg, now, week, _outcome(res, redirect is not None), res, who)
 
 
 @_scoped
@@ -1359,8 +1504,8 @@ def test_run(db: Session, now: dt.datetime, who: str, addresses: list[str],
     jobs = build_jobs(db, cfg, email_cfg, now.date(), departments=departments)
     s = deliver(db, email_cfg, jobs, (who or "(未登入)") + "[完整測試]", redirect=addresses)
     rec = _run_record("test_run", iso_week(now.date()), now, s, True, who)
-    _after_send(db, "寄送紀錄", who, _push_state, db, run=rec, set_last=False)
-    return {**s, "record": rec}
+    saved = _after_send(db, "寄送紀錄", who, _push_state, db, run=rec, set_last=False)
+    return {**s, "record": rec, "record_pending": s["record_pending"] or not saved}
 
 
 @_scoped
@@ -1425,8 +1570,8 @@ def _loop(factory: Callable[[], Session], interval: int) -> None:
                 tick(db, dt.datetime.now())
             finally:
                 db.close()
-        except Exception:  # noqa: BLE001 - 排程永不讓 app 掛掉
-            log.exception("auto mail tick failed")
+        except Exception as e:  # noqa: BLE001 - 排程永不讓 app 掛掉
+            log.error("auto mail tick failed：%s", safe_error(e))
         time.sleep(interval)
 
 

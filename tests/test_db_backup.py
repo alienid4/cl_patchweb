@@ -29,6 +29,8 @@ APP = Path(__file__).resolve().parents[1]
 # 掃描原則：寧可多報。凡是能開到、讀到、複製到檔案的寫法一律列出，不猜路徑是不是資料庫；
 # 確定碰不到資料庫的才放進白名單：(檔名, 函式, 寫法) → 理由。
 ALLOWED: dict[tuple[str, str, str], str] = {
+    ("automail.py", "_stashed", ".read_text"):
+        "讀資料庫旁邊的待補紀錄小檔 <資料庫檔名>.automail-pending-*.json（P17-3），不是資料庫檔本身",
     ("main.py", "api_download_attachment", "FileResponse"):
         "下載佐證附件：路徑是上傳資料夾裡的附件實體檔（attachments 產生的檔名），不是資料庫",
     ("seedtest.py", "_password", "open"):
