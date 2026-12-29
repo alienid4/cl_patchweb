@@ -1823,6 +1823,7 @@
       result.appendChild(U.el('div', { style: 'font-weight:700;color:#1a7f4b;margin:10px 0 4px', text: '預覽（還沒有改任何資料）：會轉 ' + p.will_change + ' 筆／' + p.hosts + ' 台' }));
       result.appendChild(U.el('div', { text: '本來就是這位負責人與部門 ' + p.unchanged + ' 筆、沒權限 ' + p.no_permission + ' 筆、找不到 ' + p.failed.length + ' 筆。' }));
       result.appendChild(U.el('div', { style: 'background:#fff4e5;border:1px solid #f0a33a;color:#8a4b00;border-radius:6px;padding:6px 10px;margin:8px 0;text-align:left', text: p.notice }));
+      if (p.no_mail_notice) result.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700;margin:0 0 8px;text-align:left', text: p.no_mail_notice }));
       if (p.same_name_warning) {
         sameAck = U.el('input', { type: 'checkbox' });
         result.appendChild(U.el('label', { style: 'display:flex;gap:8px;align-items:center;color:#c0392b;font-weight:700;margin:0 0 8px' },
@@ -1857,7 +1858,7 @@
         if (!res.ok) { UI.toast(j.detail || '轉單失敗', 'error'); reset(); return; }
         if (j.partial) UI.toast(j.message, 'error');
         else UI.toast((j.transfer_no ? '轉單第 ' + j.transfer_no + ' 號：' : '') + '已轉 ' + j.changed + ' 筆' +
-          (j.failed.length ? ('，沒轉 ' + j.failed.length + ' 筆：' + (j.failed[0].error || '')) : '') + '。' + j.notice, j.failed.length ? 'error' : 'success');
+          (j.failed.length ? ('，沒轉 ' + j.failed.length + ' 筆：' + (j.failed[0].error || '')) : '') + '。' + j.notice + (j.no_mail_notice ? ('。' + j.no_mail_notice) : ''), j.failed.length || j.no_mail_notice ? 'error' : 'success');
         UI.closeModal(); if (onDone) onDone();
       } catch (e) { UI.toast('轉單時發生錯誤', 'error'); reset(); }
     });

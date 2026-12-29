@@ -62,6 +62,8 @@ _ENSURE_COLUMNS = {
                          ("absent_count", "INTEGER DEFAULT 0"), ("login_conflict", "VARCHAR(300)")],
     # rules_version／import_report：規則版本與匯入檢核報告（V2.110，見 importcheck.py）
     "import_batch": [("rules_version", "VARCHAR(40)"), ("import_report", "JSON")],
+    # 整批轉單（W26）：刪掉讓轉單「追上 Excel」的那批時要補回指定值
+    "transfer_item": [("synced_batch_id", "INTEGER"), ("synced_override", "JSON")],
 }
 
 

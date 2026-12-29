@@ -1109,7 +1109,8 @@ def api_transfer_preview(body: TransferIn, db: Session = Depends(get_db),
     return {"requested": len(body.ids), "unique": plan["unique"], "will_change": len(items),
             "unchanged": unchanged, "hosts": len(hosts), "no_permission": len(plan["skipped"]),
             "skipped": plan["skipped"], "failed": plan["failed"], "items": items, "expect": expect,
-            "same_name_warning": t["warning"], "notice": transfers.EXCEL_NOTICE}
+            "same_name_warning": t["warning"], "notice": transfers.EXCEL_NOTICE,
+            "no_mail_notice": transfers.no_mail_notice(db, t)}
 
 
 @app.post("/api/transfers")
@@ -1142,6 +1143,7 @@ def api_transfer(body: TransferIn, request: Request, db: Session = Depends(get_d
     r["skipped"] = plan["skipped"]
     r["failed"] = plan["failed"] + r["failed"]
     r["notice"] = transfers.EXCEL_NOTICE
+    r["no_mail_notice"] = transfers.no_mail_notice(db, target)
     if r["transfer_no"] is not None:
         try:
             security.log_audit(db, username=getattr(user, "username", None), action="transfer_bulk",
@@ -1619,6 +1621,7 @@ _ACTION_LABEL = {
     "transfer_undo": "收回轉單",
     "transfer_resolve": "處理與 Excel 不一致",
     "transfer_synced": "資安 Excel 已更新，轉單值改跟 Excel",
+    "transfer_restored": "刪掉匯入，恢復轉單值",
     "attach_add": "上傳佐證文件",
     "attach_bulk": "批次上傳佐證文件",
     "attach_del": "刪除佐證文件",

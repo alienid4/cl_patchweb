@@ -100,6 +100,10 @@ def main() -> int:
     after_counts = counts(db)
     check("升版後舊表筆數不變", all(after_counts.get(t) == n for t, n in before_counts.items()))
     check("新表已建立", {"transfer", "transfer_item"} <= set(after_counts))
+    con = sqlite3.connect(str(db))
+    columns = {r[1] for r in con.execute("pragma table_info(transfer_item)")}
+    con.close()
+    check("轉單明細新欄位已建立", {"synced_batch_id", "synced_override"} <= columns)
 
     # ── alembic 升、降、再升（另一份複本，不影響下面的流程）──
     al_db = work / "alembic.db"
@@ -108,7 +112,8 @@ def main() -> int:
             "sys.path = [p for p in sys.path if os.path.abspath(p or '.') != app]; "
             "from alembic import command; from alembic.config import Config; c = Config(); "
             "c.set_main_option('script_location', os.path.join(app, 'alembic')); "
-            "command.stamp(c, 'a7b8c9d0e1f2'); command.upgrade(c, 'head'); command.downgrade(c, 'a7b8c9d0e1f2'); "
+            "command.stamp(c, 'a7b8c9d0e1f2'); command.upgrade(c, 'head'); command.downgrade(c, 'b8c9d0e1f2a3'); "
+            "command.upgrade(c, 'head'); command.downgrade(c, 'a7b8c9d0e1f2'); "
             "gone = __import__('sqlite3').connect(os.environ['AL_PATH']).execute("
             "\"select count(*) from sqlite_master where name in ('transfer','transfer_item')\").fetchone()[0]; "
             "command.upgrade(c, 'head'); sys.exit(0 if gone == 0 else 3)")

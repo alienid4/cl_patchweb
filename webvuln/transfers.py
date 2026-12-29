@@ -17,6 +17,7 @@ from . import batchedit, cases, config, directory, logic, names, query
 from .models import Attachment, AuditLog, Case, Finding, Transfer, TransferItem, User
 
 REASON_MAX = 300
+ADMIN_TOUCHED = "之後又被改過，請用轉單改回"
 EXCEL_NOTICE = "資安的 Excel 仍是原負責人，請另外通知資安更新"
 # 轉單之後出現這些操作紀錄＝這筆「被人動過」，不能自助收回
 _TOUCH_ACTIONS = ("set_overlay", "attach_add", "attach_del", "transfer", "transfer_undo", "transfer_resolve")
@@ -39,17 +40,26 @@ def cross_department_error(db: Session, rows: list, fields: dict, chk: Optional[
     cur = _n(f.department)
     c = cases_of(db, cases.key_str(f))
     hint = "請改用清單上的「轉單」（負責人和部門一起換）"
+
+    def moves_when_cleared() -> bool:
+        """部門是指定過的：清掉指定值後會不會變成別部門（Excel 空白也算）。"""
+        if not (c and c.department_override):
+            return False
+        got = batchedit.excel_person(db, f) or {}
+        if "department" in got and _n(got["department"]) != cur:
+            return True
+        if c.department_excel is not None:
+            return _n(c.department_excel) != cur
+        return "department" not in got and bool(cur)   # 沒記到原值＝指定當時 Excel 是空白
+
     if "department" in fields:
         new = _n(fields["department"])
-        if not new:   # 清空＝回到 Excel 的部門
-            new = _n(c.department_excel) if c and c.department_override and c.department_excel is not None else cur
-        if new != cur:
+        if moves_when_cleared() if not new else new != cur:   # 清空＝回到 Excel 的部門
             return "這裡不能把弱點改到別的部門，" + hint
     if "owner" in fields:
         new = _n(fields["owner"])
         if not new:
-            if (c and c.owner_override and c.department_override and c.department_excel is not None
-                    and _n(c.department_excel) != cur):
+            if c and c.owner_override and moves_when_cleared():
                 return "這筆的部門是指定過的，只清掉負責人會改一半，" + hint
         elif new != _n(f.owner) and directory.active(db):
             person = (chk or {}).get("person")
@@ -111,6 +121,17 @@ def same_name_warning(db: Session, owner: str, person) -> str:
     return "有同名的人「%s」：同名的另一位也會看得到、改得到" % owner if others else ""
 
 
+def no_mail_notice(db: Session, target: dict) -> str:
+    """新負責人寄得到信嗎（群組信箱／本人帳號或名錄信箱）；寄不到回提示字串。"""
+    from . import mailer
+    if (getattr(target["person"], "email", None) or "").strip():
+        return ""
+    rule = mailer.resolve_recipients(db, target["owner"], target["department"], {})["rule"]
+    if rule in ("群組", "本人"):
+        return ""
+    return "以下新負責人沒有信箱，催辦可能寄不到：%s" % target["owner"]
+
+
 # ── 轉單 ──
 def _attach_sig(db: Session, key: str) -> list:
     rows = db.execute(select(Attachment).where(Attachment.vuln_key == key)).scalars().all()
@@ -139,7 +160,7 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
     by_name = getattr(user, "display_name", None) or uname
     person = target["person"]
     emp = getattr(person, "employee_id", None)
-    lb_id = batchedit.latest_batch_id(db)
+    batch_of = {k: r[0].batch_id for k, r in rows_by_key.items()}   # 呼叫端讀清單時的那一批
     db.rollback()
     changed, failed, hosts = 0, [], set()
     no, linked, stopped = None, "", 0
@@ -148,7 +169,7 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
         try:
             batchedit.lock_for_write(db)
             rows = rows_by_key[key]
-            if batchedit.latest_batch_id(db) != lb_id:
+            if batchedit.latest_batch_id(db) != batch_of[key]:
                 db.rollback()
                 failed.append({"id": fid, "error": "轉單途中資料換了一批，這筆沒有轉"})
                 continue
@@ -330,18 +351,20 @@ def detail(db: Session, user, see_all: bool, t: Transfer, open_mode: bool) -> Op
 
 
 # ── 整批收回 ──
-def _touched(db: Session, item: TransferItem, f: Finding) -> str:
+def _touched(db: Session, item: TransferItem, f: Finding, admin: bool) -> str:
     now = batchedit.state(db, f)
     changed = [batchedit.FIELD_LABEL[g] for g, keys in batchedit.GROUPS.items()
                if any(now[k] != item.after[k] for k in keys)]
     if _attach_sig(db, item.vuln_key) != [list(x) for x in (item.attach_sig or [])]:
         changed.append("附件")
     if changed:
-        return "之後又被改過（%s），請管理員處理" % "、".join(changed)
+        return ADMIN_TOUCHED if admin else "之後又被改過（%s），請管理員處理" % "、".join(changed)
     later = db.execute(select(AuditLog.id).where(
         AuditLog.id > (item.audit_id or 0), AuditLog.target == "vuln:%s" % item.vuln_key,
         AuditLog.action.in_(_TOUCH_ACTIONS)).limit(1)).scalar()
-    return "之後又被動過，請管理員處理" if later else ""
+    if not later:
+        return ""
+    return ADMIN_TOUCHED if admin else "之後又被動過，請管理員處理"
 
 
 def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -> dict:
@@ -351,7 +374,7 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
     admin = _is_super(user)
     my_dept = _n(getattr(user, "department", None))
     todo = [(it.id, it.vuln_key, it.host, it.name) for it in items_of(db, no) if it.status != "reverted"]
-    lb_id = batchedit.latest_batch_id(db)
+    batch_of = {k: r[0].batch_id for k, r in rows_by_key.items()}   # 呼叫端讀清單時的那一批
     db.rollback()
     reverted, kept, stopped = 0, [], 0
     for done, (item_id, key, host, name) in enumerate(todo):
@@ -364,8 +387,9 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
                 db.commit()
                 continue
             rows = rows_by_key.get(key)
+            lb_id = batchedit.latest_batch_id(db)
             why = ""
-            if not rows or batchedit.latest_batch_id(db) != lb_id:
+            if not rows or batch_of[key] != lb_id:
                 why = "已不在最新一批資料裡"
             elif not admin and _n(item.from_department) != my_dept:
                 why = "這筆原本不是你部門的，請管理員處理"
@@ -378,7 +402,7 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
             else:
                 for f in rows:
                     db.refresh(f)
-                why = _touched(db, item, rows[0])
+                why = _touched(db, item, rows[0], admin)
             if why:
                 item.reason = why[:200]
                 db.commit()
@@ -426,8 +450,9 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
 
 
 # ── 重新匯入後：跟資安 Excel 比對 ──
-def judge_excel(db: Session, batch) -> None:
-    """只在「剛匯入、finding 還是 Excel 原值」時呼叫（套回覆蓋值之前）；只處理轉過單的弱點：
+def judge_excel(db: Session, batch, from_raw: bool = False) -> None:
+    """剛匯入（finding 還是 Excel 原值，套回覆蓋值之前）呼叫；刪批後重比時 from_raw=True，改看整列原始資料。
+    只處理轉過單的弱點：
       Excel 已改成跟系統一樣（新負責人與新部門）→ 清掉覆蓋，之後跟著 Excel
       Excel 仍是原負責人與原部門             → 維持轉單值
       其他（第三人／第三單位／只改一半）      → 維持轉單值，標「與 Excel 不一致」
@@ -445,20 +470,57 @@ def judge_excel(db: Session, batch) -> None:
         c = cases_of(db, k)
         if c is None or not (c.owner_override or c.department_override):
             continue
-        excel = (_n(f.owner), _n(f.department))
+        x_owner, x_dept = f.owner, f.department
+        if from_raw:
+            if batchedit.excel_person(db, f) is None:
+                continue   # 沒有原始資料，無從得知 Excel 寫什麼，維持原狀
+            x_owner, x_dept = _excel_values(db, c, f)
+        excel = (_n(x_owner), _n(x_dept))
         system = (_n(c.owner_override or f.owner), _n(c.department_override or f.department))
         if excel == system:
+            it.synced_batch_id = batch.id
+            it.synced_override = {"owner": c.owner_override, "department": c.department_override}
             c.owner_override = c.department_override = None
             c.owner_excel = c.department_excel = None
-            c.owner, c.department = f.owner, f.department
+            c.owner, c.department = x_owner, x_dept
             it.status, it.reason, it.conflict_batch_id = "synced", None, None
             db.add(AuditLog(username="系統", action="transfer_synced", target="vuln:%s" % k,
-                            detail="資安 Excel 已改成 %s，之後跟著 Excel" % who(f.department, f.owner)))
+                            detail="資安 Excel 已改成 %s，之後跟著 Excel" % who(x_dept, x_owner)))
         elif excel == (_n(it.excel_owner), _n(it.excel_department)):
             it.conflict_batch_id = it.conflict_owner = it.conflict_department = None
         else:
             it.conflict_batch_id = batch.id
-            it.conflict_owner, it.conflict_department = f.owner, f.department
+            it.conflict_owner, it.conflict_department = x_owner, x_dept
+    db.flush()
+
+
+def forget_batch(db: Session, batch_id: int) -> None:
+    """刪掉某批匯入時呼叫（同一個交易、不 commit）：標在那批上的「與 Excel 不一致」改掛到刪完後的最新批
+    （有原始資料的話，之後的重新比對會再校正），再把靠那批追上的轉單補回去。"""
+    new_latest_id = batchedit.latest_batch_id(db)
+    for it in _latest_active(db).values():
+        if it.status == "applied" and it.conflict_batch_id == batch_id:
+            it.conflict_batch_id = new_latest_id
+    restore_synced(db, batch_id)
+
+
+def restore_synced(db: Session, batch_id: int) -> None:
+    """刪掉某批匯入時呼叫（同一個交易、不 commit）：靠那批才判成「Excel 已追上」的轉單，把指定值補回去。
+    之後又轉過單，或又有人指定了負責人／部門的，不動。"""
+    for k, it in _latest_active(db).items():
+        if it.status != "synced" or it.synced_batch_id != batch_id:
+            continue
+        c = cases_of(db, k)
+        if c is None or c.owner_override or c.department_override:
+            continue
+        ov = it.synced_override or {}
+        c.owner_override, c.department_override = ov.get("owner"), ov.get("department")
+        c.owner = c.owner_override or c.owner
+        c.department = c.department_override or c.department
+        it.status, it.synced_batch_id, it.synced_override = "applied", None, None
+        db.add(AuditLog(username="系統", action="transfer_restored", target="vuln:%s" % k,
+                        detail="刪掉匯錯的匯入，恢復轉單第 %d 號指定的 %s" % (
+                            it.transfer_id, who(c.department, c.owner))))
     db.flush()
 
 
@@ -509,7 +571,8 @@ def resolve(db: Session, user, item_ids: list, choice: str, rows_by_key: dict,
             it = db.get(TransferItem, item_id)
             db.refresh(it)
             rows = rows_by_key.get(x["vuln_key"])
-            if not rows or it.status != "applied" or it.conflict_batch_id != batchedit.latest_batch_id(db):
+            lb_id = batchedit.latest_batch_id(db)
+            if not rows or rows[0].batch_id != lb_id or it.status != "applied" or it.conflict_batch_id != lb_id:
                 db.rollback()
                 failed.append({"item_id": item_id, "error": "資料剛被改過，請重新整理"})
                 continue

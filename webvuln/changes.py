@@ -180,12 +180,20 @@ def delete_batch(session: Session, batch_id: int) -> dict:
     session.flush()
     if was_latest and prev is not None:
         prev.is_latest = True
+    session.flush()
+    from . import transfers
+    transfers.forget_batch(session, b.id)
     if nxt is not None:
         compute_run(session, nxt, prev)
     session.commit()
     if was_latest and prev is not None:
         cases.reconcile(session, prev)
-        cases.apply_owner_overrides(session, prev)
+    # 轉過單的弱點跟刪完後的最新批重新比對（W26：不一致清單不能因刪批而消失），再套回指定值
+    latest = session.execute(select(ImportBatch).where(ImportBatch.is_latest.is_(True))).scalars().first()
+    if latest is not None:
+        transfers.judge_excel(session, latest, from_raw=True)
+        session.commit()
+        cases.apply_owner_overrides(session, latest)
     query._SNAP_CACHE.clear()
     return {"deleted": batch_id, "latest": (prev.id if was_latest and prev else None),
             "rows": b.row_count, "source_file": b.source_file}

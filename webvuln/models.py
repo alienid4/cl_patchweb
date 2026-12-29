@@ -375,5 +375,7 @@ class TransferItem(Base):
     conflict_batch_id: Mapped[int | None] = mapped_column(Integer)      # 有值＝那一批 Excel 寫成第三人
     conflict_owner: Mapped[str | None] = mapped_column(String(100))
     conflict_department: Mapped[str | None] = mapped_column(String(200))
+    synced_batch_id: Mapped[int | None] = mapped_column(Integer)        # 哪一批讓它變「Excel 已追上」（刪那批要補回）
+    synced_override: Mapped[dict | None] = mapped_column(JSON)          # 當時清掉的指定值
     status: Mapped[str] = mapped_column(String(10), default="applied")  # applied／reverted／synced／excel
     reason: Mapped[str | None] = mapped_column(String(200))             # 沒收回的原因

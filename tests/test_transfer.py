@@ -457,6 +457,168 @@ def test_twenty_rows_stats_and_reminder_preview(client, engine, monkeypatch):
         assert s.query(MailLog).count() == 0          # 全程沒有寄信
 
 
+# ── 獨立檢查第 1 輪（W26-2）──
+def _latest_id(engine):
+    from webvuln.models import ImportBatch
+    with _db(engine) as s:
+        return s.query(ImportBatch.id).filter(ImportBatch.is_latest.is_(True)).scalar()
+
+
+def _delete_batch(client, batch_id):
+    r = client.delete("/api/batches/%d" % batch_id)
+    assert r.status_code == 200, r.text
+
+
+def _item(engine):
+    from webvuln.models import TransferItem
+    with _db(engine) as s:
+        return s.query(TransferItem).order_by(TransferItem.id).first()
+
+
+def _xrow(ip, owner="王大明", dept=A, **kw):
+    """帶整列原始資料的列（跟真的匯入一樣；刪批後重新比對靠它）。"""
+    return _row(ip, owner, dept, raw={"部門": dept, "負責人": owner}, **kw)
+
+
+GOOD = [_row("h1"), _row("h2"), _row("h3"), _row("z1", "陳丙", C)]
+XGOOD = [_xrow("h1"), _xrow("h2"), _xrow("h3"), _xrow("z1", "陳丙", C)]
+
+
+def _h1(client):
+    f = _by_host(client)["h1"]
+    return f["department"], f["owner"]
+
+
+def test_deleting_synced_batch_restores_transfer(client, engine, world):
+    """F1：匯錯檔讓轉單被判成「Excel 已追上」，刪掉那批要把轉單值補回來。"""
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    _login(client, "boss")
+    _import(client, [_xrow("h1", "李小華", B)] + XGOOD[1:])
+    assert _item(engine).status == "synced"
+    _delete_batch(client, _latest_id(engine))
+    assert _item(engine).status == "applied"
+    assert _h1(client) == (B, "李小華")
+    _import(client, XGOOD)
+    assert _h1(client) == (B, "李小華")
+    assert _item(engine).status == "applied"
+    _login(client, "winA")
+    assert _undo(client, no).json()["reverted"] == 1
+
+
+def test_deleting_middle_synced_batch_keeps_later_confirmation(client, engine, world):
+    """F1：刪的是舊批、最新批仍寫新負責人 → 仍然跟著 Excel；再刪最新批才回到轉單值。"""
+    _transfer(client, [world["h1"]])
+    _login(client, "boss")
+    caught = [_xrow("h1", "李小華", B)] + XGOOD[1:]
+    _import(client, caught)
+    first = _latest_id(engine)
+    _import(client, caught + [_xrow("n1")])
+    _delete_batch(client, first)
+    assert _item(engine).status == "synced" and _h1(client) == (B, "李小華")
+    _delete_batch(client, _latest_id(engine))
+    assert _item(engine).status == "applied" and _h1(client) == (B, "李小華")
+
+
+def test_import_between_reading_rows_and_writing_is_refused(client, engine, world, monkeypatch):
+    """F2：讀完清單後換了一批，不能寫到舊的那批上。"""
+    from webvuln import main
+    p = _preview(client, [world["h1"]]).json()
+    orig = main._latest_rows
+    done = []
+
+    def hooked(db):
+        rows = orig(db)
+        if not done:
+            done.append(1)
+            db.rollback()
+            _login(client, "boss")
+            _import(client, GOOD)
+            _login(client, "winA")
+        return rows
+    monkeypatch.setattr(main, "_latest_rows", hooked)
+    r = client.post("/api/transfers", json=_body([world["h1"]], expect=p["expect"])).json()
+    assert r["changed"] == 0 and "換了一批" in r["failed"][0]["error"], r
+
+
+def test_undo_refused_when_batch_changes_after_reading_rows(client, engine, world, monkeypatch):
+    from webvuln import main
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    orig = main._latest_rows
+    done = []
+
+    def hooked(db):
+        rows = orig(db)
+        if not done:
+            done.append(1)
+            db.rollback()
+            _login(client, "boss")
+            _import(client, GOOD)
+            _login(client, "winA")
+        return rows
+    monkeypatch.setattr(main, "_latest_rows", hooked)
+    r = _undo(client, no).json()
+    assert r["reverted"] == 0 and "最新一批" in r["kept"][0]["reason"], r
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_conflict_survives_batch_delete(client, engine, world, resolved):
+    """F3：刪最新批後，前一批仍是第三人 → 照樣列在不一致、不能被收回。"""
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    _login(client, "boss")
+    row, good = (_xrow, XGOOD) if resolved else (_row, GOOD)   # 有／沒有原始資料都要守住
+    third = [row("h1", "陳丙", C)] + good[1:]
+    _import(client, third)
+    _import(client, (good if resolved else third) + [row("n1")])
+    _delete_batch(client, _latest_id(engine))
+    items = client.get("/api/transfers/conflicts").json()["items"]
+    assert [x["excel"] for x in items] == ["%s／陳丙" % C]
+    assert _h1(client) == (B, "李小華")
+    _login(client, "winA")
+    r = _undo(client, no).json()
+    assert r["reverted"] == 0 and "不一致" in r["kept"][0]["reason"], r
+
+
+@pytest.mark.parametrize("payload", [{"set_department": True, "department": ""},
+                                     {"set_owner": True, "owner": ""}])
+def test_blank_excel_department_cannot_be_half_cleared(client, engine, world, payload):
+    """F4：Excel 部門空白的弱點轉單後，只清一半要擋。"""
+    _login(client, "boss")
+    _import(client, [_row("h1", "王大明", None)] + GOOD[1:])
+    _transfer(client, [_by_host(client)["h1"]["id"]])
+    _login(client, "winB")
+    r = client.post("/api/findings/%d/overlay" % _by_host(client)["h1"]["id"], json=payload)
+    assert r.status_code == 400 and "轉單" in r.json()["detail"], r.text
+    assert _h1(client) == (B, "李小華")
+
+
+def test_current_behavior_owner_can_reassign_own_row_until_w23(client, engine, world):
+    """F5：現況，W23 收緊——名錄沒啟用時，負責人本人可把自己名下的負責人欄改成別部門的人；部門欄擋。"""
+    _login(client, "u_wang")
+    u = "/api/findings/%d/overlay" % world["h1"]
+    assert client.post(u, json={"set_department": True, "department": B}).status_code == 400
+    assert client.post(u, json={"set_owner": True, "owner": "李小華"}).status_code == 200
+    with _db(engine) as s:
+        c = s.query(Case).filter(Case.host == "h1").first()
+        assert c.owner_override == "李小華" and not c.department_override
+
+
+def test_new_owner_without_mail_is_announced(client, engine, world):
+    """F6"""
+    expected = "以下新負責人沒有信箱，催辦可能寄不到：無信箱"
+    p = _preview(client, [world["h1"]], owner="無信箱").json()
+    assert p["no_mail_notice"] == expected
+    assert _preview(client, [world["h1"]]).json()["no_mail_notice"] == ""
+    assert _transfer(client, [world["h1"]], owner="無信箱")["no_mail_notice"] == expected
+
+
+def test_admin_is_told_to_transfer_back_when_touched(client, engine, world):
+    """F7"""
+    no = _transfer(client, [world["h1"]])["transfer_no"]
+    _login(client, "boss")
+    client.post("/api/findings/%d/overlay" % _by_host(client)["h1"]["id"], json={"set_note": True, "note": "x"})
+    assert _undo(client, no).json()["kept"][0]["reason"] == "之後又被改過，請用轉單改回"
+
+
 # ── 資料庫升版 ──
 def test_alembic_upgrade_downgrade_upgrade(tmp_path):
     # 沒裝 alembic 的直譯器略過（先把目前資料夾移出搜尋路徑，免得把 APP/alembic 資料夾當成套件）
@@ -485,8 +647,18 @@ def test_alembic_upgrade_downgrade_upgrade(tmp_path):
             return set(inspect(eng).get_table_names())
         finally:
             eng.dispose()
+    def columns():
+        eng = create_engine(url)
+        try:
+            return {c["name"] for c in inspect(eng).get_columns("transfer_item")}
+        finally:
+            eng.dispose()
     run("upgrade", "head")
     assert {"transfer", "transfer_item"} <= tables()
+    run("downgrade", "b8c9d0e1f2a3")
+    assert not {"synced_batch_id", "synced_override"} & columns()
+    run("upgrade", "head")
+    assert {"synced_batch_id", "synced_override"} <= columns()
     run("downgrade", "a7b8c9d0e1f2")
     assert not {"transfer", "transfer_item"} & tables() and "batch_edit" in tables()
     run("upgrade", "head")
