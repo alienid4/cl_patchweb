@@ -26,7 +26,7 @@ from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, d
 from .db import SessionLocal, init_db, safe_error
 from .db import is_busy as _is_busy
 from .dbbackup import backup_sqlite
-from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, Transfer, User, UserSession
+from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, SheetColumns, Transfer, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
@@ -609,6 +609,44 @@ def api_finding_history(finding_id: int, db: Session = Depends(get_db),
     if f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
     return changes.history(db, finding_id, show_files=_key_ok(user, _latest_rows(db).get(cases.key_str(f)), db))
+
+
+# 非本人名下（同部門）只給清單本來就看得到的欄位（角色設計建議「一般使用者看同部門別人名下」）。
+# 用「可給的欄名」而不是「要遮的欄名」：掃描報告換欄名、多出新欄時預設不給。比對前去空白、不分大小寫。
+_RAW_PEER_COLS = {
+    "host", "內部hostip", "標的ip", "ip", "網址", "資產名稱", "主機", "port", "destinationport",
+    "name", "風險項目", "發現", "標的", "auditname", "外部情資", "弱點名稱", "pluginid",
+    "發現嚴重性", "findingseverity", "riskseverity", "severity", "風險等級", "grade", "風險", "risk", "嚴重度",
+    "負責單位", "部門", "負責人", "負責人員",
+    "修補期限", "改善期限", "預計完成日期", "改善完成日", "首次展延上限", "首次展延期限", "例外核准期限",
+    "預計完成日", "修補完成日", "結案狀態", "改善狀況", "結案日期",
+}
+
+
+@app.get("/api/findings/{finding_id}/raw")
+def api_finding_raw(finding_id: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
+    """清單點一列看 Excel 原始整列。改得了這筆（本人／部門窗口／管理員）看全部；
+    一般使用者看同部門別人名下的只給清單欄位；其他 403。"""
+    f = db.get(Finding, finding_id)
+    if f is None:
+        raise HTTPException(status_code=404, detail="弱點不存在")
+    b = query.latest_batch(db)
+    if b is None or f.batch_id != b.id:
+        raise HTTPException(status_code=409, detail="資料已換批，請重新整理頁面")
+    full = _scope_ok(user, f, db)
+    if not full:
+        dept = (getattr(user, "department", None) or "").strip()
+        if config.canon_role(getattr(user, "role", "")) != config.ROLE_USER or not dept or f.department != dept:
+            raise HTTPException(status_code=403, detail="權限不足：只能看你負責（或你部門）的弱點")
+    raw = f.raw or {}
+    sc = db.execute(select(SheetColumns).where(SheetColumns.batch_id == b.id,
+                                               SheetColumns.sheet_key == f.sheet_key)).scalars().first()
+    cols = [c for c in (sc.columns if sc else []) if c in raw]
+    cols += [c for c in raw if c not in set(cols)]
+    cols = [c for c in cols if str(c).strip() or raw[c] not in (None, "")]   # 沒欄名的空白欄不列
+    shown = cols if full else [c for c in cols if "".join(str(c).split()).lower() in _RAW_PEER_COLS]
+    return {"id": f.id, "host": query.display_host(f), "name": f.name, "plugin_id": f.plugin_id,
+            "fields": [[c, raw[c]] for c in shown], "masked": [c for c in cols if c not in set(shown)]}
 
 
 @app.delete("/api/batches/{batch_id}")

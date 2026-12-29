@@ -54,6 +54,7 @@
     var wb = XLSX.utils.book_new();
     snap.sheets.forEach(function (s) {
       var ws = XLSX.utils.json_to_sheet(s.rows, { header: s.columns });
+      if (s.ids) ws['!ids'] = s.ids;   // 每列的 finding id（點清單看原始資料用）
       XLSX.utils.book_append_sheet(wb, ws, String(s.name || 'sheet').slice(0, 31));
     });
     return wb;
@@ -139,7 +140,7 @@
       var meta = null;
       try { var mr = await fetch('/api/snapshot-meta'); if (mr.ok) meta = await mr.json(); } catch (e) {}
       // 快取鍵含換人指紋：系統上改了負責人／部門，總覽才會跟著更新（2026-10-06 總覽停在 300、週報 294）
-      var key = (meta && meta.batch_id != null) ? ('b' + meta.batch_id + '|' + (meta.imported_at || '') + '|' + (meta.ov_sig || '')) : null;
+      var key = (meta && meta.batch_id != null) ? ('b' + meta.batch_id + '|' + (meta.imported_at || '') + '|' + (meta.ov_sig || '') + '|ids') : null;   // |ids：升版前存的快照沒有列編號，不沿用
       var snap = null;
       if (key) { try { snap = await idbGet(key); } catch (e) {} }   // 命中快取＝秒開，不下載
       if (!snap) {
@@ -2315,8 +2316,10 @@
 
   // 看這一筆的「原始資料」(原始 Excel 整列，26~28 欄；資安維護，唯讀)
   function showRawModal(row) {
+    // row.fields＝[[欄名, 值]]（伺服器給的，保留 Excel 欄序）；沒有就用 row.raw
     var raw = (row && row.raw) ? row.raw : {};
-    var keys = Object.keys(raw);
+    var pairs = (row && row.fields) || Object.keys(raw).map(function (k) { return [k, raw[k]]; });
+    var keys = pairs.map(function (p) { return p[0]; });
     var box = U.el('div');
     if (!keys.length) {
       box.appendChild(U.el('p', { class: 'empty-hint', text: '這筆沒有原始資料（可能是舊批次匯入前的資料）。' }));
@@ -2325,14 +2328,15 @@
       var table = U.el('table', { class: 'tracking-table' });
       table.appendChild(U.el('thead', {}, [U.el('tr', {}, [U.el('th', { text: '欄位' }), U.el('th', { text: '值' })])]));
       var tb = U.el('tbody');
-      keys.forEach(function (k) {
+      pairs.forEach(function (p) {
         tb.appendChild(U.el('tr', {}, [
-          U.el('td', { text: k, style: 'white-space:nowrap;font-weight:600;color:#355' }),
-          U.el('td', { text: raw[k] == null ? '' : String(raw[k]) }),
+          U.el('td', { text: p[0], style: 'white-space:nowrap;font-weight:600;color:#355' }),
+          U.el('td', { text: p[1] == null ? '' : String(p[1]), style: 'white-space:pre-wrap;word-break:break-word' }),
         ]));
       });
       table.appendChild(tb); box.appendChild(table);
     }
+    if (row && row.note) box.insertBefore(U.el('p', { class: 'empty-hint', text: row.note }), box.firstChild);
     // 這筆的歷程（匯入變化＋系統操作），放在原始資料上面（2026-10-07）
     if (row && row.id && !row.readonly) {
       var hb = U.el('div', { style: 'margin-bottom:12px' }, [U.el('div', { text: '歷程', style: 'font-weight:700;color:#0f5f35;margin-bottom:4px' }),
@@ -2353,6 +2357,20 @@
     }
     UI.openModal('原始資料 — ' + (row.host || '') + ' / ' + (row.name || row.plugin_id || ''), box, { stack: true });
   }
+  // 查詢／下鑽清單點一列（ui-common.js buildDetailTable）：原始資料一律向伺服器要，看得到哪些欄由伺服器決定
+  async function openRawRecord(rec) {
+    if (!rec || rec.fid == null) { UI.toast('這份畫面資料是剛從本機檔案讀的，重新整理頁面後即可查看原始資料', 'info'); return; }
+    try {
+      var r = await fetch('/api/findings/' + rec.fid + '/raw', { cache: 'no-store' });
+      var j = await r.json().catch(function () { return {}; });
+      if (!r.ok) { UI.toast(r.status === 401 ? '請先登入才能看原始資料' : (j.detail || '讀取失敗（' + r.status + '）'), 'error'); return; }
+      var masked = (j.masked || []).length;
+      showRawModal({ host: j.host, name: j.name, plugin_id: j.plugin_id, fields: j.fields,
+        id: masked ? null : j.id,   // 歷程含備註內容：非本人名下的列不帶
+        note: masked ? '這筆不在你名下，有 ' + masked + ' 個欄位（描述、掃描佐證、備註等）不顯示。' : '' });
+    } catch (e) { UI.toast('讀取失敗，請稍後再試', 'error'); }
+  }
+  UI.openRawRecord = openRawRecord;
   // 一列「操作」欄：固定有 🔍(看原始)，可寫入時再加 ✏️(編輯)
   function opsCell(row, onEditDone) {
     var ops = U.el('td', { style: 'white-space:nowrap' });   // 🔍 ✏️ 並排，不疊兩行

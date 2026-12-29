@@ -637,14 +637,15 @@ def _count_total(raw: dict) -> Optional[int]:
     return None
 
 
-def _collapse_counted(rows: list) -> list:
+def _collapse_counted(rows: list, ids: Optional[list] = None, ids_out: Optional[list] = None) -> list:
     """把「計數字串」展開出來的重複列收回原本那一列。
 
     為什麼：匯入時「中*4 低*2」這種列被(刻意)展開成 6 筆、每筆都帶同一份原始列。
     快照若照存回前端，前端重組 Excel 再解析時每一列又會再展開一次（6 列 × 6 = 36），
     2026-10-05 實測第 9 表：Excel 28 列 → DB 136 筆 → 畫面 1042 筆。
     規則：連續且內容完全相同的 L 列，若該列計數總和為 n(>1) 且 L 是 n 的倍數，收成 L/n 列
-    （Excel 本來就有兩列一模一樣時也保得住）；對不上就原樣不動，寧可不收也不要收錯。"""
+    （Excel 本來就有兩列一模一樣時也保得住）；對不上就原樣不動，寧可不收也不要收錯。
+    ids／ids_out：跟 rows 一一對應的 finding id，收合後保留的列把 id 依序放進 ids_out。"""
     out: list = []
     i = 0
     while i < len(rows):
@@ -655,6 +656,8 @@ def _collapse_counted(rows: list) -> list:
         n = _count_total(rows[i]) if isinstance(rows[i], dict) else None
         keep = run // n if (n and n > 1 and run % n == 0) else run
         out.extend(rows[i] for _ in range(keep))
+        if ids is not None:
+            ids_out.extend(ids[i:i + keep])
         i = j + 1
     return out
 
@@ -854,24 +857,28 @@ def snapshot(session: Session, light: bool = False) -> dict:
         select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all()
     order: list[str] = []
     by: dict[str, list] = {}
+    fids: dict[str, list] = {}
     ov_o, ov_d = _overrides(session)
     conf = _confirmed_keys(session)
     for f in findings:
         k = f.sheet_key or "未分類"
         if k not in by:
             by[k] = []
+            fids[k] = []
             order.append(k)
         by[k].append(_with_overrides(f, ov_o, ov_d, conf))
+        fids[k].append(f.id)
     sheets = []
     for k in order:
-        rows = _collapse_counted(by[k])
+        ids: list = []   # 每一列的 finding id（不放進列內容：點清單看原始資料用）
+        rows = _collapse_counted(by[k], fids[k], ids)
         cols = scs.get(k) or ([c for c in rows[0].keys() if c != _CONF_MARK] if rows else [])
         cols, rows = _patch_confirmed(cols, rows)   # 資安已確認結案 → 總覽跟週報同一套（2026-10-28）
         cols, rows = _drop_blank_columns(cols, rows)
         dropped: list = []
         if light:
             cols, rows, dropped = _drop_heavy_columns(cols, rows)
-        sheets.append({"name": k, "columns": cols, "rows": rows, "omitted": dropped})
+        sheets.append({"name": k, "columns": cols, "rows": rows, "ids": ids, "omitted": dropped})
     return {"source_file": b.source_file, "batch_id": b.id,   # batch_id：一致性自檢比對同一批用（V2.110）
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "light": light, "sheets": sheets}
