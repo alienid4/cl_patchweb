@@ -6,7 +6,8 @@ owner_token／認領完整原值），寫入交易一律 BEGIN IMMEDIATE。
 逐封 mail_log.status：pending → sending → ok／partial／failed／uncertain；uncertain、sending 可人工改 confirmed。
 輪 mail_run.status：sending → done／aborted／interrupted；aborted、interrupted 結清後可轉 done。
 
-本模組尚未接到任何端點或排程（工作單 C、D 接線）。告警、漏寄清單、操作紀錄由呼叫端依回傳值處理。
+本模組尚未接到任何端點或排程（工作單 C、D 接線）。對帳造成本週中斷時，漏寄清單與操作紀錄由 reconcile 自己寫；
+告警由呼叫端處理（可由資料補建）。
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from . import automail
 from .db import safe_error
-from .models import AppSetting, MailLog, MailRun
+from .models import AppSetting, AuditLog, MailLog, MailRun
 
 log = logging.getLogger("webvuln.mailrun")
 
@@ -35,6 +36,8 @@ OPEN_STATUSES = ("pending", "sending", "uncertain")     # 未結清
 INITIAL_STATUSES = ("pending", "skip", "failed")        # 開輪時可寫的狀態（L1、L2、L2b）
 RESULT_STATUSES = ("ok", "partial", "failed", "uncertain")   # 寄後（L5～L8）
 ERROR_KINDS = ("smtp", "config")
+MISSED_KEEP = 30                                         # 同 automail._push_state 的上限
+INTERRUPTED_REASON = "寄送中斷（程序中途停止），未自動重寄；請看發信紀錄確認後再決定是否手動寄出"
 
 
 class OpenRefused(Exception):
@@ -337,8 +340,12 @@ def finish_run(db: Session, run_id: int, owner_token: str, now: dt.datetime, car
 
 
 # ── 人工確認（L9、L10；端點在第二段）──
-def confirm_item(db: Session, run_id: int, item_id: int, now: dt.datetime) -> str:
-    """回 confirmed／already／refused。輪仍在 sending 時一律 refused（停滯的輪呼叫端要先對帳）。"""
+def confirm_item(db: Session, run_id: int, item_id: int, now: dt.datetime,
+                 on_confirm: Optional[Callable[[Session], None]] = None) -> str:
+    """回 confirmed／already／refused。輪仍在 sending 時一律 refused（停滯的輪呼叫端要先對帳）。
+
+    on_confirm(db)：只在這次真的改成 confirmed 時、於同一交易內呼叫（寫操作紀錄用），不得 commit；
+    丟例外則整筆不成立。"""
     with write_tx(db):
         run = _run_row(db, run_id)
         if run is None or run.status == "sending":
@@ -351,6 +358,8 @@ def confirm_item(db: Session, run_id: int, item_id: int, now: dt.datetime) -> st
                                                                  MailLog.run_id == run_id)).scalar()
             return "already" if now_status == "confirmed" else "refused"
         _after_change(db, run_id, now)
+        if on_confirm is not None:
+            on_confirm(db)
     return "confirmed"
 
 
@@ -395,12 +404,35 @@ def _scan(db: Session, now: dt.datetime) -> tuple:
     return stale, orphans, legacy
 
 
+def _record_interrupted(db: Session, week: str, now: dt.datetime) -> None:
+    """本週認領被對帳改成 interrupted：同一交易寫漏寄清單與操作紀錄。呼叫端漏接回傳值也不會漏記
+    （認領一改掉，之後的對帳就看不到這件事了）。不用 automail._push_state／security.log_audit：它們自己 commit。"""
+    cfg = automail.get_settings(db)
+    missed = {"week": week, "scheduled": automail._sched_dt(cfg, now).isoformat(timespec="minutes"),
+              "detected_at": now.isoformat(timespec="seconds"), "reason": INTERRUPTED_REASON}
+    where = AppSetting.key == automail.STATE_KEY
+    value = db.execute(select(AppSetting.value).where(where)).scalar()   # 只取欄位值，不吃 ORM 快取
+    try:
+        state = json.loads(value) if value else {}
+    except ValueError:
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    state["missed"] = ([missed] + list(state.get("missed") or []))[:MISSED_KEEP]
+    new = json.dumps(state, ensure_ascii=False)
+    if not db.execute(update(AppSetting).where(where).values(value=new)).rowcount:
+        db.add(AppSetting(key=automail.STATE_KEY, value=new))
+    db.add(AuditLog(username=automail.SCHED_USER, action="auto_mail_interrupted", target="week:" + week,
+                    detail="排程 %s：%s" % (missed["scheduled"], missed["reason"])))
+    db.flush()
+
+
 def reconcile(db: Session, now: dt.datetime) -> dict:
     """對帳：掃所有類別、所有週的停滯輪與沒收掉的認領；心跳新鮮的輪不碰。沒事做就不取寫鎖。
 
     回 {"runs": [(run_id, 新狀態)], "legacy": 有無走舊版認領兜底, "week_interrupted": 本週認領是否被改成
     interrupted, "week_run_id": 造成它的輪（舊版認領為 None）}。
-    week_interrupted 為 True 時，呼叫端要寫漏寄清單、操作紀錄、告警。"""
+    week_interrupted 為 True 時，漏寄清單與操作紀錄已在同一交易寫好（呼叫端不要再寫），只剩告警由呼叫端處理。"""
     out = {"runs": [], "legacy": False, "week_interrupted": False, "week_run_id": None}
     if not any(_scan(db, now)):
         return out
@@ -428,6 +460,8 @@ def reconcile(db: Session, now: dt.datetime) -> dict:
             _claim_moved(run, raw)
         if legacy and automail._cas_claim(db, this_week, legacy, "interrupted", commit=False):
             out["legacy"] = out["week_interrupted"] = True
+        if out["week_interrupted"]:
+            _record_interrupted(db, this_week, now)
     return out
 
 

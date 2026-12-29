@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from webvuln import appsettings, automail, mailrun
 from webvuln.mailrun import Item, Mail, Result
-from webvuln.models import MailLog, MailRun
+from webvuln.models import AuditLog, MailLog, MailRun
 
 NOW = dt.datetime(2026, 10, 26, 8, 0)     # 2026-W44 週一
 WEEK = "2026-W44"
@@ -698,3 +698,100 @@ def test_write_lock_is_taken_before_first_read(session, engine, fast_busy):
 
     open_auto(session, check=_check)
     assert seen == ["database is locked"]
+
+
+# ── 本週中斷：漏寄清單與操作紀錄跟認領改動同一交易（審查 M1）──
+def interrupted_records(db):
+    missed = automail.get_state(db)["missed"]
+    audits = db.execute(select(AuditLog.target).where(AuditLog.action == "auto_mail_interrupted")).scalars().all()
+    return [m["week"] for m in missed], audits
+
+
+def _stuck_run(db):
+    o = open_auto(db)
+    start(db, o, "a")
+    put(db, o, "a", "ok")          # 有寄成一封，停住才算 interrupted
+
+
+def _stuck_legacy(db):
+    automail.try_claim(db, WEEK, "running", NOW)
+
+
+@pytest.mark.parametrize("stuck", [_stuck_run, _stuck_legacy])
+def test_reconcile_records_interrupted_without_caller(session, engine, stuck):
+    """像催辦端點那樣只呼叫對帳、不看回傳值，漏寄清單與操作紀錄也要在。"""
+    appsettings.set_json(session, automail.STATE_KEY, {"history": [{"week": LAST_WEEK}], "missed": []})
+    stuck(session)
+    mailrun.reconcile(session, LATE)
+    mailrun.reconcile(session, LATE)                        # 再跑不重複記
+    with Session(engine) as other:
+        assert interrupted_records(other) == ([WEEK], ["week:" + WEEK])
+        st = automail.get_state(other)
+        assert st["history"] == [{"week": LAST_WEEK}]       # 其他內容不動
+        m = st["missed"][0]
+        assert m["scheduled"] == "2026-10-26T08:00" and m["detected_at"] == LATE.isoformat() and "中斷" in m["reason"]
+
+
+def test_reconcile_no_record_for_other_week_or_error(session):
+    old = open_auto(session, keys=("a", "b"), week=LAST_WEEK, now=NOW - dt.timedelta(days=7))
+    start(session, old, "a", NOW - dt.timedelta(days=7))
+    put(session, old, "a", "ok")
+    mailrun.reconcile(session, LATE)
+    assert claim(session, LAST_WEEK) == "interrupted" and interrupted_records(session) == ([], [])
+
+
+@pytest.mark.parametrize("stuck", [_stuck_run, _stuck_legacy])
+def test_reconcile_record_failure_rolls_back_everything(session, monkeypatch, stuck):
+    stuck(session)
+    before = automail._claim_raw(session, WEEK)
+
+    def _boom(**kw):
+        raise RuntimeError("寫不進操作紀錄")
+
+    monkeypatch.setattr(mailrun, "AuditLog", _boom, raising=False)
+    with pytest.raises(RuntimeError):
+        mailrun.reconcile(session, LATE)
+    assert automail._claim_raw(session, WEEK) == before and interrupted_records(session) == ([], [])
+    assert all(r.status == "sending" for r in session.execute(select(MailRun.__table__)))
+
+
+# ── 審查 M2 ──
+def test_late_writeback_does_not_touch_running_claim(session):
+    """最新鏈已被接手、本週認領又是 running（別人正在寄）→ 舊執行緒晚回寫不得改認領。"""
+    o = open_auto(session, keys=("a",))
+    start(session, o, "a")
+    mailrun.reconcile(session, LATE)
+    assert automail._cas_claim(session, WEEK, automail._claim_raw(session, WEEK), "running|2026-10-26T08:31:00")
+    put(session, o, "a", "ok", LATE)
+    assert rows(session, o.run_id) == {"a": "ok"}
+    assert automail._claim_raw(session, WEEK) == "running|2026-10-26T08:31:00" and last_sent(session) is None
+
+
+def test_before_send_refused_after_finish(session):
+    """收尾後同一持有者不得再標 sending。"""
+    o = open_auto(session, keys=("a", "b"))
+    mailrun.finish_run(session, o.run_id, o.owner_token, NOW)
+    assert run_of(session, o.run_id).owner_token == o.owner_token
+    assert not mailrun.before_send(session, o.run_id, o.owner_token, o.item_ids["a"], LATE)
+    assert rows(session, o.run_id) == {"a": "pending", "b": "pending"}
+    assert run_of(session, o.run_id).heartbeat_at == NOW
+
+
+# ── 人工確認的同交易掛點 ──
+def test_confirm_hook_runs_in_same_transaction(session):
+    o = open_auto(session, keys=("a",))
+    send(session, o, Smtp(TimeoutError()), keys=("a",))
+
+    def _boom(db):
+        raise RuntimeError("操作紀錄寫不進去")
+
+    with pytest.raises(RuntimeError):
+        mailrun.confirm_item(session, o.run_id, o.item_ids["a"], NOW, on_confirm=_boom)
+    assert rows(session, o.run_id) == {"a": "uncertain"} and claim(session) == "error"
+
+    def _audit(db):
+        db.add(AuditLog(username="su", action="mail_confirm"))
+
+    assert mailrun.confirm_item(session, o.run_id, o.item_ids["a"], NOW, on_confirm=_audit) == "confirmed"
+    assert mailrun.confirm_item(session, o.run_id, o.item_ids["a"], NOW, on_confirm=_boom) == "already"
+    assert len(session.execute(select(AuditLog.id).where(AuditLog.action == "mail_confirm")).all()) == 1
