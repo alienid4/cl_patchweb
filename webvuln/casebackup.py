@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -21,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import rowkey
+from .dbbackup import backup_sqlite
 from .logic import CLOSE_OPEN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
@@ -158,10 +158,7 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
     if db_path and Path(db_path).exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         dst = f"{db_path}.bak-before-case-restore-{ts}"
-        shutil.copy2(db_path, dst)
-        for suf in ("-wal", "-shm"):
-            if Path(db_path + suf).exists():
-                shutil.copy2(db_path + suf, dst + suf)
+        backup_sqlite(db_path, dst)
         rep["db_backup"] = dst
     now = datetime.now()
     for k, c, it, new in plan:

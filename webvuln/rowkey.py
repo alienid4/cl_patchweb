@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import unicodedata
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
+
+from .dbbackup import backup_sqlite
 
 PREFIX = "v2|"
 MIGRATION_FLAG = "rowkey_v2_migrated"
@@ -128,13 +129,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
     backup = None
     if db_path and Path(db_path).exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        for suf in ("", "-wal", "-shm"):
-            src = Path(db_path + suf)
-            if src.exists():
-                dst = Path(f"{db_path}{suf}.bak-before-rowkey-{ts}")
-                shutil.copy2(src, dst)
-                if suf == "":
-                    backup = str(dst)
+        backup = str(Path(f"{db_path}.bak-before-rowkey-{ts}"))
+        backup_sqlite(db_path, backup)
 
     # 1) 每一批都補 row_key（趨勢／本期新結案要比對前後兩批，舊批也要有）
     batches = session.execute(select(ImportBatch).order_by(ImportBatch.id)).scalars().all()

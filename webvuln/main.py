@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from . import ad, adimport, appsettings, batchedit, deptmap, directory, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db
+from .dbbackup import backup_sqlite
 from .models import Attachment, AuditLog, BatchEdit, Finding, MailLog, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
@@ -562,16 +563,11 @@ def api_finding_history(finding_id: int, db: Session = Depends(get_db),
 def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_db),
                      user: User = Depends(require_super)):
     """刪一批匯入（匯錯檔用）：先備份 DB，再刪這批與它造成的變化紀錄；刪的是最新批就退回前一批。"""
-    import shutil
     db_path = config.DB_URL[len("sqlite:///"):] if config.DB_URL.startswith("sqlite:///") else None
     backup = None
     if db_path and Path(db_path).exists():
         backup = f"{db_path}.bak-before-delete-batch{batch_id}-{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        db.execute(select(1))   # 確保連線存在
-        shutil.copy2(db_path, backup)
-        for suf in ("-wal", "-shm"):
-            if Path(db_path + suf).exists():
-                shutil.copy2(db_path + suf, backup + suf)
+        backup_sqlite(db_path, backup)
     try:
         r = changes.delete_batch(db, batch_id)
     except ValueError as e:
