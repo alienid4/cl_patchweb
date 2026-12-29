@@ -1,6 +1,12 @@
 import os
+import tempfile
 
 import pytest
+
+# 測試一律用暫存資料夾：預設 DB、附件、刪批次前的備份都不落在 APP/data（要在 import webvuln 之前設）
+_TMP_DATA = tempfile.mkdtemp(prefix="webvuln_test_")
+os.environ["WEBVULN_DB_URL"] = "sqlite:///" + os.path.join(_TMP_DATA, "vuln.db").replace("\\", "/")
+os.environ["WEBVULN_UPLOAD_DIR"] = os.path.join(_TMP_DATA, "uploads")
 
 # 測試不啟動每週自動寄信的背景執行緒（它會連真實 DB；2026-10-27）
 os.environ.setdefault("WEBVULN_AUTO_MAIL_THREAD", "0")

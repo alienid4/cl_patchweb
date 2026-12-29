@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from urllib.parse import quote
@@ -203,9 +203,41 @@ def _rows_scope_ok(user, rows, db) -> bool:
     return all(_scope_ok(user, f, db) for f in rows)
 
 
-def _require_scope(user, finding, db):
-    if not _scope_ok(user, finding, db):
+def _key_ok(user, rows, db) -> bool:
+    """單筆修改與附件：最新一批同弱點身分的每一列都要在權限內；
+    最新一批已經沒有這個身分時，只有超管／免登入可以。"""
+    if rows:
+        return _rows_scope_ok(user, rows, db)
+    return _open_mode(db) or config.canon_role(getattr(user, "role", "")) == config.ROLE_SUPER
+
+
+def _require_key(user, rows, db):
+    if not _key_ok(user, rows, db):
         raise HTTPException(status_code=403, detail="權限不足：只能處理你負責（或你部門）的弱點")
+
+
+def _locked_rows(db: Session, key: str) -> list:
+    """拿寫入鎖後重讀最新一批這個身分的各列（呼叫端要在同一個交易寫完並 commit／rollback）。"""
+    batchedit.lock_for_write(db)
+    db.expire_all()
+    return _latest_rows(db).get(key) or []
+
+
+@contextmanager
+def _one_write(db: Session):
+    """單筆寫入的交易外框：任何錯誤都 rollback；資料庫忙碌回白話訊息。"""
+    try:
+        yield
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    except OperationalError:
+        db.rollback()
+        logging.getLogger(__name__).exception("寫入失敗")
+        raise HTTPException(status_code=503, detail="資料庫忙碌，這次沒有寫入，請稍後再試")
+    except Exception:
+        db.rollback()
+        raise
 
 
 @app.get("/api/health")
@@ -517,12 +549,13 @@ def api_compare_rows(prev: int | None = None, department: str | None = None, met
 
 
 @app.get("/api/findings/{finding_id}/history")
-def api_finding_history(finding_id: int, db: Session = Depends(get_db)):
-    """一筆弱點的歷程（匯入變化＋系統操作，依時間）。"""
-    try:
-        return changes.history(db, finding_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+def api_finding_history(finding_id: int, db: Session = Depends(get_db),
+                        user: User = Depends(require_view)):
+    """一筆弱點的歷程（匯入變化＋系統操作，依時間）。沒有這筆權限的人看不到附件的檔名與大小。"""
+    f = db.get(Finding, finding_id)
+    if f is None:
+        raise HTTPException(status_code=404, detail="弱點不存在")
+    return changes.history(db, finding_id, show_files=_key_ok(user, _latest_rows(db).get(cases.key_str(f)), db))
 
 
 @app.delete("/api/batches/{batch_id}")
@@ -670,11 +703,6 @@ def _latest_rows(db: Session) -> dict:
     return out
 
 
-def _latest_targets(db: Session) -> dict:
-    """最新一批：弱點身分 → 該列 finding。疊加層實際改的是這一列，權限也要看這一列（裁判 R14）。"""
-    return {k: v[0] for k, v in _latest_rows(db).items()}
-
-
 def _overlay_fields(body) -> dict:
     fields = {}
     if body.set_owner:
@@ -699,33 +727,38 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
     _f = db.get(Finding, finding_id)
     if _f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
-    tgt = _latest_targets(db).get(cases.key_str(_f))
-    if tgt is None:
-        raise HTTPException(status_code=400, detail="這筆弱點不在最新一批資料裡，不能修改")
-    _require_scope(user, tgt, db)   # super 全部／dept_admin 限自己部門／user 限自己的（看最新一批那一列）
+    key = cases.key_str(_f)
+    rows = _latest_rows(db).get(key)
+    not_latest = HTTPException(status_code=400, detail="這筆弱點不在最新一批資料裡，不能修改")
+    if not rows:
+        raise not_latest
+    _require_key(user, rows, db)   # super 全部／dept_admin 限自己部門／user 限自己的（同身分每一列都要過）
     fields = _overlay_fields(body)
     if not fields:
         raise HTTPException(status_code=400, detail="沒有要改的欄位")
-    chk = None
-    if body.set_owner:   # 名錄啟用後：負責人須從名錄選（不變／清除放行；V2.113）
-        chk = directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
-        if not chk["ok"]:
-            raise HTTPException(status_code=400, detail=chk["error"])
-    if body.set_department:
-        err = directory.check_department(db, body.department, tgt.department)
-        if err:
-            raise HTTPException(status_code=400, detail=err)
-    try:
-        r = cases.set_overlay(db, tgt.id, fields, commit=False)
+    db.rollback()   # 結束查詢用的交易
+    with _one_write(db):
+        rows = _locked_rows(db, key)
+        if not rows:
+            raise not_latest
+        _require_key(user, rows, db)
+        tgt = rows[0]
+        chk = None
+        if body.set_owner:   # 名錄啟用後：負責人須從名錄選（不變／清除放行；V2.113）
+            chk = directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
+            if not chk["ok"]:
+                raise HTTPException(status_code=400, detail=chk["error"])
+        if body.set_department:
+            err = directory.check_department(db, body.department, tgt.department)
+            if err:
+                raise HTTPException(status_code=400, detail=err)
+        r = cases.set_overlay(db, tgt.id, fields, commit=False, rows_by_key={key: rows})
         if chk and chk.get("person") is not None:
             r["owner_link"] = directory.link_account(db, chk["person"], getattr(user, "username", None))
-    except ValueError as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=user.username, action="set_overlay",   # log_audit 的 commit＝整筆一起進
-                       target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if (k in fields or k.startswith("confirm_"))
-                                   and not (k == "progress" and r.get("progress_changed") is False)}),
-                       ip=_client_ip(request))
+        security.log_audit(db, username=user.username, action="set_overlay",   # log_audit 的 commit＝整筆一起進
+                           target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if (k in fields or k.startswith("confirm_"))
+                                       and not (k == "progress" and r.get("progress_changed") is False)}),
+                           ip=_client_ip(request))
     return r
 
 
@@ -1031,6 +1064,7 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
     for done, (fid, key, row_id) in enumerate(todo):
         batchedit.yield_to_others(done)
         a = None
+        written: list = []
         try:
             batchedit.lock_for_write(db)
             rows = rows_by_key[key]
@@ -1042,7 +1076,7 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
             if not _rows_scope_ok(user, rows, db):
                 db.rollback()
                 skipped.append({"id": fid, "error": "無權限"}); continue
-            r = attachments.save_for_finding(db, row_id, data, name, kind, uname, commit=False)
+            r = attachments.save_for_finding(db, row_id, data, name, kind, uname, commit=False, written=written)
             if rec is None:
                 rec = batchedit.new_batch(db, uname, "attach", "%s：%s" % (r["kind"], r["orig_name"]))
             a = db.get(Attachment, r["id"])
@@ -1051,6 +1085,7 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
                                                         "orig_name": a.orig_name})
             no = rec.id
             db.commit()
+            written.clear()
             applied, rec_no = applied + 1, no
         except ValueError as e:
             db.rollback()
@@ -1065,6 +1100,12 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
             stopped = len(todo) - done
             failed += [{"id": t[0], "error": "資料庫忙碌，沒有掛上"} for t in todo[done:]]
             break
+        finally:
+            if written:   # 這筆沒 commit 成功：清掉自己剛寫出、沒人參照的檔
+                db.rollback()
+                for stored in written:
+                    attachments.remove_if_unused(db, stored)
+                db.rollback()
     detail = "%s %dB skipped=%d failed=%d batch=%s" % (
         (name or "")[:80], len(data), len(skipped), len(failed), rec_no if rec_no is not None else "-")
     message = ""
@@ -1085,10 +1126,11 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
 @app.get("/api/findings/{finding_id}/attachments")
 def api_list_attachments(finding_id: int, db: Session = Depends(get_db),
                          user: User = Depends(require_view)):
-    try:
-        return attachments.list_for_finding(db, finding_id)
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    f = db.get(Finding, finding_id)
+    if f is None:
+        raise HTTPException(status_code=404, detail="弱點不存在")
+    _require_key(user, _latest_rows(db).get(cases.key_str(f)), db)
+    return attachments.list_for_finding(db, finding_id)
 
 
 @app.post("/api/findings/{finding_id}/attachments")
@@ -1099,24 +1141,43 @@ async def api_upload_attachment(finding_id: int, request: Request, name: str = "
     _f = db.get(Finding, finding_id)
     if _f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
-    _require_scope(user, _f, db)
+    key = cases.key_str(_f)
+    _require_key(user, _latest_rows(db).get(key), db)   # 不看傳進來那個舊編號的負責人
     clen = request.headers.get("content-length")
     if clen and clen.isdigit() and int(clen) > config.UPLOAD_MAX_BYTES:
         raise HTTPException(status_code=413, detail="檔案過大（上限 %d MB）" % (config.UPLOAD_MAX_BYTES // (1024 * 1024)))
     data = await request.body()
+    # 等寫入鎖可能要幾秒，丟到執行緒池不卡住其他人的請求
+    return await run_in_threadpool(_attach_one, db, user, finding_id, key, data, name, kind, _client_ip(request))
+
+
+def _attach_one(db: Session, user, finding_id: int, key: str, data: bytes, name: str, kind: str, ip) -> dict:
+    """單筆上傳：鎖內重驗，附件與稽核同一個交易。"""
+    db.rollback()
+    written: list = []
     try:
-        r = attachments.save_for_finding(db, finding_id, data, name, kind, getattr(user, "username", None))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    security.log_audit(db, username=getattr(user, "username", None), action="attach_add",
-                       target=f"vuln:{r['vuln_key']}", detail=f"{r['kind']} {r['orig_name']} {r['size']}B",
-                       ip=_client_ip(request))
+        with _one_write(db):
+            rows = _locked_rows(db, key)
+            _require_key(user, rows, db)
+            uname = getattr(user, "username", None)
+            r = attachments.save_for_finding(db, rows[0].id if rows else finding_id, data, name, kind, uname,
+                                             commit=False, written=written)
+            security.log_audit(db, username=uname, action="attach_add", target=f"vuln:{r['vuln_key']}",
+                               detail=f"{r['kind']} {r['orig_name']} {r['size']}B", ip=ip)
+    except Exception:
+        for stored in written:   # 已 rollback，清掉這次自己寫出、沒人參照的檔
+            attachments.remove_if_unused(db, stored)
+        raise
     return r
 
 
 @app.get("/api/attachments/{att_id}/download")
 def api_download_attachment(att_id: int, db: Session = Depends(get_db),
                             user: User = Depends(require_view)):
+    a = db.get(Attachment, att_id)
+    if a is None:
+        raise HTTPException(status_code=404, detail="附件不存在")
+    _require_key(user, _latest_rows(db).get(a.vuln_key), db)
     got = attachments.get_file(db, att_id)
     if not got:
         raise HTTPException(status_code=404, detail="附件不存在")
@@ -1127,11 +1188,26 @@ def api_download_attachment(att_id: int, db: Session = Depends(get_db),
 @app.delete("/api/attachments/{att_id}")
 def api_delete_attachment(att_id: int, request: Request, db: Session = Depends(get_db),
                           user: User = Depends(require_write_role)):
-    ok = attachments.delete(db, att_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="附件不存在")
-    security.log_audit(db, username=getattr(user, "username", None), action="attach_del",
-                       target=f"attachment:{att_id}", ip=_client_ip(request))
+    gone = HTTPException(status_code=404, detail="附件不存在")
+    a = db.get(Attachment, att_id)
+    if a is None:
+        raise gone
+    key = a.vuln_key
+    seen = (a.vuln_key, a.stored_name, a.uploaded_at)
+    _require_key(user, _latest_rows(db).get(key), db)
+    db.rollback()
+    with _one_write(db):
+        rows = _locked_rows(db, key)
+        # 編號會被資料庫重複使用：鎖內重讀，檔案與時間都對得上才是剛剛驗過權限的那一筆
+        a = db.get(Attachment, att_id)
+        if a is None or (a.vuln_key, a.stored_name, a.uploaded_at) != seen:
+            raise gone
+        _require_key(user, rows, db)
+        what = f"刪除 {a.kind} {a.orig_name}"
+        stored = attachments.delete_row(db, att_id)
+        security.log_audit(db, username=getattr(user, "username", None), action="attach_del",
+                           target=f"vuln:{key}", detail=what, ip=_client_ip(request))
+    attachments.remove_if_unused(db, stored)   # commit 成功後才刪實體檔
     return {"deleted": True}
 
 
@@ -1409,7 +1485,11 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
             q = select(AuditLog).where(AuditLog.username == uname).order_by(AuditLog.at.desc()).limit(max(1, min(2000, limit)))
     rows = db.execute(q).scalars().all()
     # V3.001（U13）：對象顯示「主機／弱點」、內容顯示白話（不再給內部代碼與程式格式）
-    from .changes import audit_text
+    from .changes import attach_mask, audit_text
+    see_all = is_open or role == config.ROLE_SUPER
+    latest_rows: dict = {}
+    if not see_all and any(a.action in ("attach_add", "attach_del") for a in rows):
+        latest_rows = _latest_rows(db)   # 整批讀一次就好
     from .models import Case
     keys = {(a.target or "")[5:] for a in rows if (a.target or "").startswith("vuln:")}
     names: dict = {}
@@ -1434,6 +1514,9 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         if vuln:
             tgt = names.get(tgt[5:], tgt[5:])
         det = audit_text(a.detail) if vuln else a.detail
+        masked = attach_mask(a, me=uname, see_all=see_all, sees=lambda k: _key_ok(user, latest_rows.get(k), db))
+        if masked:
+            det = masked
         if a.action == "bulk_overlay":
             det, tgt = _bulk_text(a.detail), ""
         elif a.action == "bulk_undo":

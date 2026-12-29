@@ -1942,7 +1942,7 @@
       listBox.innerHTML = '';
       var atts;
       try { atts = await jget('/api/findings/' + row.id + '/attachments'); }
-      catch (e) { listBox.appendChild(U.el('p', { class: 'empty-hint', text: '讀取附件失敗（可能需登入）。' })); return; }
+      catch (e) { listBox.appendChild(U.el('p', { class: 'empty-hint', text: / 403$/.test(e.message) ? '你沒有權限看這筆弱點的附件。' : '讀取附件失敗（可能需登入）。' })); return; }
       if (!atts.length) { listBox.appendChild(U.el('p', { class: 'empty-hint', text: '尚無佐證文件。' })); return; }
       var t = U.el('table', { class: 'tracking-table', style: 'margin:0' });
       t.appendChild(U.el('thead', {}, [U.el('tr', {}, ['類型', '檔名', '大小', '上傳者', '時間', '操作'].map(function (h) { return U.el('th', { text: h }); }))]));
@@ -1955,7 +1955,7 @@
           del.addEventListener('click', async function () {
             if (!window.confirm('刪除附件「' + a.orig_name + '」？')) return;
             var r = await fetch('/api/attachments/' + a.id, { method: 'DELETE' });
-            if (!r.ok) { UI.toast('刪除失敗', 'error'); return; }
+            if (!r.ok) { var e = await r.json().catch(function () { return {}; }); UI.toast('刪除失敗：' + (e.detail || r.status), 'error'); return; }
             UI.toast('已刪除', 'success'); draw();
           });
           ops.appendChild(del);
@@ -2168,7 +2168,7 @@
         });
         if (!(h.items || []).length) tb.appendChild(U.el('tr', {}, [U.el('td', { text: '沒有紀錄' })]));
         t.appendChild(tb); hb.appendChild(t);
-      }).catch(function () { hb.lastChild.textContent = '讀取失敗'; });
+      }).catch(function (e) { hb.lastChild.textContent = / 401$/.test(e.message) ? '請先登入才能看歷程。' : '讀取失敗'; });
     }
     UI.openModal('原始資料 — ' + (row.host || '') + ' / ' + (row.name || row.plugin_id || ''), box, { stack: true });
   }

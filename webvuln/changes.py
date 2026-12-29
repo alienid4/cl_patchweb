@@ -493,7 +493,26 @@ def compare_rows(session: Session, prev_id: Optional[int] = None, department: Op
     return []
 
 
-def history(session: Session, finding_id: int) -> dict:
+_ATTACH_PLAIN = {"attach_add": "上傳了佐證", "attach_del": "刪除了佐證"}
+
+
+def attach_mask(a, *, me: Optional[str], see_all: bool, sees) -> Optional[str]:
+    """附件類操作紀錄露出前一律過這裡（內文帶檔名、大小）。回 None＝原樣給看；回字串＝只能顯示這句。
+    see_all＝超管／免登入；sees(vuln_key)＝呼叫端對最新一批這個身分有沒有權限。
+    批次上傳的總紀錄沒有 vuln_key，只有本人看得到原文。
+    新增任何會回傳 AuditLog.detail 的端點，都要經過這個函式。"""
+    if see_all:
+        return None
+    if a.action == "attach_bulk":
+        return None if me and a.username == me else _ATTACH_PLAIN["attach_add"]
+    plain = _ATTACH_PLAIN.get(a.action)
+    tgt = a.target or ""
+    if plain is None or (tgt.startswith("vuln:") and sees(tgt[5:])):
+        return None
+    return plain
+
+
+def history(session: Session, finding_id: int, show_files: bool = True) -> dict:
     """一筆弱點的歷程：第一次出現、每次匯入的欄位變化、系統上的操作紀錄，依時間排。"""
     from .models import AuditLog
     f = session.get(Finding, finding_id)
@@ -520,8 +539,9 @@ def history(session: Session, finding_id: int) -> dict:
         items.append({"at": ch.at.isoformat(timespec="minutes") if ch.at else "", "src": "匯入", "text": txt})
     for a in session.execute(select(AuditLog).where(AuditLog.target == f"vuln:{k}")
                              .order_by(AuditLog.at)).scalars().all():
+        what = attach_mask(a, me=None, see_all=show_files, sees=lambda _k: False)
         items.append({"at": a.at.isoformat(timespec="minutes"), "src": "系統",
-                      "text": f"{a.username or ''}：{_audit_text(a.detail)}"})
+                      "text": f"{a.username or ''}：{what or _audit_text(a.detail)}"})
     items.sort(key=lambda x: x["at"])
     return {"key": k, "items": items}
 
