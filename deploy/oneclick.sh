@@ -29,7 +29,16 @@ SVC="${SVC:-webvuln}"
 
 SRC="$(cd "$(dirname "$0")/.." && pwd -P)"   # 目前程式所在(可能在 /tmp)
 [ -d "$SRC/webvuln" ] || { echo "!! $SRC 底下沒有 webvuln/，請在解壓出來目錄的 deploy/ 裡執行這支"; exit 1; }
-DEST="$(realpath -m -- "$DEST")"              # 轉成絕對路徑（相對路徑、..、符號連結）
+
+# 名稱與路徑只收安全字元：會寫進 systemd 設定、會印成要人照貼的指令
+matches() { ( LC_ALL=C; [[ $1 =~ $2 ]] ); }
+if ! matches "$SVC" '^[A-Za-z0-9_.@][A-Za-z0-9_.@-]*$' || [[ $SVC == *.service || $SVC == *.timer ]]; then
+  echo "!! 服務名不合格（只能用英數與 _ . @ -，不要加 .service／.timer）： $SVC"; exit 1
+fi
+[[ $DEST == /* ]] || DEST="$PWD/$DEST"        # 用看到的路徑（不展開符號連結），下面才查得到連結
+matches "$DEST" '^[A-Za-z0-9/._-]+$' || { echo "!! 安裝位置只能用英數與 / . _ -（不能有空白或其他符號）： $DEST"; exit 1; }
+[[ "$DEST/" != */../* ]] || { echo "!! 安裝位置不可含 .. ： $DEST"; exit 1; }
+DEST="$(realpath -s -m -- "$DEST")"           # 只整理字面（多餘的 / 與 .），不展開符號連結
 
 echo "════════════════════════════════════════════════"
 echo " 一鍵安裝 CL_WebVuln 弱點彙總網頁版（首次安裝）"
@@ -48,7 +57,24 @@ refuse() {
   exit 1
 }
 
-case "$DEST" in *[[:space:]]*) echo "!! 安裝位置有空白，服務設定檔寫不進去： $DEST"; exit 1 ;; esac
+# 安裝位置或它任何一層上層是符號連結就擋：真正寫到哪裡、舊資料在哪裡都看不準。
+# 這不代表裝過（有些系統的 /opt 本來就是連結），所以不用 refuse，另外說明怎麼改
+part="$DEST"
+while [ "$part" != "/" ]; do
+  if [ -L "$part" ]; then
+    echo
+    echo "!! 安裝路徑含符號連結： $part 指向 $(readlink -- "$part")"
+    echo "   （例如 /opt 指向 /var/opt）為避免裝錯地方，請改用實際路徑重跑。沒有停任何服務、沒有動任何檔案。"
+    if [ -e "$part" ]; then
+      echo "   照下面這行重跑（原本有帶 SVC、PORT、NO_AUTH 等設定的話一起帶上）："
+      printf '     sudo DEST=%q bash %q\n' "$(realpath -m -- "$DEST")" "$SRC/deploy/oneclick.sh"
+    else
+      echo "   這個連結指到不存在的地方（可能是磁碟沒掛上）。請先修好連結或掛載磁碟，再重跑。"
+    fi
+    exit 1
+  fi
+  part="$(dirname "$part")"
+done
 case "$DEST/" in "$SRC"/*) refuse "安裝位置 $DEST 和解壓目錄是同一個地方（或在它裡面）。首次安裝請先解壓到別處（例如 /tmp）" ;; esac
 
 if [ -e "$DEST" ] || [ -L "$DEST" ]; then
@@ -58,13 +84,16 @@ if [ -e "$DEST" ] || [ -L "$DEST" ]; then
   [ -z "$LEFT" ] || refuse "$DEST 不是空的： $(printf '%s' "$LEFT" | tr '\n' ' ' | cut -c1-200)"
 fi
 OUTSIDE_DB="$(dirname "$DEST")/data/vuln.db"
-[ ! -e "$OUTSIDE_DB" ] || refuse "已經有資料庫： $OUTSIDE_DB"
+[ ! -e "$OUTSIDE_DB" ] && [ ! -L "$OUTSIDE_DB" ] || refuse "已經有資料庫： $OUTSIDE_DB"
 
 # systemd：問它認不認得同名服務，再翻所有 unit 檔（含 drop-in）
 command -v systemctl >/dev/null 2>&1 || { echo "!! 這台沒有 systemctl，這支只支援有 systemd 的 Linux"; exit 1; }
-for name in "$SVC" "$SVC-weekly" webvuln patchweb; do
-  state="$(systemctl show -p LoadState "$name" 2>/dev/null)" || refuse "問不到 systemd（systemctl show $name 失敗）"
-  [ "${state#LoadState=}" = "not-found" ] || refuse "systemd 裡已經有服務 $name（${state:-沒有回應}）"
+# 載入狀態與執行狀態都要是「沒有」：unit 檔移走後，服務仍可能在跑或停在 failed
+for name in "$SVC" "$SVC-weekly" "$SVC-weekly.timer" webvuln webvuln-weekly webvuln-weekly.timer \
+            patchweb patchweb-weekly patchweb-weekly.timer; do
+  state="$(systemctl show -p LoadState -p ActiveState -- "$name" 2>/dev/null)" || refuse "問不到 systemd（systemctl show $name 失敗）"
+  [[ $'\n'"$state"$'\n' == *$'\nLoadState=not-found\n'* && $'\n'"$state"$'\n' == *$'\nActiveState=inactive\n'* ]] ||
+    refuse "systemd 裡已經有 $name（$(printf '%s' "${state:-沒有回應}" | tr '\n' ' ')）"
 done
 DEST_RE="$(printf '%s' "$DEST" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
 for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
@@ -73,14 +102,24 @@ for dir in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system
   while IFS= read -r f; do
     [ -f "$f" ] || continue                       # 指到 /dev/null 或斷掉的連結
     [ -r "$f" ] || refuse "讀不到 $f"
-    ! grep -qE "webvuln\.(main|weekly)|${DEST_RE}(/|[[:space:]\"']|\$)" "$f" || refuse "已經有相關的 systemd 設定： $f"
+    found=0                                        # grep：0＝有、1＝沒有、其他＝沒查成
+    grep -qE -e "webvuln\.(main|weekly)|${DEST_RE}(/|[[:space:]\"']|\$)" -- "$f" || found=$?
+    case "$found" in
+      1) : ;;
+      0) refuse "已經有相關的 systemd 設定： $f" ;;
+      *) refuse "沒辦法檢查 systemd 設定（grep 結束碼 $found）： $f" ;;
+    esac
   done <<< "$files"
 done
 
 # 手動跑的（run.sh 或直接下 uvicorn）
 [ -d /proc/self/fd ] || refuse "這台沒有 /proc，無法確認有沒有在跑"
 for p in /proc/[0-9]*; do
-  if tr '\0' ' ' 2>/dev/null <"$p/cmdline" | grep -qE 'uvicorn.* webvuln\.main:app'; then
+  if ! cmd="$(tr '\0' ' ' 2>/dev/null <"$p/cmdline")"; then
+    [ ! -e "$p/cmdline" ] || refuse "讀不到行程 ${p#/proc/} 的命令列"
+    continue                                      # 行程剛好結束
+  fi
+  if [[ $cmd =~ uvicorn.*\ webvuln\.main:app ]]; then
     refuse "弱點彙總網頁版正在執行中（PID ${p#/proc/}）"
   fi
 done
@@ -109,14 +148,28 @@ on_exit() {
   trap '' INT HUP TERM
   [ "$DONE" = "0" ] || return 0
   UNIT="/etc/systemd/system/$SVC.service"
-  [ ! -f "$UNIT" ] || systemctl disable --now "$SVC" >/dev/null 2>&1
+  STOPPED=1
+  if [ -f "$UNIT" ]; then
+    systemctl disable --now "$SVC" >/dev/null 2>&1 || STOPPED=0
+    # 清掉 failed 狀態，重跑才不會被當成還有服務；已卸載時它會回錯，不理會
+    [ "$STOPPED" = "0" ] || systemctl reset-failed -- "$SVC" >/dev/null 2>&1
+  fi
+  TS="$(date +%Y%m%d_%H%M%S)"
   echo
   echo "!! 首次安裝沒有完成（結束碼 $rc）。"
-  [ ! -f "$UNIT" ] || echo "   這次建的服務 $SVC 已停止並停用開機自啟。"
-  echo "   排除上面的問題後，先把這次裝到一半的東西移開（下面照順序貼），再重跑這支："
-  [ ! -e "$DEST" ] || echo "     mv -n $DEST $DEST.failed-$(date +%Y%m%d_%H%M%S)"
   if [ -f "$UNIT" ]; then
-    echo "     mv -n $UNIT $UNIT.failed-$(date +%Y%m%d_%H%M%S)"
+    if [ "$STOPPED" = "1" ]; then
+      echo "   這次建的服務 $SVC 已停止並停用開機自啟。"
+    else
+      echo "   ⚠ 無法自動停止／停用服務 $SVC ，它可能還在跑。請先做下面第一行，確認成功再繼續。"
+    fi
+  fi
+  echo "   排除上面的問題後，先把這次裝到一半的東西移開（下面照順序貼），再重跑這支："
+  [ "$STOPPED" = "1" ] || printf '     systemctl disable --now -- %q\n' "$SVC"
+  [ ! -e "$DEST" ] || printf '     mv -n -- %q %q\n' "$DEST" "$DEST.failed-$TS"
+  if [ -f "$UNIT" ]; then
+    printf '     systemctl reset-failed -- %q 2>/dev/null || true\n' "$SVC"
+    printf '     mv -n -- %q %q\n' "$UNIT" "$UNIT.failed-$TS"
     echo "     systemctl daemon-reload"
   fi
 }

@@ -16,6 +16,7 @@ sudo bash deploy/oneclick.sh
 
 - **已經裝過的機器不要用它，更新一律走 patch**（解開 patch 後 `bash patch.sh`）。
   腳本看到安裝位置非空、有相關的 systemd 服務、或服務／`run.sh` 正在跑，就直接中止，不會動任何東西。
+- 安裝路徑含符號連結（例如 `/opt` 指向 `/var/opt`）會中止，照畫面印的實際路徑用 `DEST=` 重跑。
 - 首次安裝中途失敗時，照畫面印的指令把裝到一半的東西移開後再重跑。
 
 覆蓋選項：`DEST=/opt/patchweb/src SVC=webvuln PORT=3100 NO_AUTH=1 OPEN_FIREWALL=1`（環境變數）。
