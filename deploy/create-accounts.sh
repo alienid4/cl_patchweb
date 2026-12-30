@@ -33,7 +33,7 @@ done
 [ -n "$ROOT" ] || die "找不到 .venv（請先完成安裝 setup.sh）"
 PY="$ROOT/.venv/bin/python"
 
-# 自動偵測服務名：不寫死 webvuln（221 服務叫 patchweb）。
+# 自動偵測服務名：不寫死 webvuln（各台機器的服務名可能不同）。
 # 先用 SVC 環境變數；否則找「ExecStart 跑 webvuln.main:app」的那個 unit。
 SVC="${SVC:-}"
 if [ -z "$SVC" ]; then

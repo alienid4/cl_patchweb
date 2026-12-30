@@ -3588,7 +3588,7 @@
       var pw = U.el('input', { type: 'text', placeholder: '密碼（至少 4 碼）' }); pw.style.cssText = FS;
       var dn = U.el('input', { placeholder: '顯示名（一般使用者要對應某負責人就填那個人名，如 王小明）' }); dn.style.cssText = FS;
       var dp = U.el('input', { placeholder: '部門（部門窗口要管的部門，需同 Excel 短名）' }); dp.style.cssText = FS;
-      var nt = U.el('input', { placeholder: '註解（員編_姓名_部門_用途，例 01000000_某某_某部_patchweb）' }); nt.style.cssText = FS;
+      var nt = U.el('input', { placeholder: '註解（員編_姓名_部門_用途，例 01000000_某某_某部_系統代號）' }); nt.style.cssText = FS;
       var rl = U.el('select'); rl.style.cssText = FS;
       [['user', '一般'], ['dept_admin', '部門窗口'], ['super_admin', 'Super Admin']].forEach(function (o) { rl.appendChild(U.el('option', { value: o[0], text: o[1] })); });
       fb.appendChild(U.el('label', { text: '帳號', style: 'font-weight:600' })); fb.appendChild(un);

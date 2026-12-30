@@ -120,7 +120,7 @@ python -m uvicorn webvuln.main:app --host 0.0.0.0 --port 3100
   檔名有兩種：`<備份檔>-wal`／`<備份檔>-shm`；啟動轉換的是 `vuln.db-wal.bak-before-rowkey-時間`／`vuln.db-shm.bak-before-rowkey-時間`。
   步驟 4 的指令兩種都會找。
 
-還原後，備份時間點之後的變更會不見。以下用 root 做；`<服務名>` 通常是 `webvuln` 或 `patchweb`，
+還原後，備份時間點之後的變更會不見。以下用 root 做；`<服務名>` 依安裝時的設定（預設 `webvuln`，可用 `systemctl list-units` 查），
 資料庫路徑看服務設定裡的 `WEBVULN_DB_URL`。
 
 1. 先停週報排程再停服務：`systemctl stop <服務名>-weekly.timer`（沒裝週報排程就略過），接著 `systemctl stop <服務名>`

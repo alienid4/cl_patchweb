@@ -186,7 +186,7 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
         if "status" in new and (new["status"] or "") != old_status:   # 申請事件跟案件同一交易（W16）
             applyevents.record(session, k, new["status"] or "", "case_restore", since=c.status_changed_at)
     # 改過的負責人／部門要同時套到目前這批弱點資料，畫面與統計才會照新的算
-    # （2026-10-05 漏了這步：還原後 221 的資訊架構部仍算進已改到別部門的 6 筆）
+    # （2026-10-05 漏了這步：還原後 測試主機上的某部門仍算進已改到別部門的 6 筆）
     # 兩者同一交易（P17）：中途遇忙整筆退回，不會「案件改了、弱點資料沒改」
     if b:
         from . import cases as _cases
