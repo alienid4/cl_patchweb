@@ -3,8 +3,8 @@ import tempfile
 
 import pytest
 
-# 在 git worktree 裡 commit 時，pre-commit 會帶著 GIT_DIR／GIT_INDEX_FILE 跑 pytest；
-# 有些測試在暫存資料夾下 git 指令，不清掉就會寫到真正 repo 的暫存區（2026-12-30 實際發生）。
+# 在 git worktree 裡 commit 時，pre-commit 會帶著 GIT_DIR／GIT_INDEX_FILE 跑 pytest；有些測試在暫存資料夾下 git 指令，
+# 不清掉就會寫到真正 repo（2026-12-30 實際發生：共用設定變成 core.bare=true、暫存區被蓋掉）。
 for _k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"):
     os.environ.pop(_k, None)
 

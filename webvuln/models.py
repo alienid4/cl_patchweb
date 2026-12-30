@@ -383,3 +383,72 @@ class TransferItem(Base):
     origin_department: Mapped[str | None] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(10), default="applied")  # applied／reverted／synced／excel
     reason: Mapped[str | None] = mapped_column(String(200))             # 沒收回的原因
+
+
+# ── Bug 回報與許願池（W22／U4；移植自 WEBITv3 意見回饋 2.088.0）。不碰任何弱點資料，紀錄不刪 ──
+class FeedbackItem(Base):
+    """一筆回報（id＝畫面上的固定編號 F<id>）。"""
+    __tablename__ = "feedback_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10))                       # bug／wish
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text, default="")
+    page: Mapped[str] = mapped_column(String(100), default="")          # 發生在哪個畫面
+    app_version: Mapped[str] = mapped_column(String(40), default="")
+    browser: Mapped[str] = mapped_column(String(300), default="")
+    reporter: Mapped[str] = mapped_column(String(100), index=True)      # 帳號
+    reporter_name: Mapped[str] = mapped_column(String(100), default="")
+    status: Mapped[str] = mapped_column(String(10), default="new")      # new／doing／fixed／wontfix
+    resolution: Mapped[str | None] = mapped_column(Text)                # 管理員回覆／不做的理由
+    confidential: Mapped[bool] = mapped_column(Boolean, default=False)  # 只有提出人與管理員看得到
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackVote(Base):
+    """+1：一人一筆一票（主鍵擋重複）。"""
+    __tablename__ = "feedback_vote"
+
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), primary_key=True)
+    username: Mapped[str] = mapped_column(String(100), primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackComment(Base):
+    __tablename__ = "feedback_comment"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), index=True)
+    author: Mapped[str] = mapped_column(String(100))
+    author_name: Mapped[str] = mapped_column(String(100), default="")
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackImage(Base):
+    """截圖：實體檔放附件目錄（config.UPLOAD_DIR，檔名 fb_ 開頭），DB 只存 metadata。"""
+    __tablename__ = "feedback_image"
+
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    orig_name: Mapped[str] = mapped_column(String(300))
+    stored_name: Mapped[str] = mapped_column(String(100))
+    content_type: Mapped[str] = mapped_column(String(50))
+    size: Mapped[int] = mapped_column(Integer)
+    uploaded_by: Mapped[str] = mapped_column(String(100))
+    uploaded_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackEvent(Base):
+    """處理紀錄：誰、何時、做了什麼、理由。"""
+    __tablename__ = "feedback_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(100))
+    action: Mapped[str] = mapped_column(String(20))
+    before_status: Mapped[str | None] = mapped_column(String(10))
+    after_status: Mapped[str | None] = mapped_column(String(10))
+    reason: Mapped[str | None] = mapped_column(Text)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
