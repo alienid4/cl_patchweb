@@ -758,7 +758,7 @@ def test_f4_h1_failure_mid_write_still_leaves_audit(data, engine, monkeypatch):
         _apply(data, text, pv)
     assert _state(engine)[("10.0.0.3", "p1")][2] == "處理中"   # 前半段已寫入
     d = _import_audit(engine)
-    assert "中途出錯" in d["summary"] and len(d["rows"]) == 2
+    assert "中途出錯" in d["summary"] and len(d["rows"]) == 1
 
 
 @pytest.mark.parametrize("rows, numbers", [
@@ -785,6 +785,111 @@ def test_f4_m3_hash_group_name_does_not_collide(data):
     assert [g["count_mismatch"] for g in pv["groups"]] == [True, False]
     pv = _preview(data, T("\t10.0.0.1\tp1\t1\t處理中", "#1\t10.0.0.2\tp1\t1\t處理中", head=head))
     assert [g["count_mismatch"] for g in pv["groups"]] == [False, False]
+
+
+# ── W25-F5：中途出錯的稽核只記真的寫進去的 ──
+def _boom_on(monkeypatch, nth):
+    """第 nth 次寫疊加層時出錯（批次修改與轉單都走這支）。回傳還原函式。"""
+    from webvuln import cases
+    real, calls = cases.set_overlay, []
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) == nth:
+            raise RuntimeError("boom")
+        return real(*a, **k)
+    monkeypatch.setattr(cases, "set_overlay", flaky)
+    return lambda: monkeypatch.setattr(cases, "set_overlay", real)
+
+
+def _fail_apply(client, text, **choices):
+    pv = _preview(client, text, **choices)
+    assert pv["can_apply"], pv["blockers"]
+    with pytest.raises(RuntimeError):
+        _apply(client, text, pv, **choices)
+
+
+def _not_seen(pv):
+    return pv["seen_before"] == [] and pv["old_warnings"] == [] and pv["can_apply"]
+
+
+def test_f5_bulk_stage_second_item_fails(data, engine, monkeypatch):
+    text = T("10.0.0.2\tp1\t處理中", "10.0.0.3\tp1\t處理中")
+    restore = _boom_on(monkeypatch, 2)
+    _fail_apply(data, text)
+    d = _import_audit(engine)
+    with _fac(engine)() as s:
+        no = s.query(BatchEdit).one().id
+    assert "寫入 1 筆、沒寫入 1 筆" in d["summary"] and "批次號 %d" % no in d["summary"], d
+    assert len(d["rows"]) == 1 and len(d["attempted_rows"]) == 1
+    with _fac(engine)() as s:
+        assert s.query(AuditLog).filter(AuditLog.action == "table_import").one().target == "count:1"
+    restore()
+    pv = _preview(data, text)
+    assert [x["row"] for x in pv["seen_before"]] == [1] and _not_seen(dict(pv, seen_before=[])), pv
+
+
+def test_f5_transfer_stage_second_item_fails(data, engine, monkeypatch):
+    text = T("10.0.0.2\tp1\t\t陳小美\t乙部\t組織調整", "10.0.0.3\tp1\t\t陳小美\t乙部\t組織調整", head=XFER_HEAD)
+    restore = _boom_on(monkeypatch, 2)
+    _fail_apply(data, text)
+    d = _import_audit(engine)
+    with _fac(engine)() as s:
+        no = s.query(Transfer).one().id
+    assert "寫入 1 筆、沒寫入 1 筆" in d["summary"] and "轉單號 %d" % no in d["summary"], d
+    assert len(d["rows"]) == 1
+    restore()
+    assert _not_seen(dict(_preview(data, text), seen_before=[]))
+
+
+def test_f5_first_item_fails_records_nothing_as_imported(data, engine, monkeypatch):
+    text = T("1\t10.0.0.1-4\tp1\t5\t處理中", head=GROUP_HEAD)
+    restore = _boom_on(monkeypatch, 1)
+    _fail_apply(data, text, ack_count=[1])
+    d = _import_audit(engine)
+    assert "rows" not in d and len(d["attempted_rows"]) == 1
+    assert "寫入 0 筆" in d["summary"] and "台數不符已核對" not in d["summary"] and "批次號" not in d["summary"], d
+    restore()
+    assert _not_seen(_preview(data, text, ack_count=[1]))
+
+
+def test_f5_half_written_table_row_is_not_seen(data, engine, monkeypatch):
+    """一列展開兩台、只寫進一台：這一列不算匯入過，重貼不能被擋。"""
+    text = T("10.0.0.2-3\tp1\t處理中")
+    restore = _boom_on(monkeypatch, 2)
+    _fail_apply(data, text)
+    d = _import_audit(engine)
+    assert "寫入 1 筆、沒寫入 1 筆" in d["summary"] and "rows" not in d, d
+    restore()
+    assert _not_seen(_preview(data, text))
+
+
+@pytest.mark.parametrize("inject", [False, True])
+def test_f5_progress_is_optional_bulk_and_transfer(data, engine, monkeypatch, inject):
+    """其他呼叫者（批次修改、整批轉單）不帶 progress；帶不帶結果都一樣，帶了就記到實際寫入的。"""
+    from webvuln import main as m, transfers
+    seen, passed = {}, []
+
+    def spy(name, real):
+        def wrapped(*a, **k):
+            passed.append("progress" in k)
+            if inject:
+                k["progress"] = seen.setdefault(name, {})
+            return real(*a, **k)
+        return wrapped
+    monkeypatch.setattr(m, "_run_bulk", spy("bulk", m._run_bulk))
+    monkeypatch.setattr(transfers, "apply", spy("xfer", transfers.apply))
+    ids = sorted(f["id"] for f in data.get("/api/findings").json() if f["host"] in ("10.0.0.2", "10.0.0.3"))
+    r = data.post("/api/findings/bulk-overlay", json={"ids": ids, "set_progress": True, "progress": "處理中"}).json()
+    assert (r["changed"], r["failed"]) == (2, []) and r["batch_no"]
+    body = {"ids": ids, "owner": "陳小美", "department": "乙部", "reason": "組織調整"}
+    pv = data.post("/api/transfers/preview", json=body).json()
+    x = data.post("/api/transfers", json=dict(body, expect=pv["expect"])).json()
+    assert (x["changed"], x["failed"]) == (2, []) and x["transfer_no"]
+    assert passed == [False, False]
+    if inject:
+        assert seen["bulk"] == {"done_ids": ids, "changed": 2, "batch_no": r["batch_no"]}
+        assert seen["xfer"] == {"done_ids": ids, "changed": 2, "transfer_nos": [x["transfer_no"]]}
 
 
 def test_f2_ai_prompt_new_rules():

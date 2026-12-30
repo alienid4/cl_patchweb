@@ -139,7 +139,8 @@ def _excel_values(db: Session, f: Finding) -> tuple:
 
 def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect: dict,
           clear_target: bool, scope_ok: Callable[[Finding], bool], ip: Optional[str],
-          pre_write: Optional[Callable] = None, batch_of: Optional[dict] = None) -> dict:
+          pre_write: Optional[Callable] = None, batch_of: Optional[dict] = None,
+          progress: Optional[dict] = None) -> dict:
     """todo：[(finding_id, vuln_key)]，已通過預檢的權限與指紋。一筆一個交易：負責人與部門一起成功或一起失敗。
     pre_write(db, finding_id, 第一列)：同一交易裡、轉單之前要先寫的東西（表格匯入 W25 的進度／日期）；
     不給就跟原本一樣。回傳值若是函式，commit 成功後呼叫。
@@ -214,6 +215,7 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                                 excel_owner=excel_owner, excel_department=excel_dept,
                                 origin_owner=excel_owner, origin_department=excel_dept, status="applied"))
             db.commit()
+            batchedit.note_commit(progress, fid, True, transfer_no=number)
             if committed is not None:
                 committed()
             no = number

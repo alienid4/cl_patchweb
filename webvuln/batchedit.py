@@ -154,6 +154,20 @@ def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
     return after
 
 
+def note_commit(progress: Optional[dict], fid: int, changed, batch_no: Optional[int] = None,
+                transfer_no: Optional[int] = None) -> None:
+    """逐筆寫入的迴圈每 commit 成功一筆就記一次（W25-F5）：中途出錯時呼叫端才知道實際寫了什麼。
+    progress 是呼叫端給的共用 dict；不給就什麼都不做。"""
+    if progress is None:
+        return
+    progress.setdefault("done_ids", []).append(fid)
+    progress["changed"] = progress.get("changed", 0) + int(changed)
+    if batch_no is not None:
+        progress["batch_no"] = batch_no
+    if transfer_no is not None and transfer_no not in progress.setdefault("transfer_nos", []):
+        progress["transfer_nos"].append(transfer_no)
+
+
 def yield_to_others(done: int) -> None:
     """done：已經處理完幾筆。只能在上一筆 commit／rollback 之後呼叫。"""
     if done and done % YIELD_EVERY == 0:

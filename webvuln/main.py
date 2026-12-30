@@ -968,7 +968,7 @@ def api_bulk_preview(body: BulkOverlayIn, db: Session = Depends(get_db),
 
 
 def _run_bulk(db: Session, user, todo: list, rows_by_key: dict, summary: str, note_mode: str,
-              check_expect: bool, ip) -> dict:
+              check_expect: bool, ip, progress: Optional[dict] = None) -> dict:
     """批次寫入迴圈（批次修改 W24 與表格匯入 W25 共用）：一筆一個交易（疊加層＋稽核＋復原用紀錄）。
     呼叫前要先結束讀取交易（db.rollback）。todo 每筆：fid／tgt／key／tgt_id／batch_id／fields／chk／owner／pick／expect。"""
     uname = getattr(user, "username", None)
@@ -1036,6 +1036,7 @@ def _run_bulk(db: Session, user, todo: list, rows_by_key: dict, summary: str, no
                 security.log_audit(db, username=uname, action="set_overlay", target=f"vuln:{r1['vuln_key']}",
                                    detail=str(log), ip=ip)
             # commit 成功才算數
+            batchedit.note_commit(progress, fid, differs, batch_no=no)
             changed += differs
             unchanged += not differs
             rec_no = no
@@ -1408,23 +1409,24 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
     acked = tableimport.acked_lines(plan["groups"])   # 寫入前先組好：組不出來就一筆都不寫（W25-F4）
     state = {"no": None}   # 轉單列的進度／日期也記在同一個批次號
 
-    def write_audit(rows: list, note: str = "") -> None:
-        text = "%s：寫入 %d 筆、沒寫入 %d 筆%s" % (summary, out["changed"], len(out["failed"]), note)
+    progress: dict = {}   # 每 commit 一筆就記，中途出錯時照這份寫紀錄（W25-F5）
+
+    def write_audit(fingerprints: dict, not_written: int, note: str = "", show_acked: bool = True) -> None:
+        text = "%s：寫入 %d 筆、沒寫入 %d 筆%s" % (summary, out["changed"], not_written, note)
         if state["no"]:
             text += "，批次號 %d" % state["no"]
         if out["transfer_nos"]:
             text += "，轉單號 %s" % "、".join(str(x) for x in out["transfer_nos"])
-        if acked:
+        if acked and show_acked:
             text += "；台數不符已核對（以展開台數為準）：%s" % "；".join(acked)
         _audit_after_commit(db, swallow_all=True, username=uname, action=tableimport.AUDIT_ACTION,
                             target="count:%d" % out["changed"], ip=ip,
-                            detail=json.dumps({"summary": text, "rows": sorted({e["hash"] for e in rows})},
-                                              ensure_ascii=False))
+                            detail=json.dumps(dict(fingerprints, summary=text), ensure_ascii=False))
 
     def write_all() -> None:
         nonlocal hosts
         db.rollback()   # 寫入取鎖前先結束讀取交易
-        run = _run_bulk(db, user, normal, rows_by_key, summary, "append", True, ip)
+        run = _run_bulk(db, user, normal, rows_by_key, summary, "append", True, ip, progress=progress)
         out["batch_no"], out["changed"], out["failed"] = run["batch_no"], run["changed"], run["failed"]
         out["applied_ids"] = run["done_ids"]
         hosts |= run["hosts"]
@@ -1466,7 +1468,8 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
                 continue
             db.rollback()
             r = transfers.apply(db, user, target, todo, rows_by_key, body.expect, False,
-                                lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of)
+                                lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of,
+                                progress=progress)
             bad = {x["id"] for x in r["failed"]}
             ok_ids = [fid for fid, _k in todo if fid not in bad]
             out["failed"] += r["failed"]
@@ -1493,7 +1496,12 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
         # 寫到一半出錯：已經寫進去的不能沒有紀錄
         db.rollback()
         try:
-            write_audit(entries, "（套用中途出錯，可能只寫入一部分、上列筆數可能不完整，請到批次修改紀錄與轉單紀錄核對）")
+            done = progress.get("done_ids", [])
+            out["changed"] = progress.get("changed", 0)
+            state["no"] = state["no"] or progress.get("batch_no")
+            out["transfer_nos"] = progress.get("transfer_nos", [])
+            write_audit(tableimport.aborted_detail(entries, done), len(entries) - len(done),
+                        "（套用中途出錯，請到批次修改紀錄與轉單紀錄核對）", show_acked=bool(done))
         except Exception:  # noqa: BLE001 - 不蓋掉原本的錯誤
             logging.getLogger(__name__).exception("貼上申請表：出錯後的操作紀錄也沒寫成")
         raise
@@ -1502,7 +1510,7 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
     done = set(out["applied_ids"])
     written = [e for e in entries if e["fid"] in done]
     if done:
-        write_audit(written)   # 寫完資料馬上記，之後的整理失敗也不會漏
+        write_audit({"rows": sorted({e["hash"] for e in written})}, len(out["failed"]))   # 寫完資料馬上記，之後的整理失敗也不會漏
         try:
             db.expire_all()   # 轉出去之後可能已不在自己權限內：掛附件只帶仍有權限的筆（規則同 _attach_many）
             now = _latest_rows(db)

@@ -308,6 +308,18 @@ def acked_lines(groups: list) -> list[str]:
     return list(out.values())
 
 
+def aborted_detail(entries: list, done_ids) -> dict:
+    """套用中途出錯時的指紋欄位（W25-F5）。一列的每一筆都寫進去了才放 rows（重貼時才算匯入過）；
+    其餘放 attempted_rows，只留紀錄、不參與重貼比對。"""
+    done = set(done_ids)
+    left = {e["hash"] for e in entries if e["fid"] not in done}
+    full = sorted({e["hash"] for e in entries} - left)
+    out = {"aborted": True, "attempted_rows": sorted(left)}
+    if full:
+        out["rows"] = full
+    return out
+
+
 def row_hash(r: dict, progress: Optional[str]) -> str:
     v = [sorted(r["ips"]), sorted(r["plugins"]), progress or "", r["date"] or "", r["owner"], r["emp"],
          r["department"], r["reason"]]
