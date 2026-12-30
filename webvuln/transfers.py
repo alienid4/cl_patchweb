@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-from typing import Callable, Iterable, Optional
+from typing import Callable, Optional
 
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
@@ -77,9 +77,8 @@ def allowed_departments(db: Session) -> set:
 
 
 def check_target(db: Session, owner: Optional[str], department: Optional[str], pick: Optional[str],
-                 reason: Optional[str], currents: Iterable = ()) -> dict:
-    """新負責人／新部門／原因。不合格丟 ValueError。回 {owner, department, reason, person, warning}。
-    currents：要轉的那幾筆現在的負責人；全部跟 owner 相同＝只換部門。"""
+                 reason: Optional[str]) -> dict:
+    """新負責人／新部門／原因。不合格丟 ValueError。回 {owner, department, reason, person, warning}。"""
     owner, department, reason = _n(owner), _n(department), (reason or "").strip()
     if not owner:
         raise ValueError("請選新負責人")
@@ -91,10 +90,7 @@ def check_target(db: Session, owner: Optional[str], department: Optional[str], p
         raise ValueError("轉單原因最多 %d 字" % REASON_MAX)
     if len(owner) > 100 or len(department) > 200:
         raise ValueError("負責人或部門名稱太長")
-    currents = [_n(c) for c in currents]
-    # 名錄未啟用時，只換部門（人沒變）照舊可以過；名錄啟用時照舊要查名錄（W26）
-    unchanged = bool(currents) and all(c == owner for c in currents) and not directory.active(db)
-    chk = directory.check_owner(db, owner, owner if unchanged else None, pick)
+    chk = directory.check_owner(db, owner, None, pick)
     if not chk["ok"]:
         raise ValueError(chk["error"])
     known = allowed_departments(db)

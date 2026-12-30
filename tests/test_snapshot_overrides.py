@@ -2,7 +2,6 @@
 import pytest
 
 from webvuln import query
-from conftest import seed_owners
 
 
 def _import(client):
@@ -22,11 +21,6 @@ def _import(client):
 def _rows(client, sheet):
     snap = client.get("/api/snapshot", params={"full": 1}).json()
     return next(s for s in snap["sheets"] if s["name"] == sheet)["rows"]
-
-
-@pytest.fixture(autouse=True)
-def _owners_in_directory(engine):
-    seed_owners(engine, "孫大文", "錢小芳")
 
 
 @pytest.mark.usefixtures("legacy_cross_dept")

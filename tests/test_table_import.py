@@ -592,71 +592,79 @@ def test_low_progress_options_come_from_system(data):
     assert "'說明'" in js and "'更多'" in js and "wx-sortkey" in js
 
 
-# ── W25-F2：名錄空白時不能換負責人（貼表、轉單、批次、單筆同一套）──
-NEED_DIR = "要先匯入員工名錄才能換負責人"
+# ── W25-F3：名錄規則四個入口同一套（沒匯入過 AD 名單＝自由輸入；匯入後只認名錄）──
+UNCHECKED = "名錄未匯入，姓名未檢查"
 
 
-@pytest.fixture
-def nodir(client, engine):
-    """名錄完全空白（沒有任何人、沒有群組）。"""
+@pytest.fixture(params=["empty", "manual", "ad"])
+def state(request, client, engine):
+    """名錄三種狀態：完全空白／只有手動新增的人／匯入過 AD 名單。"""
     _import(client, [_row("10.0.0.1"), _row("10.0.0.2")])
-    return client
-
-
-def test_f2_empty_directory_table_blocks_owner_change(nodir):
-    pv = _preview(nodir, "IP\t弱點編號\t負責人\n10.0.0.1\tp1\t李小華")
-    assert NEED_DIR in pv["groups"][0]["blocked"] and not pv["can_apply"]
-    pv = _preview(nodir, T("10.0.0.1\tp1\t\t李小華\t乙部\t組織調整", head=XFER_HEAD))
-    assert NEED_DIR in pv["groups"][0]["blocked"] and not pv["can_apply"]
-
-
-def test_f2_empty_directory_department_only_still_passes(nodir, engine):
+    if request.param == "manual":
+        with _fac(engine)() as s:
+            s.add(DirectoryEntry(kind="person", source="manual", employee_id="M001", chinese_name="李小華",
+                                 display_name="李小華", department="甲部", email="m@example.test", enabled=True))
+            s.commit()
+    if request.param == "ad":
+        _people(engine)
     with _fac(engine)() as s:
         security.create_user(s, "w_b", "pw12345", role="dept_admin", display_name="乙窗口", department="乙部")
-    res = _run(nodir, T("10.0.0.1\tp1\t\t王大明\t乙部\t改部門", head=XFER_HEAD))
-    assert res["transfer_nos"] and _state(engine)[("10.0.0.1", "p1")][:2] == ("王大明", "乙部")
+    return request.param
 
 
-def test_f2_empty_directory_transfer_endpoint_same_rule(nodir, engine):
-    with _fac(engine)() as s:
-        security.create_user(s, "w_b", "pw12345", role="dept_admin", display_name="乙窗口", department="乙部")
-    ids = [f["id"] for f in nodir.get("/api/findings").json()]
-    body = {"ids": ids, "owner": "隨便打", "department": "乙部", "reason": "移交"}
-    r = nodir.post("/api/transfers/preview", json=body)
-    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
-    r = nodir.post("/api/transfers", json=dict(body, expect={}))
-    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
-    same = dict(body, owner="王大明")
-    p = nodir.post("/api/transfers/preview", json=same)
-    assert p.status_code == 200, p.text
-    r = nodir.post("/api/transfers", json=dict(same, expect=p.json()["expect"]))
-    assert r.status_code == 200 and r.json()["changed"] == 2, r.text
+def _first_id(client):
+    return sorted(client.get("/api/findings").json(), key=lambda f: f["host"])[0]["id"]
 
 
-def test_f2_empty_directory_single_and_bulk_edit(nodir, engine):
-    fid = nodir.get("/api/findings").json()[0]["id"]
-    r = nodir.post("/api/findings/%d/overlay" % fid, json={"owner": "李小華", "set_owner": True})
-    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
-    pv = nodir.post("/api/findings/bulk-overlay/preview", json={"ids": [fid], "owner": "李小華", "set_owner": True}).json()
-    assert pv["will_change"] == 0 and NEED_DIR in pv["failed"][0]["error"]
-    r = nodir.post("/api/findings/bulk-overlay", json={"ids": [fid], "owner": "李小華", "set_owner": True})
-    assert r.status_code == 400 or r.json()["changed"] == 0, r.text
-    # 負責人不變照舊可以存
-    r = nodir.post("/api/findings/%d/overlay" % fid, json={"owner": "王大明", "set_owner": True})
-    assert r.status_code == 200, r.text
+def test_f3_table_owner_change(state, client, engine):
+    text = "IP\t弱點編號\t負責人\n10.0.0.1\tp1\t隨便打"
+    pv = _preview(client, text)
+    if state == "ad":
+        assert "查無" in pv["groups"][0]["blocked"] and not pv["can_apply"]
+        assert UNCHECKED not in _items(pv)[0]["hints"]
+        return
+    assert pv["can_apply"] and UNCHECKED in _items(pv)[0]["hints"], pv
+    assert _apply(client, text, pv).status_code == 200
+    assert _state(engine)[("10.0.0.1", "p1")][0] == "隨便打"
 
 
-def test_f2_manual_only_directory_table_and_transfer_agree(nodir, engine):
-    """只有手動新增的人（沒匯入過 AD）：兩邊都只認名錄裡的人。"""
-    with _fac(engine)() as s:
-        s.add(DirectoryEntry(kind="person", source="manual", employee_id="M001", chinese_name="李小華",
-                             display_name="李小華", department="甲部", email="m@example.test", enabled=True))
-        s.commit()
-    fid = nodir.get("/api/findings").json()[0]["id"]
-    body = {"ids": [fid], "owner": "查無此人", "department": "甲部", "reason": "移交"}
-    assert nodir.post("/api/transfers/preview", json=body).status_code == 400
-    assert "查無" in _preview(nodir, "IP\t弱點編號\t負責人\n10.0.0.1\tp1\t查無此人")["groups"][0]["blocked"]
-    assert nodir.post("/api/transfers/preview", json=dict(body, owner="李小華")).status_code == 200
+def test_f3_table_transfer(state, client, engine):
+    text = T("10.0.0.1\tp1\t\t隨便打\t乙部\t組織調整", head=XFER_HEAD)
+    pv = _preview(client, text)
+    if state == "ad":
+        assert "查無" in pv["groups"][0]["blocked"] and not pv["can_apply"]
+        return
+    assert pv["can_apply"] and UNCHECKED in _items(pv)[0]["hints"], pv
+    r = _apply(client, text, pv)
+    assert r.status_code == 200 and r.json()["transfer_nos"], r.text
+    assert _state(engine)[("10.0.0.1", "p1")][:2] == ("隨便打", "乙部")
+
+
+def test_f3_unchanged_owner_has_no_mark(state, client):
+    pv = _preview(client, "IP\t弱點編號\t負責人\t處理進度\n10.0.0.1\tp1\t王大明\t處理中")
+    assert pv["can_apply"] and UNCHECKED not in _items(pv)[0]["hints"]
+
+
+def test_f3_transfer_endpoint(state, client):
+    body = {"ids": [_first_id(client)], "owner": "隨便打", "department": "乙部", "reason": "移交"}
+    r = client.post("/api/transfers/preview", json=body)
+    assert r.status_code == (400 if state == "ad" else 200), r.text
+    if state != "ad":
+        r = client.post("/api/transfers", json=dict(body, expect=r.json()["expect"]))
+        assert r.status_code == 200 and r.json()["changed"] == 1, r.text
+
+
+def test_f3_bulk_edit(state, client):
+    body = {"ids": [_first_id(client)], "owner": "隨便打", "set_owner": True}
+    pv = client.post("/api/findings/bulk-overlay/preview", json=body).json()
+    assert pv["will_change"] == (0 if state == "ad" else 1), pv
+    if state != "ad":
+        assert client.post("/api/findings/bulk-overlay", json=body).json()["changed"] == 1
+
+
+def test_f3_single_edit(state, client):
+    r = client.post("/api/findings/%d/overlay" % _first_id(client), json={"owner": "隨便打", "set_owner": True})
+    assert r.status_code == (400 if state == "ad" else 200), r.text
 
 
 # ── W25-F2：同一組拆成多列，台數合起來比 ──

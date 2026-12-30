@@ -7,7 +7,6 @@ from sqlalchemy import select
 
 from webvuln import cases, query
 from webvuln.models import AuditLog, Case
-from conftest import seed_owners
 
 T = dt.date.today()
 PROGS = ["", "處理中", "要申請展延", "要申請例外", "等複掃", "展延送審中", "例外送審中"]
@@ -278,8 +277,7 @@ def test_indep_duplicate_key_rows(client, session):
                                      + rep["no_due_count"])
 
 
-def test_indep_stale_clock(client, session, engine):
-    seed_owners(engine, "o")
+def test_indep_stale_clock(client, session):
     fs = [dict(sheet_key="s1", plugin_id=str(i), name=f"n{i}", host=f"s{i}", severity="High",
                remediation_due=d(5), close_status="未結案") for i in range(3)]
     _imp(client, fs)

@@ -1179,6 +1179,10 @@ def _transfer_plan(db: Session, user, body: TransferIn) -> dict:
         raise HTTPException(status_code=400, detail="未選取任何弱點")
     if len(body.ids) > batchedit.MAX_ITEMS:
         raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.ids)))
+    try:
+        target = transfers.check_target(db, body.owner, body.department, body.owner_pick, body.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     rows_by_key = _latest_rows(db)
     ok, skipped, failed, seen = [], [], [], set()
     for fid in body.ids:
@@ -1194,11 +1198,6 @@ def _transfer_plan(db: Session, user, body: TransferIn) -> dict:
         if not _rows_scope_ok(user, rows_by_key[k], db):
             skipped.append({"id": fid, "error": "無權限"}); continue
         ok.append((fid, k, rows_by_key[k][0]))
-    try:
-        target = transfers.check_target(db, body.owner, body.department, body.owner_pick, body.reason,
-                                        currents=[f.owner for _, _, f in ok])
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     return {"target": target, "ok": ok, "skipped": skipped, "failed": failed, "unique": len(seen),
             "rows_by_key": rows_by_key}
 
@@ -1401,8 +1400,7 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
     targets = []
     try:
         for (owner, dept, reason, pick), todo in moves.items():
-            targets.append((transfers.check_target(db, owner, dept, pick, reason,
-                                                   currents=[rows_by_key[k][0].owner for _, k in todo]), todo))
+            targets.append((transfers.check_target(db, owner, dept, pick, reason), todo))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     batch_of = {k: rows_by_key[k][0].batch_id for k in {e["key"] for e in entries}}

@@ -112,13 +112,3 @@ def legacy_cross_dept(monkeypatch):
     還原／快照行為（W26 之前做的批次仍要能復原），所以暫時拿掉那道擋。擋本身在 test_transfer.py 驗。"""
     from webvuln import transfers
     monkeypatch.setattr(transfers, "cross_department_error", lambda *a, **k: None)
-
-
-def seed_owners(engine, *names):
-    """W25-F2 起換負責人只認名錄：放幾位手動新增的人（不算「名錄啟用」、沒有信箱，不影響其他行為）。"""
-    from webvuln.models import DirectoryEntry
-    with sessionmaker(bind=engine, expire_on_commit=False, class_=Session)() as s:
-        for i, n in enumerate(names):
-            s.add(DirectoryEntry(kind="person", source="manual", employee_id="T%03d" % i, chinese_name=n,
-                                 display_name=n, enabled=True))
-        s.commit()

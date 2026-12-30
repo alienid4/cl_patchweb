@@ -19,6 +19,7 @@ from . import batchedit, cases, directory, logic, names, query, transfers
 from .models import AuditLog, Case
 
 AUDIT_ACTION = "table_import"
+UNCHECKED_OWNER = "名錄未匯入，姓名未檢查"
 COLUMNS = ("組別", "IP", "弱點編號", "申請書台數", "處理進度", "預計完成日", "負責人", "部門", "原因")
 
 # 白話寫法：看不出是展延、例外還是結案 → 要人選，不可猜
@@ -327,8 +328,7 @@ def _resolve_owner(db: Session, r: dict, pick: Optional[str], full: bool) -> dic
     """負責人對名錄。回 {person, group, error, candidates}。"""
     out = {"person": None, "group": False, "error": "", "candidates": []}
     name = r["owner"]
-    if directory.is_empty(db):
-        out["error"] = directory.DIRECTORY_EMPTY
+    if not directory.active(db):   # 沒匯入過 AD 名單：自由輸入、不對名錄（跟轉單／批次／單筆同一套，W25-F3）
         return out
     picked = directory.by_pick(db, pick) if pick else None
     g = None if r["emp"] else directory.group_by_name(db, name)
@@ -433,6 +433,7 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
     conflict_seen = set()
     checked: dict = {}   # 同一個轉單目標（人、部門、原因）只查一次名錄與信箱
     seq = 0              # 預覽的固定項次
+    checking_names = directory.active(db)
     counts = group_counts(p["rows"])
 
     for r, m in zip(p["rows"], matched):
@@ -460,7 +461,7 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
             names.collapse(state(k)["department"]) != r["department"] for k in m["keys"])
         if renamed or moved:   # 換人，或轉單（同名要能挑、員編要生效）
             who = _resolve_owner(db, r, owner_pick.get(str(n)), full)
-            if who["error"] and not renamed and not who["candidates"] and (not r["emp"] or directory.is_empty(db)):
+            if who["error"] and not renamed and not who["candidates"] and not r["emp"]:
                 who["error"] = ""   # 人沒換、名錄也沒有這個名字：照轉單原本的檢查（W26）決定
             if who["error"]:
                 blocked.append("表格第 %d 列：%s" % (n, who["error"]))
@@ -493,6 +494,8 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
 
             owner = r["owner"] if r["owner"] and names.collapse(before["owner"]) != r["owner"] else ""
             dept = r["department"] if r["department"] and names.collapse(before["department"]) != r["department"] else ""
+            if owner and not checking_names:
+                item["hints"].append(UNCHECKED_OWNER)
             fields = {}
             if progress is not None and progress != (before["status"] or ""):
                 fields["progress"] = progress
@@ -510,13 +513,12 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                         raise ValueError("轉單原因必填，請填「原因」欄")
                     if not (who["error"]):
                         person = who["person"]
-                        if person is None and names.collapse(before["owner"]) != r["owner"]:
+                        if person is None and checking_names and names.collapse(before["owner"]) != r["owner"]:
                             raise ValueError("名錄查無此人：%s" % r["owner"])
                         pick = "d:%d" % person.id if person is not None else None
-                        same_owner = names.collapse(before["owner"]) == r["owner"]
-                        want = (r["owner"], r["department"], pick, r["reason"], same_owner)
+                        want = (r["owner"], r["department"], pick, r["reason"])
                         if want not in checked:
-                            got = transfers.check_target(db, *want[:4], currents=[before["owner"]])
+                            got = transfers.check_target(db, *want)
                             checked[want] = (got, transfers.no_mail_notice(db, got))
                         target, no_mail = checked[want]
                     part, fields = fields, {}

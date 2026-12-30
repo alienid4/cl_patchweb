@@ -12,17 +12,11 @@ from sqlalchemy import inspect
 from sqlalchemy.orm import Session, sessionmaker
 
 from webvuln import appsettings, config, mailer, query, security
-from conftest import seed_owners
 from webvuln.models import Attachment, Case, DirectoryEntry, MailLog
 
 APP = Path(__file__).resolve().parents[1]
 TODAY = dt.date.today().isoformat()
 A, B, C = "甲部", "乙部", "丙部"
-
-
-@pytest.fixture(autouse=True)
-def _owners_in_directory(engine):
-    seed_owners(engine, "王大明", "李小華", "陳丙", "陳甲", "甲同仁", "乙同仁", "無信箱", "原指定")
 
 
 def _row(ip, owner="王大明", dept=A, plugin="p1", **kw):
@@ -313,9 +307,9 @@ def test_bulk_cross_department_blocked(client, world):
 
 def test_owner_from_other_department_blocked_same_department_ok(client, engine, world):
     with _db(engine) as s:
-        for name, dept in (("李小華", B), ("甲同仁", A)):   # 名錄裡已有手動新增的人 → 改成 AD 匯入、掛部門
-            e = s.query(DirectoryEntry).filter_by(chinese_name=name).one()
-            e.source, e.department = "ad_import", dept
+        for emp, name, dept in (("E1", "李小華", B), ("E2", "甲同仁", A)):
+            s.add(DirectoryEntry(kind="person", employee_id=emp, chinese_name=name, department=dept,
+                                 source="ad_import", enabled=True))
         s.commit()
     url = "/api/findings/%d/overlay" % world["h1"]
     r = client.post(url, json={"set_owner": True, "owner": "李小華"})

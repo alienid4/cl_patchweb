@@ -23,16 +23,10 @@ KIND_GROUP = "group"
 SEARCH_LIMIT = 20
 OWNER_REQUIRED = "負責人須從名錄選擇"
 DEPT_REQUIRED = "部門須從清單選擇"
-DIRECTORY_EMPTY = "要先匯入員工名錄才能換負責人"
 
 
 def person_count(db: Session) -> int:
     return db.execute(select(func.count(DirectoryEntry.id)).where(DirectoryEntry.kind == KIND_PERSON)).scalar() or 0
-
-
-def is_empty(db: Session) -> bool:
-    """名錄空白＝沒有任何在職人員、也沒有啟用的群組：誰都不能被換成負責人（W25-F2）。"""
-    return db.execute(select(DirectoryEntry.id).where(DirectoryEntry.enabled.is_(True)).limit(1)).first() is None
 
 
 def active(db: Session) -> bool:
@@ -87,7 +81,7 @@ def status(db: Session, now: Optional[dt.datetime] = None, is_super: bool = Fals
         if is_super:
             stale += "；請重新匯入 AD 名單"
     fails = appsettings.get_json(db, FAIL_KEY, {}) or {}
-    return {"persons": n, "groups": g, "active": act, "empty": is_empty(db),
+    return {"persons": n, "groups": g, "active": act,
             "warning": "" if act else "尚未匯入 AD 名單，負責人無法驗證",
             "last_import_at": last.isoformat(timespec="seconds") if last else None,
             "last_import_label": last.isoformat(timespec="seconds").replace("T", " ") if last else "尚未匯入",
@@ -529,14 +523,11 @@ def save_group(db: Session, gid: Optional[int], name: str, email: str, departmen
 
 # ── 負責人／部門驗證與帳號連結 ──
 def check_owner(db: Session, new_owner: Optional[str], current: Optional[str], pick_id: Optional[str]) -> dict:
-    """回 {ok, error, kind, person}。空字串（回到 Excel 值）與不變一律放行；
-    要換人：名錄空白一律擋，否則只認名錄裡的人或群組（貼表、轉單、批次、單筆同一套，W25-F2）。"""
+    """回 {ok, error, kind, person}。空字串（回到 Excel 值）與不變一律放行；名錄未啟用也放行（舊行為）。"""
     out = {"ok": True, "error": "", "kind": "", "person": None}
     v = names.collapse(new_owner)
-    if not v or v == names.collapse(current):
+    if not v or v == names.collapse(current) or not active(db):
         return out
-    if is_empty(db):
-        return {"ok": False, "error": DIRECTORY_EMPTY, "kind": "", "person": None}
     picked = by_pick(db, pick_id) if pick_id else None
     g = group_by_name(db, v)
     if g is not None and (picked is None or picked.id == g.id):   # 群組優先（群組名不會跟名錄的人同名）

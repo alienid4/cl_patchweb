@@ -83,12 +83,12 @@ def test_login_upserts_new_hire_with_audit(client, session, monkeypatch):
 
 
 def test_first_login_does_not_activate_directory(client, session, monkeypatch):
-    """探測：只有一個人 AD 登入 → 名錄不算啟用（不提醒過舊）；但換負責人只認名錄裡的人（W25-F2）。"""
+    """探測：只有一個人 AD 登入 → 名錄不算啟用（不擋自由輸入、不提醒過舊）。"""
     _batch(session)
     _login(client, monkeypatch, "snew", NEW)
     assert _person(session, "90000099") is not None
     assert not directory.active(session) and directory.status(session)["stale_warning"] == ""
-    assert not directory.check_owner(session, "王大同", "陳小美", None)["ok"]
+    assert directory.check_owner(session, "王大同", "陳小美", None)["ok"]
 
 
 def test_login_without_employee_id_attr_not_written(client, session, monkeypatch):
