@@ -332,6 +332,7 @@ html, body {
 }
 .detail-table td { padding: 8px 10px; border-bottom: 1px solid #eef1f5; vertical-align: top; }
 .detail-table tbody tr:hover { background: #f8fafd; }
+.detail-table tbody tr.row-raw { cursor: pointer; }
 .detail-table .row-overdue { background: #fff5f5; }
 .detail-table .row-overdue:hover { background: #ffecec; }
 .col-name { max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

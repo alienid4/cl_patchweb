@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import unicodedata
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
+
+from .dbbackup import backup_sqlite
 
 PREFIX = "v2|"
 MIGRATION_FLAG = "rowkey_v2_migrated"
@@ -128,13 +129,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
     backup = None
     if db_path and Path(db_path).exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        for suf in ("", "-wal", "-shm"):
-            src = Path(db_path + suf)
-            if src.exists():
-                dst = Path(f"{db_path}{suf}.bak-before-rowkey-{ts}")
-                shutil.copy2(src, dst)
-                if suf == "":
-                    backup = str(dst)
+        backup = str(Path(f"{db_path}.bak-before-rowkey-{ts}"))
+        backup_sqlite(db_path, backup)
 
     # 1) 每一批都補 row_key（趨勢／本期新結案要比對前後兩批，舊批也要有）
     batches = session.execute(select(ImportBatch).order_by(ImportBatch.id)).scalars().all()
@@ -154,7 +150,7 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
               "backup": backup, "at": datetime.now().isoformat(timespec="seconds")}
     COPY_FIELDS = ("sheet_key", "plugin_id", "host", "department", "owner", "owner_override",
                    "department_override", "track_note", "target_date", "status", "note",
-                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at")
+                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at", "rescan_sent_at")
 
     # 2) 承辦記錄
     for c in session.execute(select(Case)).scalars().all():
@@ -190,6 +186,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
         a.vuln_key = targets[0]
         report["attachments_moved"] += 1
 
+    from . import applyevents
+    report["events_moved"] = applyevents.rename(session, fan)   # 申請事件同一交易改掛（W16）
     session.add(AppSetting(key=MIGRATION_FLAG, value=json.dumps(report, ensure_ascii=False)))
     session.commit()
     report["copied_manual"] = sum(1 for x in report["copied"] if x["manual"])

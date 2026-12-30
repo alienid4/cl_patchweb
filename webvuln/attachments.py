@@ -61,8 +61,11 @@ def counts_by_vuln_key(session: Session) -> dict:
 
 
 def save_for_finding(session: Session, finding_id: int, data: bytes, orig_name: str,
-                     kind: str | None, username: str | None) -> dict:
-    """存一個附件：驗副檔名/大小 → sha256 去重 → 寫檔(若新) → 入 metadata。回傳該筆 row。"""
+                     kind: str | None, username: str | None, commit: bool = True,
+                     written: list | None = None) -> dict:
+    """存一個附件：驗副檔名/大小 → sha256 去重 → 寫檔(若新) → 入 metadata。回傳該筆 row。
+    commit=False（批次用）：只 flush，讓呼叫端把附件跟復原紀錄放在同一個交易。
+    written：這次新寫出的實體檔名會放進去，呼叫端 rollback 後用 remove_if_unused 清掉。"""
     f = session.get(Finding, finding_id)
     if f is None:
         raise ValueError("弱點不存在")
@@ -90,6 +93,8 @@ def save_for_finding(session: Session, finding_id: int, data: bytes, orig_name: 
         stored = dupe.stored_name
     else:
         stored = uuid.uuid4().hex + ext
+        if written is not None:
+            written.append(stored)   # 先記再寫：寫一半失敗也清得到
         (d / stored).write_bytes(data)
 
     a = Attachment(
@@ -99,7 +104,10 @@ def save_for_finding(session: Session, finding_id: int, data: bytes, orig_name: 
         uploaded_at=dt.datetime.now(),
     )
     session.add(a)
-    session.commit()
+    if commit:
+        session.commit()
+    else:
+        session.flush()
     return _row(a)
 
 
@@ -117,12 +125,25 @@ def get_file(session: Session, att_id: int):
 
 def delete(session: Session, att_id: int) -> bool:
     """刪一筆附件 metadata；若無其他筆參照同一實體檔，連實體檔一起刪。"""
+    stored = delete_row(session, att_id)
+    if stored is None:
+        return False
+    session.commit()
+    remove_if_unused(session, stored)
+    return True
+
+
+def delete_row(session: Session, att_id: int) -> str | None:
+    """只刪 metadata、不 commit；回實體檔名（None＝沒有這筆）。commit 後再呼叫 remove_if_unused。"""
     a = session.get(Attachment, att_id)
     if a is None:
-        return False
-    stored = a.stored_name
+        return None
     session.delete(a)
-    session.commit()
+    session.flush()
+    return a.stored_name
+
+
+def remove_if_unused(session: Session, stored: str) -> None:
     others = session.execute(
         select(Attachment).where(Attachment.stored_name == stored).limit(1)
     ).scalars().first()
@@ -133,4 +154,3 @@ def delete(session: Session, att_id: int) -> bool:
                 p.unlink()
         except OSError:
             pass
-    return True

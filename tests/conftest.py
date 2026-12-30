@@ -1,6 +1,17 @@
 import os
+import tempfile
 
 import pytest
+
+# 在 git 掛勾裡跑測試（pre-commit，尤其 worktree commit）會帶 GIT_DIR／GIT_INDEX_FILE，有些測試在暫存資料夾下 git 指令，
+# 不清掉就會打到真的 repo（2026-12-30 實際發生：共用設定變成 core.bare=true、暫存區被蓋掉）。GIT_ 開頭一律清掉。
+for _k in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_k]
+
+# 測試一律用暫存資料夾：預設 DB、附件、刪批次前的備份都不落在 APP/data（要在 import webvuln 之前設）
+_TMP_DATA = tempfile.mkdtemp(prefix="webvuln_test_")
+os.environ["WEBVULN_DB_URL"] = "sqlite:///" + os.path.join(_TMP_DATA, "vuln.db").replace("\\", "/")
+os.environ["WEBVULN_UPLOAD_DIR"] = os.path.join(_TMP_DATA, "uploads")
 
 # 測試不啟動每週自動寄信的背景執行緒（它會連真實 DB；2026-10-27）
 os.environ.setdefault("WEBVULN_AUTO_MAIL_THREAD", "0")
@@ -93,3 +104,11 @@ def super_login(client, engine):
         security.create_user(s, "su_fixture", "pw12345", role="super_admin", display_name="測試管理員")
     assert client.post("/api/login", json={"username": "su_fixture", "password": "pw12345"}).status_code == 200
     return client
+
+
+@pytest.fixture
+def legacy_cross_dept(monkeypatch):
+    """W26 起批次修改／單筆編輯不能改到別部門（一律走轉單）。掛這個的測試是在驗「改過部門的資料」之後的
+    還原／快照行為（W26 之前做的批次仍要能復原），所以暫時拿掉那道擋。擋本身在 test_transfer.py 驗。"""
+    from webvuln import transfers
+    monkeypatch.setattr(transfers, "cross_department_error", lambda *a, **k: None)

@@ -240,6 +240,7 @@ def test_directory_same_name_conflict(session):
 
 
 # ── 後端驗證 ──
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_overlay_rejects_unknown_owner_and_department(client, session):
     _batch(session)
     _apply(session, _rows())
@@ -259,6 +260,7 @@ def test_overlay_rejects_unknown_owner_and_department(client, session):
     assert client.post(url, json={"set_department": True, "department": "網路部"}).status_code == 200
 
 
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_clearing_overlay_restores_excel_values(client, session):
     _batch(session)
     _apply(session, _rows())
@@ -311,6 +313,7 @@ def test_bulk_overlay_counts_and_rejects(client, session, engine, monkeypatch):
     assert len(r["skipped"]) == 2 and all(set(x) == {"id", "error"} for x in r["skipped"])
 
 
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_free_text_when_directory_empty(client, session):
     _batch(session)
     st = client.get("/api/directory/status").json()

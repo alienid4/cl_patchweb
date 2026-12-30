@@ -532,8 +532,8 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     hist = appsettings.get_json(db, HIST_KEY, []) or []
     rep["batch_id"] = (hist[-1].get("batch_id", 0) if hist else 0) + 1
     rep.pop("token", None)
+    appsettings.set_json(db, HIST_KEY, (hist + [rep])[-KEEP:], commit=False)   # 跟名單同一交易：同成敗
     db.commit()
-    appsettings.set_json(db, HIST_KEY, (hist + [rep])[-KEEP:])
     return rep
 
 
@@ -582,7 +582,6 @@ def confirm_pick(db: Session, name: str, employee_id: str, batch_id: Optional[in
     for x in us:   # 已人工指定：同名其他帳號的衝突標記解除（寄信只認指定的這筆）
         if x is not u:
             x.ad_conflict = None
-    db.commit()
     rep[lst] = [a for a in rep[lst] if a is not ent]
     row = _row(key, cand, action, "人工指定（%s）" % (who or ""))
     rep["matched"].append(row)
@@ -590,7 +589,8 @@ def confirm_pick(db: Session, name: str, employee_id: str, batch_id: Optional[in
                                            "manager_email": row["manager_email"], "status": row["manager_status"]})
     rep.setdefault("confirmations", []).append({"name": key, "employee_id": emp, "by": who or "", "at": now.isoformat(timespec="seconds")})
     hist[-1] = rep
-    appsettings.set_json(db, HIST_KEY, hist)
+    appsettings.set_json(db, HIST_KEY, hist, commit=False)   # 指定結果與匯入歷史同一交易
+    db.commit()
     return {"report": rep, "user": u.username, "action": action}
 
 

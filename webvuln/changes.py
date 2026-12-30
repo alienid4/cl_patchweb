@@ -67,6 +67,8 @@ def eff(f: Finding, field: str):
         v = (_OV.get(field) or {}).get(key(f))
         if v:
             return v
+        if f.excel_src is not None:   # 沒有換人紀錄＝當批 Excel 原值（不看舊批可能殘留的顯示值）
+            return f.excel_src.get(field)
     return getattr(f, field, None)
 
 
@@ -157,13 +159,14 @@ def backfill(session: Session) -> int:
 def delete_batch(session: Session, batch_id: int) -> dict:
     """刪一批匯入（匯錯檔用），連同它造成的變化紀錄；刪的是最新批就讓前一批回到最新。
     之後那一批（如果有）改跟新的前一批重比。呼叫端負責先備份 DB。"""
-    from . import cases
+    from . import batchedit, cases, transfers
+    session.rollback()   # 先結束查詢用的交易；批次清單在拿到寫入鎖之後才讀（否則可能是過期的）
+    batchedit.lock_for_write(session)
     bs = _batches(session)
     ids = [b.id for b in bs]
-    if batch_id not in ids:
-        raise ValueError("找不到這批匯入")
-    if len(bs) < 2:
-        raise ValueError("只剩這一批，不能刪（刪了就沒有資料）")
+    if batch_id not in ids or len(bs) < 2:
+        session.rollback()
+        raise ValueError("找不到這批匯入" if batch_id not in ids else "只剩這一批，不能刪（刪了就沒有資料）")
     i = ids.index(batch_id)
     b = bs[i]
     prev = bs[i - 1] if i > 0 else None
@@ -180,12 +183,21 @@ def delete_batch(session: Session, batch_id: int) -> dict:
     session.flush()
     if was_latest and prev is not None:
         prev.is_latest = True
+    session.flush()
+    transfers.forget_batch(session, b.id, was_latest)
     if nxt is not None:
         compute_run(session, nxt, prev)
+    # 以下到最後的 commit 都在同一個交易：中途出錯整個刪批退回，不會停在半套
+    session.flush()
+    latest = session.execute(select(ImportBatch).where(ImportBatch.is_latest.is_(True))).scalars().first()
+    if latest is not None:
+        if was_latest:
+            # 回到最新的那批：先還原成它自己的 Excel 原值＋目前的指定值，再對帳、比對
+            cases.apply_owner_overrides(session, latest, commit=False)
+            cases.reconcile(session, latest, commit=False)
+            transfers.judge_excel(session, latest)
+        cases.apply_owner_overrides(session, latest, commit=False)
     session.commit()
-    if was_latest and prev is not None:
-        cases.reconcile(session, prev)
-        cases.apply_owner_overrides(session, prev)
     query._SNAP_CACHE.clear()
     return {"deleted": batch_id, "latest": (prev.id if was_latest and prev else None),
             "rows": b.row_count, "source_file": b.source_file}
@@ -493,7 +505,26 @@ def compare_rows(session: Session, prev_id: Optional[int] = None, department: Op
     return []
 
 
-def history(session: Session, finding_id: int) -> dict:
+_ATTACH_PLAIN = {"attach_add": "上傳了佐證", "attach_del": "刪除了佐證"}
+
+
+def attach_mask(a, *, me: Optional[str], see_all: bool, sees) -> Optional[str]:
+    """附件類操作紀錄露出前一律過這裡（內文帶檔名、大小）。回 None＝原樣給看；回字串＝只能顯示這句。
+    see_all＝超管／免登入；sees(vuln_key)＝呼叫端對最新一批這個身分有沒有權限。
+    批次上傳的總紀錄沒有 vuln_key，只有本人看得到原文。
+    新增任何會回傳 AuditLog.detail 的端點，都要經過這個函式。"""
+    if see_all:
+        return None
+    if a.action == "attach_bulk":
+        return None if me and a.username == me else _ATTACH_PLAIN["attach_add"]
+    plain = _ATTACH_PLAIN.get(a.action)
+    tgt = a.target or ""
+    if plain is None or (tgt.startswith("vuln:") and sees(tgt[5:])):
+        return None
+    return plain
+
+
+def history(session: Session, finding_id: int, show_files: bool = True) -> dict:
     """一筆弱點的歷程：第一次出現、每次匯入的欄位變化、系統上的操作紀錄，依時間排。"""
     from .models import AuditLog
     f = session.get(Finding, finding_id)
@@ -520,8 +551,9 @@ def history(session: Session, finding_id: int) -> dict:
         items.append({"at": ch.at.isoformat(timespec="minutes") if ch.at else "", "src": "匯入", "text": txt})
     for a in session.execute(select(AuditLog).where(AuditLog.target == f"vuln:{k}")
                              .order_by(AuditLog.at)).scalars().all():
+        what = attach_mask(a, me=None, see_all=show_files, sees=lambda _k: False)
         items.append({"at": a.at.isoformat(timespec="minutes"), "src": "系統",
-                      "text": f"{a.username or ''}：{_audit_text(a.detail)}"})
+                      "text": f"{a.username or ''}：{what or _audit_text(a.detail)}"})
     items.sort(key=lambda x: x["at"])
     return {"key": k, "items": items}
 
@@ -531,10 +563,11 @@ _AUDIT_LABEL = {"progress": "處理進度", "note": "追蹤備註", "target_date
                 # 送審中自動解除（cases.auto_resolve_submitted，2026-10-19）
                 "stage": "處置階段", "due": "到期日", "close_status": "結案狀態",
                 # 資安已確認結案的證據（2026-10-28）
-                "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據"}
+                "confirm_by": "確認人", "confirm_date": "確認日期", "confirm_basis": "依據",
+                "batch_undo": "復原批次修改第幾號", "rescan_sent": "已送複掃"}
 
 
-_AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link"}   # 內部欄位，不給人看（V3.001）
+_AUDIT_SKIP = {"progress_changed", "vuln_key", "owner_link", "batch_no"}   # 內部欄位，不給人看（V3.001）
 
 
 def audit_text(detail: Optional[str]) -> str:
@@ -552,6 +585,8 @@ def _audit_text(detail: Optional[str]) -> str:
 
             def part(k, v):
                 lb = _AUDIT_LABEL.get(k, k)
+                if k == "rescan_sent":
+                    return f"{lb} → {'已勾' if v else '取消'}"
                 # 自動解除寫成「舊值→（說明）」：顯示「處理進度：展延送審中（等核准） → （資安已核准，自動解除）」
                 if k == "progress" and isinstance(v, str) and "→" in v:
                     a, b = v.split("→", 1)

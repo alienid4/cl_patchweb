@@ -18,7 +18,8 @@ from collections import defaultdict
 
 from .config import SLA_POLICY_DAYS, lead_days
 from .logic import (CLOSE_DONE, CLOSE_OPEN, SEVERITIES, STAGE_EXCEPTION,
-                    STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days)
+                    STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days,
+                    rescan_sent)
 from .models import Finding, ImportBatch, SheetColumns
 
 BANDS = ("已逾期", "30天內", "31–90天", "91–180天", "180天以上", "無到期日")
@@ -606,6 +607,7 @@ def _row_builder(session: Session, today: dt.date, progress_map: Optional[dict] 
             "confirm_basis": c.confirm_basis if (c and _conf) else None,
             "confirm_days": (confirm_age_days(c.confirm_date, today) if (c and _conf and c.confirm_date) else None),
             "track_note": c.track_note if c else None,
+            "rescan_sent": bool(c and rescan_sent(progress, c.rescan_sent_at, c.status_changed_at)),   # W15
             "target_date": (c.target_date.isoformat() if (c and c.target_date) else None),
             "progress": progress,          # 管理人手動標(處理中/要申請展延/要申請例外/等複掃/展延送審中/例外送審中/'')
             "progress_state": pstate,      # 進度對帳(等複掃→複掃三態；要申請→申請三態；送審中→等核准/送審逾時/已反映；否則 None)
@@ -637,14 +639,15 @@ def _count_total(raw: dict) -> Optional[int]:
     return None
 
 
-def _collapse_counted(rows: list) -> list:
+def _collapse_counted(rows: list, ids: Optional[list] = None, ids_out: Optional[list] = None) -> list:
     """把「計數字串」展開出來的重複列收回原本那一列。
 
     為什麼：匯入時「中*4 低*2」這種列被(刻意)展開成 6 筆、每筆都帶同一份原始列。
     快照若照存回前端，前端重組 Excel 再解析時每一列又會再展開一次（6 列 × 6 = 36），
     2026-10-05 實測第 9 表：Excel 28 列 → DB 136 筆 → 畫面 1042 筆。
     規則：連續且內容完全相同的 L 列，若該列計數總和為 n(>1) 且 L 是 n 的倍數，收成 L/n 列
-    （Excel 本來就有兩列一模一樣時也保得住）；對不上就原樣不動，寧可不收也不要收錯。"""
+    （Excel 本來就有兩列一模一樣時也保得住）；對不上就原樣不動，寧可不收也不要收錯。
+    ids／ids_out：跟 rows 一一對應的 finding id，收合後保留的列把 id 依序放進 ids_out。"""
     out: list = []
     i = 0
     while i < len(rows):
@@ -655,6 +658,8 @@ def _collapse_counted(rows: list) -> list:
         n = _count_total(rows[i]) if isinstance(rows[i], dict) else None
         keep = run // n if (n and n > 1 and run % n == 0) else run
         out.extend(rows[i] for _ in range(keep))
+        if ids is not None:
+            ids_out.extend(ids[i:i + keep])
         i = j + 1
     return out
 
@@ -715,7 +720,7 @@ def _drop_heavy_columns(columns: list, rows: list) -> tuple[list, list, list]:
 
 
 # 伺服器端快取：同一批資料只算一次（開機後、匯入後先算好），之後開頁直接回傳 bytes。
-# 2026-10-06 實測 221：每次重算 0.44 秒；快照只跟匯入批次有關（不含承辦疊加層），批次沒換就不會變。
+# 2026-10-06 測試主機實測：每次重算 0.44 秒；快照只跟匯入批次有關（不含承辦疊加層），批次沒換就不會變。
 _SNAP_CACHE: dict = {}
 
 
@@ -854,24 +859,28 @@ def snapshot(session: Session, light: bool = False) -> dict:
         select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all()
     order: list[str] = []
     by: dict[str, list] = {}
+    fids: dict[str, list] = {}
     ov_o, ov_d = _overrides(session)
     conf = _confirmed_keys(session)
     for f in findings:
         k = f.sheet_key or "未分類"
         if k not in by:
             by[k] = []
+            fids[k] = []
             order.append(k)
         by[k].append(_with_overrides(f, ov_o, ov_d, conf))
+        fids[k].append(f.id)
     sheets = []
     for k in order:
-        rows = _collapse_counted(by[k])
+        ids: list = []   # 每一列的 finding id（不放進列內容：點清單看原始資料用）
+        rows = _collapse_counted(by[k], fids[k], ids)
         cols = scs.get(k) or ([c for c in rows[0].keys() if c != _CONF_MARK] if rows else [])
         cols, rows = _patch_confirmed(cols, rows)   # 資安已確認結案 → 總覽跟週報同一套（2026-10-28）
         cols, rows = _drop_blank_columns(cols, rows)
         dropped: list = []
         if light:
             cols, rows, dropped = _drop_heavy_columns(cols, rows)
-        sheets.append({"name": k, "columns": cols, "rows": rows, "omitted": dropped})
+        sheets.append({"name": k, "columns": cols, "rows": rows, "ids": ids, "omitted": dropped})
     return {"source_file": b.source_file, "batch_id": b.id,   # batch_id：一致性自檢比對同一批用（V2.110）
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
             "light": light, "sheets": sheets}
@@ -968,11 +977,13 @@ def owner_summary(session: Session, department: Optional[str] = None,
     fs = _open_findings(session, department)
     if due_max is not None:
         fs = [f for f in fs if f.effective_due and (f.effective_due - today).days - lead <= due_max]
-    prog = {c.vuln_key: c.status for c in session.execute(
-        select(Case).where(Case.status.in_(PROGRESS_VALUES))).scalars().all()}
+    marked = session.execute(select(Case).where(Case.status.in_(PROGRESS_VALUES))).scalars().all()
+    prog = {c.vuln_key: c.status for c in marked}
+    sent = {c.vuln_key for c in marked if rescan_sent(c.status, c.rescan_sent_at, c.status_changed_at)}
 
     agg: dict = defaultdict(lambda: {"total": 0, "original": 0, "extension": 0, "exception": 0,
-                                     "other": 0, "rescan": 0, "overdue": 0, "_depts": set()})
+                                     "other": 0, "rescan": 0, "rescan_sent": 0, "overdue": 0,
+                                     "_depts": set()})
     for f in fs:
         name = (f.owner or "").strip() or "— 未指派"
         a = agg[name]
@@ -983,6 +994,7 @@ def owner_summary(session: Session, department: Optional[str] = None,
         else: a["other"] += 1
         if _is_overdue(f, today): a["overdue"] += 1
         if prog.get("|".join(vuln_key(f))) == PROGRESS_RESCAN: a["rescan"] += 1
+        if "|".join(vuln_key(f)) in sent: a["rescan_sent"] += 1
         if f.department: a["_depts"].add(f.department)
     rows = []
     for name, a in agg.items():
@@ -1164,57 +1176,50 @@ def row_sig(rows) -> int:
 
 
 def apply_history(session: Session, keys: set) -> dict:
-    """展延／例外申請歷程（V2.115，使用者 2026-11-26：「沒地方統計我們申請多少筆了」）。
-    不新增資料表：從操作紀錄回推。每筆弱點依時間走一遍——
-      - set_overlay 的 progress 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型與起算日跟著改）
+    """展延／例外申請歷程（V2.115；W16 起讀申請事件表，清案件、弱點鍵轉換、換機還原後累計不倒退）。
+    每筆弱點依時間走一遍——
+      - 從「非送審中」變「送審中」＝一次申請（同值重存不重算；展延↔例外互換＝同一次，類型與起算日跟著改）
       - auto_resolve_submit「資安已核准」＝核准；「已結案」＝結案；沒有開著的申請（還原或早於紀錄）也補記一筆、開始時間留空
       - 送審中被人工改成別的：改「資安已確認」記 confirmed，其他記 cancel
     回 {key: [{type, start, end, result}]}；result None＝還開著。"""
-    import ast
     from .logic import PROGRESS_SUBMITTED, PROGRESS_SEC_CONFIRMED
-    from .models import AuditLog
+    from .models import ApplyEvent
     from .cases import AUTO_RESOLVE_ACTION
     if not keys:
         return {}
-    tg = sorted("vuln:" + k for k in keys)
-    base = select(AuditLog).where(AuditLog.action.in_(("set_overlay", AUTO_RESOLVE_ACTION)))
-    if len(tg) <= 500:   # 鍵少：只讀要的；鍵多：一次讀完再用集合過濾（target 沒索引，分批反而重掃多次）
-        logs = session.execute(base.where(AuditLog.target.in_(tg))).scalars().all()
-    else:
-        want = set(tg)
-        logs = [a for a in session.execute(base).scalars().all() if a.target in want]
-    logs.sort(key=lambda a: (a.at or dt.datetime.min, a.id))
+    events = [e for e in session.execute(select(ApplyEvent)).scalars().all() if e.vuln_key in keys]
+    events.sort(key=lambda e: (e.at or dt.datetime.min, e.id))
+    # 被「整批復原」的變更當作沒發生過：原變更（batch_no）跟復原（undo_of）整對略過，申請起算日不變
+    undone = {(e.vuln_key, e.undo_of) for e in events if e.undo_of is not None}
     out: dict = {}
-    for a in logs:
-        if "progress" not in (a.detail or ""):
+    for e in events:
+        no = e.batch_no if e.batch_no is not None else e.undo_of
+        if (e.vuln_key, no) in undone:
             continue
-        try:
-            d = ast.literal_eval(a.detail or "{}")
-        except (ValueError, SyntaxError):
-            continue
-        if not isinstance(d, dict) or "progress" not in d:
-            continue
-        k = (a.target or "")[5:]
-        p = str(d.get("progress") or "")
-        apps = out.setdefault(k, [])
+        p = e.progress or ""
+        apps = out.setdefault(e.vuln_key, [])
         opened = apps[-1] if (apps and apps[-1]["result"] is None) else None
-        if a.action == AUTO_RESOLVE_ACTION:
+        if e.action == AUTO_RESOLVE_ACTION:
             if opened is None:
                 opened = {"type": "展延" if "展延" in p else "例外", "start": None, "end": None, "result": None}
                 apps.append(opened)
-            opened["end"] = a.at
+            opened["end"] = e.at
             opened["result"] = "ok" if "已核准" in p else ("closed" if "已結案" in p else "cancel")
             continue
         if p in PROGRESS_SUBMITTED:
             t = "展延" if "展延" in p else "例外"
+            # 套用舊備份把已結束的那次送審標記放回來（送審時間不晚於上一筆結束）＝同一次申請，不重算
+            if (opened is None and e.action == "case_restore" and apps
+                    and e.since and apps[-1]["end"] and e.since <= apps[-1]["end"]):
+                continue
             if opened is None:
-                apps.append({"type": t, "start": a.at, "end": None, "result": None})
+                apps.append({"type": t, "start": e.since or e.at, "end": None, "result": None})
             elif opened["type"] != t:
                 # 展延↔例外改送：算同一次申請，但起算日跟著改（同畫面上的等待天數，既有規則：改進度就重算）
                 opened["type"] = t
-                opened["start"] = a.at
+                opened["start"] = e.since or e.at
         elif opened is not None:
-            opened["end"] = a.at
+            opened["end"] = e.at
             opened["result"] = "confirmed" if p == PROGRESS_SEC_CONFIRMED else "cancel"
     return out
 
@@ -1312,6 +1317,7 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "id": f.id, "host": display_host(f), "owner": f.owner, "department": f.department,
             "severity": f.severity, "name": f.name, "plugin_id": f.plugin_id, "sheet_key": f.sheet_key,
             "stage": f.stage, "progress": prog, "progress_state": pstate,
+            "rescan_sent": bool(c and rescan_sent(prog, c.rescan_sent_at, c.status_changed_at)),
             "confirm_by": c.confirm_by if _conf else None,
             "confirm_date": c.confirm_date.isoformat() if (_conf and c.confirm_date) else None,
             "confirm_basis": c.confirm_basis if _conf else None,
@@ -1434,8 +1440,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
 
         def _case_ok(c) -> bool:
             # 不在最新一批的歷史案：用承辦紀錄上的部門／負責人（覆蓋優先）判斷看得到看不到（Antigravity 檢核 #1/#2/#17）
-            dep = (c.department_override or c.department or "")
-            own = (c.owner_override or c.owner or "").strip()
+            dep = (getattr(c, "department_override", None) or c.department or "")
+            own = (getattr(c, "owner_override", None) or c.owner or "").strip()
             if _sc:
                 kind, val = _sc
                 if kind == "owner" and not (val and own == val):
@@ -1451,15 +1457,21 @@ def weekly_report(session: Session, department: Optional[str] = None,
             if _sheet and (c.sheet_key or "") != _sheet:
                 return False
             return True
-        _cases = {c.vuln_key: c for c in session.execute(select(Case)).scalars().all()
-                  if c.vuln_key in _kf or _case_ok(c)}
-        _hist = apply_history(session, set(_cases) | set(_kf))
+        from .models import ApplyEvent
+        _all = session.execute(select(Case)).scalars().all()
+        _cases = {c.vuln_key: c for c in _all if c.vuln_key in _kf or _case_ok(c)}
+        # 案件已清掉（或鍵已不在）的申請：用事件裡記的歸屬判斷看不看得到（W16）
+        _known = {c.vuln_key for c in _all} | set(_kf)
+        _ghost = {e.vuln_key: e for e in session.execute(select(ApplyEvent).order_by(ApplyEvent.id)).scalars().all()
+                  if e.vuln_key not in _known}
+        _ghost = {k: e for k, e in _ghost.items() if _case_ok(e)}
+        _hist = apply_history(session, set(_cases) | set(_kf) | set(_ghost))
 
         def _light(k):
             f = _kf.get(k)
             if f is not None:
                 return _detail(f)
-            c = _cases.get(k)
+            c = _cases.get(k) or _ghost.get(k)
             return {"id": None, "readonly": True, "host": (c.host if c else None), "owner": (c.owner if c else None),
                     "department": (c.department if c else None), "name": None, "plugin_id": (c.plugin_id if c else None),
                     "severity": None, "effective_due": None, "overdue_days": None, "progress": "", "progress_state": None}
@@ -1573,6 +1585,8 @@ def weekly_report(session: Session, department: Optional[str] = None,
             "apply_ext": pcount[PROGRESS_APPLY_EXT],
             "apply_exc": pcount[PROGRESS_APPLY_EXC],
             "rescan": pcount[PROGRESS_RESCAN],
+            "rescan_sent": sum(1 for f in open_ if _c(f) is not None and rescan_sent(      # 已送 N（W15）
+                _c(f).status, _c(f).rescan_sent_at, _c(f).status_changed_at)),
             "submit_ext": pcount[PROGRESS_SUBMIT_EXT],   # 標展延送審中(含已反映、尚未自動解除的)
             "submit_exc": pcount[PROGRESS_SUBMIT_EXC],
             "submitted": len(submitted),                  # 送審中（等核准）＝submitted_count

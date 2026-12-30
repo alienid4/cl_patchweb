@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -66,7 +66,7 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # #8 每週一自動寄部門週報：由本人(dept_admin)決定開/關，預設關(不煩少用的人)
     weekly_report: Mapped[bool] = mapped_column(Boolean, default=False)
-    # 帳號註解（管理用，自由填）；建議格式：員編_姓名_部門_用途，例 01000000_某某_某部_patchweb
+    # 帳號註解（管理用，自由填）；建議格式：員編_姓名_部門_用途，例 01000000_某某_某部_系統代號
     note: Mapped[str | None] = mapped_column(String(300))
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
     # ── 匯入 AD 名單（V2.111）：負責人從沒登入也收得到催辦信；只存寄信需要的欄位（不存電話／分機）──
@@ -163,6 +163,8 @@ class Case(Base):
     target_date: Mapped[dt.date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(30), default="未申請", index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    # 結案申請中(等複掃)時勾「已送複掃」的時間（W15）；是否有效一律看 logic.rescan_sent
+    rescan_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
     # reconcile 用
     last_seen_batch_id: Mapped[int | None] = mapped_column(Integer, index=True)
     is_orphan: Mapped[bool] = mapped_column(Boolean, default=False, index=True)  # 不在最新快照
@@ -177,6 +179,28 @@ class Case(Base):
     confirm_by: Mapped[str | None] = mapped_column(String(100))      # 確認人（資安窗口）
     confirm_date: Mapped[dt.date | None] = mapped_column(Date)       # 確認日期（≤ 今天）
     confirm_basis: Mapped[str | None] = mapped_column(String(500))   # 依據：email 主旨／iForm 編號…
+
+
+class ApplyEvent(Base):
+    """申請事件（W16，見 applyevents.py）：處理進度每變一次一列，只新增不刪，不跟案件／批次連動。"""
+    __tablename__ = "apply_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)   # 來源操作紀錄；還原寫的＝空
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    since: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 還原帶來的原始標記時間（起算日用）
+    action: Mapped[str] = mapped_column(String(50))
+    progress: Mapped[str] = mapped_column(String(200), default="")
+    batch_no: Mapped[int | None] = mapped_column(Integer)         # 批次修改第幾號
+    undo_of: Mapped[int | None] = mapped_column(Integer)          # 這列是復原第幾號批次
+    username: Mapped[str | None] = mapped_column(String(100))
+    # 事件當下的歸屬：案件被清掉後靠這幾欄顯示與判斷權限範圍
+    sheet_key: Mapped[str | None] = mapped_column(String(100))
+    plugin_id: Mapped[str | None] = mapped_column(String(50))
+    host: Mapped[str | None] = mapped_column(String(200))
+    department: Mapped[str | None] = mapped_column(String(200))
+    owner: Mapped[str | None] = mapped_column(String(100))
 
 
 class AppSetting(Base):
@@ -219,6 +243,8 @@ class MailLog(Base):
     與 AuditLog 分開：AuditLog 記「動作」（寄送這批），MailLog 記「每一封」的結果明細。
     """
     __tablename__ = "mail_log"
+    # 同一輪寄送的同一個收件項目只有一列（P18）；run_id 空的舊紀錄與告警信不受限。索引名與 db.py、alembic 相同
+    __table_args__ = (Index("uq_mail_log_run_item", "run_id", "item_key", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     sent_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
@@ -227,9 +253,38 @@ class MailLog(Base):
     to: Mapped[str | None] = mapped_column(String(300))                   # 實際收件人
     cc: Mapped[str | None] = mapped_column(String(500))
     mode: Mapped[str] = mapped_column(String(20), default="send")         # send/fallback/skip
-    status: Mapped[str] = mapped_column(String(20), default="ok")         # ok/failed/skip
+    # 舊列：ok/partial/failed/skip。P18 逐封紀錄（run_id 有值）另有 pending/sending/uncertain/confirmed
+    status: Mapped[str] = mapped_column(String(20), default="ok")
     count: Mapped[int] = mapped_column(Integer, default=0)                # 該封涵蓋的弱點數
     error: Mapped[str | None] = mapped_column(Text)
+    run_id: Mapped[int | None] = mapped_column(Integer)                   # mail_run.id（P18）
+    item_key: Mapped[str | None] = mapped_column(String(400))             # 本輪內的收件項目
+    attempted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)    # 寄出前寫下的時間
+
+
+class MailRun(Base):
+    """一輪寄送一列（P18）。寄送狀態以本表＋mail_log 為準，轉換規則見 mailrun.py。"""
+    __tablename__ = "mail_run"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(20))                         # auto/reminders/weekly/test
+    week: Mapped[str | None] = mapped_column(String(10))                  # 自動寄信的 ISO 週
+    lock_key: Mapped[str | None] = mapped_column(String(20), unique=True)  # 進行中才有值
+    request_id: Mapped[str] = mapped_column(String(64), unique=True)      # 防重複送出
+    owner_token: Mapped[str | None] = mapped_column(String(64))           # 本輪寄送者
+    claim_raw: Mapped[str | None] = mapped_column(String(100))            # 本輪寫入認領列的完整值
+    heartbeat_at: Mapped[dt.datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(20))                       # sending/done/aborted/interrupted
+    error_kind: Mapped[str | None] = mapped_column(String(10))            # smtp/config
+    parent_run_id: Mapped[int | None] = mapped_column(Integer)
+    root_run_id: Mapped[int | None] = mapped_column(Integer)              # 補寄鏈起點（首輪＝自己）
+    scope_dept: Mapped[str | None] = mapped_column(String(200))           # NULL＝全部門
+    scope_params: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))   # 不含信箱
+    trigger: Mapped[str | None] = mapped_column(String(20))
+    by_user: Mapped[str | None] = mapped_column(String(100))
+    test_mode: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    finished_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
 
 
 class Finding(Base):
@@ -262,8 +317,41 @@ class Finding(Base):
     remark: Mapped[str | None] = mapped_column(Text)
     # 整列原始資料（原欄名→原值），供原封匯出；工具用的對映欄仍各自存於上方以利查詢
     raw: Mapped[dict | None] = mapped_column(JSON)
+    # 當批 Excel 原值 {"owner", "department"}：匯入時存下、之後不改。owner／department 是顯示值＝原值＋系統指定值。
+    excel_src: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
     batch: Mapped["ImportBatch"] = relationship(back_populates="findings")
+
+
+class BatchEdit(Base):
+    """一次批次修改（W24）：id＝畫面上的批次號；可整批復原。紀錄不自動清除。"""
+    __tablename__ = "batch_edit"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
+    username: Mapped[str | None] = mapped_column(String(100), index=True)
+    kind: Mapped[str] = mapped_column(String(10))                 # overlay＝改欄位／attach＝掛附件
+    summary: Mapped[str | None] = mapped_column(Text)             # 改了什麼（白話）
+    reverted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 最近一次按復原
+    reverted_by: Mapped[str | None] = mapped_column(String(100))
+
+
+class BatchEditItem(Base):
+    """批次修改裡的一筆：用弱點身分(vuln_key)對應（finding id 會隨匯入重生，不能用）。"""
+    __tablename__ = "batch_edit_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_edit_id: Mapped[int] = mapped_column(
+        ForeignKey("batch_edit.id", ondelete="CASCADE"), index=True
+    )
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    host: Mapped[str | None] = mapped_column(String(200))
+    name: Mapped[str | None] = mapped_column(Text)
+    import_batch_id: Mapped[int | None] = mapped_column(Integer)   # 修改當時是哪一批匯入
+    before: Mapped[dict | None] = mapped_column(JSON)              # 修改前的值
+    after: Mapped[dict | None] = mapped_column(JSON)               # 修改後的值（判斷之後有沒有又被改）
+    status: Mapped[str] = mapped_column(String(10), default="applied")   # applied／reverted／kept(沒復原)
+    reason: Mapped[str | None] = mapped_column(String(200))        # 沒復原的原因
 
 
 # ── 匯入間的變化紀錄（2026-10-07 使用者：5 天後套新 Excel，要知道變了什麼） ──
@@ -303,3 +391,119 @@ class ProgressSnap(Base):
     batch_id: Mapped[int] = mapped_column(Integer, index=True)
     vuln_key: Mapped[str] = mapped_column(String(500))
     progress: Mapped[str | None] = mapped_column(String(30))
+
+
+class Transfer(Base):
+    """一次整批轉單（W26）：id＝畫面上的轉單號；負責人與部門一起換、可整批收回。紀錄不自動清除。"""
+    __tablename__ = "transfer"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, index=True)
+    username: Mapped[str | None] = mapped_column(String(100))       # 轉出人帳號
+    user_id: Mapped[int | None] = mapped_column(Integer)            # 轉出人帳號編號（收回時比對）
+    by_name: Mapped[str | None] = mapped_column(String(100))
+    reason: Mapped[str] = mapped_column(Text)
+    to_owner: Mapped[str] = mapped_column(String(100))
+    to_department: Mapped[str] = mapped_column(String(200))
+    to_employee_id: Mapped[str | None] = mapped_column(String(50))
+    clear_target: Mapped[bool] = mapped_column(Boolean, default=False)
+    reverted_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    reverted_by: Mapped[str | None] = mapped_column(String(100))
+
+
+class TransferItem(Base):
+    """轉單裡的一筆（以 vuln_key 對應）。"""
+    __tablename__ = "transfer_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    transfer_id: Mapped[int] = mapped_column(ForeignKey("transfer.id", ondelete="CASCADE"), index=True)
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    host: Mapped[str | None] = mapped_column(String(200))
+    name: Mapped[str | None] = mapped_column(Text)
+    import_batch_id: Mapped[int | None] = mapped_column(Integer)
+    before: Mapped[dict | None] = mapped_column(JSON)          # 轉單前
+    after: Mapped[dict | None] = mapped_column(JSON)           # 轉單後（判斷之後有沒有被動過）
+    attach_sig: Mapped[list | None] = mapped_column(JSON)      # 轉單當下的附件清單
+    audit_id: Mapped[int | None] = mapped_column(Integer)      # 本次轉單的操作紀錄編號（之後的紀錄＝被動過）
+    from_owner: Mapped[str | None] = mapped_column(String(100))
+    from_department: Mapped[str | None] = mapped_column(String(200))
+    excel_owner: Mapped[str | None] = mapped_column(String(100))        # 轉單當下資安 Excel 寫的
+    excel_department: Mapped[str | None] = mapped_column(String(200))
+    conflict_batch_id: Mapped[int | None] = mapped_column(Integer)      # 有值＝那一批 Excel 寫成第三人
+    conflict_owner: Mapped[str | None] = mapped_column(String(100))
+    conflict_department: Mapped[str | None] = mapped_column(String(200))
+    synced_batch_id: Mapped[int | None] = mapped_column(Integer)        # 哪一批讓它變「Excel 已追上」（刪那批要補回）
+    synced_override: Mapped[dict | None] = mapped_column(JSON)          # 當時清掉的指定值
+    origin_owner: Mapped[str | None] = mapped_column(String(100))       # 轉單當下 Excel 原值（不隨「維持系統的」改）
+    origin_department: Mapped[str | None] = mapped_column(String(200))
+    status: Mapped[str] = mapped_column(String(10), default="applied")  # applied／reverted／synced／excel
+    reason: Mapped[str | None] = mapped_column(String(200))             # 沒收回的原因
+
+
+# ── Bug 回報與許願池（W22／U4；移植自 WEBITv3 意見回饋 2.088.0）。不碰任何弱點資料，紀錄不刪 ──
+class FeedbackItem(Base):
+    """一筆回報（id＝畫面上的固定編號 F<id>）。"""
+    __tablename__ = "feedback_item"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(10))                       # bug／wish
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text, default="")
+    page: Mapped[str] = mapped_column(String(100), default="")          # 發生在哪個畫面
+    app_version: Mapped[str] = mapped_column(String(40), default="")
+    browser: Mapped[str] = mapped_column(String(300), default="")
+    reporter: Mapped[str] = mapped_column(String(100), index=True)      # 帳號
+    reporter_name: Mapped[str] = mapped_column(String(100), default="")
+    status: Mapped[str] = mapped_column(String(10), default="new")      # new／doing／fixed／wontfix
+    resolution: Mapped[str | None] = mapped_column(Text)                # 管理員回覆／不做的理由
+    confidential: Mapped[bool] = mapped_column(Boolean, default=False)  # 只有提出人與管理員看得到
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackVote(Base):
+    """+1：一人一筆一票（主鍵擋重複）。"""
+    __tablename__ = "feedback_vote"
+
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), primary_key=True)
+    username: Mapped[str] = mapped_column(String(100), primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackComment(Base):
+    __tablename__ = "feedback_comment"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), index=True)
+    author: Mapped[str] = mapped_column(String(100))
+    author_name: Mapped[str] = mapped_column(String(100), default="")
+    body: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackImage(Base):
+    """截圖：實體檔放附件目錄（config.UPLOAD_DIR，檔名 fb_ 開頭），DB 只存 metadata。"""
+    __tablename__ = "feedback_image"
+
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    orig_name: Mapped[str] = mapped_column(String(300))
+    stored_name: Mapped[str] = mapped_column(String(100))
+    content_type: Mapped[str] = mapped_column(String(50))
+    size: Mapped[int] = mapped_column(Integer)
+    uploaded_by: Mapped[str] = mapped_column(String(100))
+    uploaded_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+
+
+class FeedbackEvent(Base):
+    """處理紀錄：誰、何時、做了什麼、理由。"""
+    __tablename__ = "feedback_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    item_id: Mapped[int] = mapped_column(ForeignKey("feedback_item.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(100))
+    action: Mapped[str] = mapped_column(String(20))
+    before_status: Mapped[str | None] = mapped_column(String(10))
+    after_status: Mapped[str | None] = mapped_column(String(10))
+    reason: Mapped[str | None] = mapped_column(Text)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)

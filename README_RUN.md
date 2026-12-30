@@ -4,17 +4,22 @@
 加上伺服器端新功能（承辦管線／結案統計／缺口示警／原封匯出／登入）。
 > 部署主機 IP／實際路徑屬內網識別，不寫進此公開檔；見本機（非公開）部署筆記。
 
-## 一鍵安裝＋設定＋起服務（最省事；在 /tmp 解壓後一行搞定）
+## 一鍵安裝＋設定＋起服務（只用於全新機器的首次安裝）
 
-在 /tmp 解開 repo 後，直接跑一支：自動搬到 /opt、建 venv、裝相依、設 systemd 服務並**啟動**、開防火牆；
-偵測到舊 `data/` 會保留（重裝不洗資料）。需 Python 3.10+、可連網。
+在 /tmp 解開 repo 後，直接跑一支：自動搬到 /opt、建 venv、裝相依、設 systemd 服務並**啟動**、開防火牆。
+需 Python 3.10+、可連網。
 
 ```bash
 cd cl_patchweb-main          # 解壓出來的目錄
 sudo bash deploy/oneclick.sh
 ```
 
-覆蓋選項：`DEST=/opt/patchweb/src PORT=3100 NO_AUTH=1 OPEN_FIREWALL=1`（環境變數）。
+- **已經裝過的機器不要用它，更新一律走 patch**（解開 patch 後 `bash patch.sh`）。
+  腳本看到安裝位置非空、有相關的 systemd 服務、或服務／`run.sh` 正在跑，就直接中止，不會動任何東西。
+- 安裝路徑含符號連結（例如 `/opt` 指向 `/var/opt`）會中止，照畫面印的實際路徑用 `DEST=` 重跑。
+- 首次安裝中途失敗時，照畫面印的指令把裝到一半的東西移開後再重跑。
+
+覆蓋選項：`DEST=/opt/patchweb/src SVC=webvuln PORT=3100 NO_AUTH=1 OPEN_FIREWALL=1`（環境變數）。
 
 ## 手動安裝（分步）
 
@@ -103,3 +108,56 @@ python -m uvicorn webvuln.main:app --host 0.0.0.0 --port 3100
 ```
 
 常駐用 systemd（見 `ops/patchweb.service.example`）。備份 SQLite 用 online backup，勿於寫入中直接複製檔。
+
+## 從單檔備份手動還原
+
+先分清楚要還原的是哪一種備份檔：
+
+- **2026-12-29 線上備份修正版（P11 之後）套用後產生的**：線上備份（`.backup`），**單一完整檔**，沒有對應的 `-wal`／`-shm`。
+- **更早的 `vuln.db.bak-YYYYMMDD_HHMMSS`**（建帳號腳本舊版用 `cp -p`，只拷主檔）：**可能缺最後幾筆**（缺當時還在 `-wal` 裡的資料），
+  檔案本身檢查不出來。能選就選修正版之後的備份；只能用它時，還原後一定要核對資料。
+- **更早的 `bak-before-*`**：舊做法另外拷了附屬檔，**要跟主檔一起複製**成 `vuln.db-wal`、`vuln.db-shm` 之後才能啟服務。
+  檔名有兩種：`<備份檔>-wal`／`<備份檔>-shm`；啟動轉換的是 `vuln.db-wal.bak-before-rowkey-時間`／`vuln.db-shm.bak-before-rowkey-時間`。
+  步驟 4 的指令兩種都會找。
+
+還原後，備份時間點之後的變更會不見。以下用 root 做；`<服務名>` 依安裝時的設定（預設 `webvuln`，可用 `systemctl list-units` 查），
+資料庫路徑看服務設定裡的 `WEBVULN_DB_URL`。
+
+1. 先停週報排程再停服務：`systemctl stop <服務名>-weekly.timer`（沒裝週報排程就略過），接著 `systemctl stop <服務名>`
+   （用 `run.sh` 手動跑的，停掉那個行程）。
+2. 確認沒有行程持有資料庫：`cd <資料庫所在目錄>` 後執行 `fuser -v vuln.db vuln.db-wal vuln.db-shm`（或 `lsof` 同樣三個檔）。
+   沒有列出任何行程才往下做；這台沒有這兩個指令就先裝好或請系統管理員確認，不要跳過。
+3. 把現有三個檔搬到旁邊（**不要刪**；`-wal`、`-shm` 不一定存在，有就要一起搬，留著會弄壞還原後的資料庫）：
+   ```bash
+   OLD="restore-old-$(date +%Y%m%d_%H%M%S)" && mkdir "$OLD"
+   for f in vuln.db vuln.db-wal vuln.db-shm; do [ -e "$f" ] && mv -n "$f" "$OLD/"; done
+   ls -l "$OLD"; ls vuln.db vuln.db-wal vuln.db-shm 2>/dev/null   # 第二個指令應該什麼都沒列出
+   ```
+4. 把備份**複製**回來（備份檔本身留著），擁有者與權限比照原檔。用**同一個終端機**（要沿用步驟 3 的 `OLD`），
+   第一行填備份主檔的檔名，整段貼上：
+   ```bash
+   B=<要還原的備份檔>
+   W="$B-wal"; S="$B-shm"
+   case "$B" in *vuln.db.bak-before-rowkey-*) [ -e "$W" ] || { W="${B/vuln.db.bak/vuln.db-wal.bak}"; S="${B/vuln.db.bak/vuln.db-shm.bak}"; } ;; esac
+   put_back() {   # 目的檔已存在、複製或比對失敗都會回報失敗
+     if [ -e "$2" ]; then echo "!! $2 已經存在"; return 1; fi
+     cp "$1" "$2" && cmp "$1" "$2" && chown --reference="$OLD/vuln.db" "$2" && chmod --reference="$OLD/vuln.db" "$2"
+   }
+   if put_back "$B" vuln.db &&
+      { [ ! -e "$W" ] || put_back "$W" vuln.db-wal; } &&
+      { [ ! -e "$S" ] || put_back "$S" vuln.db-shm; }
+   then echo "還原檔案完成"; ls -l vuln.db*; else echo "!! 失敗：停在這裡，不要啟服務"; fi
+   ```
+   只有看到「還原檔案完成」才往下做。失敗就停下找原因；要重做本步，先把這次複製出來的 `vuln.db`、`vuln.db-wal`、`vuln.db-shm`
+   搬到另一個資料夾。SELinux 為 Enforcing 的機器再執行 `restorecon -v vuln.db*`。
+5. 啟服務：`systemctl start <服務名>`，再啟回週報排程 `systemctl start <服務名>-weekly.timer`（沒裝就略過）。
+   停用期間若剛好跨過排程時間，啟回後會馬上補寄一次週報；不要補寄就先別啟排程，問過承辦再說。
+6. 開頁確認資料是預期的時間點，並看 `journalctl -u <服務名> -n 50 --no-pager` 沒有資料庫錯誤。
+   不對的話要退回：照步驟 1 停週報排程與服務、照步驟 2 確認沒有行程持有，然後（只搬這三個檔名，備份檔不要動）：
+   ```bash
+   BAD="restore-bad-$(date +%Y%m%d_%H%M%S)" && mkdir "$BAD"
+   for f in vuln.db vuln.db-wal vuln.db-shm; do [ -e "$f" ] && mv -n "$f" "$BAD/"; done
+   for f in vuln.db vuln.db-wal vuln.db-shm; do [ -e "$OLD/$f" ] && mv -n "$OLD/$f" "$f"; done
+   ls -l vuln.db* "$BAD" "$OLD"
+   ```
+   再照步驟 5 啟回。

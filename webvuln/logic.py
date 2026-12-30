@@ -71,6 +71,13 @@ APPLY_SUBMITTING = "送審中"       # 官方還沒變，但標記在最新匯�
 APPLY_PENDING = "待查"           # 官方還沒變，且已跨過一次新匯入仍沒變 → 說要申請卻沒送/沒成
 
 
+def rescan_sent(status, sent_at, changed_at) -> bool:
+    """「已送複掃」有沒有效（W15）：進度仍是等複掃，且勾的時間不早於這次標進度的時間。
+    改成別的進度再回來＝新的一輪，要重勾；整批復原把標記時間還原，原本的勾就回來。"""
+    return (status == PROGRESS_RESCAN and sent_at is not None
+            and (changed_at is None or sent_at >= changed_at))
+
+
 def classify_rescan(progress, source_closed, marked_at, latest_imported_at):
     """只對『等複掃』的標註做對帳；回傳三態之一或 None(未標等複掃)。以 Excel 結案與否為準。"""
     if progress != PROGRESS_RESCAN:

@@ -8,10 +8,24 @@ from pathlib import Path
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import DB_URL
 from .models import Base
+
+
+def is_busy(e: BaseException) -> bool:
+    msg = str(getattr(e, "orig", None) or "").lower()   # 只看 SQLite 的原始訊息
+    return "database is locked" in msg or "busy" in msg
+
+
+def safe_error(e: BaseException) -> str:
+    """寫進 log／紀錄／告警信用的例外摘要：資料庫錯誤只留類型與 SQLite 原始訊息，不含 SQL 與參數。"""
+    if isinstance(e, SQLAlchemyError):
+        orig = getattr(e, "orig", None)
+        return "%s: %s" % (type(e).__name__, orig) if orig is not None else type(e).__name__
+    return "%s: %s" % (type(e).__name__, str(e)[:200])
 
 
 def _make_engine(url: str) -> Engine:
@@ -19,6 +33,7 @@ def _make_engine(url: str) -> Engine:
     eng = create_engine(
         url,
         future=True,
+        hide_parameters=True,   # 例外字串／log 不帶 SQL 參數（姓名、信箱、IP）
         connect_args={"check_same_thread": False} if is_sqlite else {},
     )
     if is_sqlite:
@@ -39,11 +54,14 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False
 # 既有 DB 用 create_all 建(非 alembic)時，create_all 不會對既有表「加欄」。
 # 這裡列出後來才加的欄，啟動時缺就補(SQLite ADD COLUMN)，讓正式機免手動 ALTER。
 _ENSURE_COLUMNS = {
+    # 寄信逐封紀錄（P18）；唯一索引在 _ensure_columns 另建（ADD COLUMN 不帶索引）
+    "mail_log": [("run_id", "INTEGER"), ("item_key", "VARCHAR(400)"), ("attempted_at", "DATETIME")],
     # confirm_*：資安已確認結案的證據（2026-10-28），舊 DB 開機時自動 ADD COLUMN（皆可為空）
     "case_overlay": [("owner_override", "VARCHAR(100)"), ("track_note", "TEXT"),
                      ("target_date", "DATE"), ("department_override", "VARCHAR(200)"),
                      ("confirm_by", "VARCHAR(100)"), ("confirm_date", "DATE"), ("confirm_basis", "VARCHAR(500)"),
-                     ("owner_excel", "VARCHAR(100)"), ("department_excel", "VARCHAR(200)")],   # V2.113 清除覆蓋時還原
+                     ("owner_excel", "VARCHAR(100)"), ("department_excel", "VARCHAR(200)"),   # V2.113 清除覆蓋時還原
+                     ("rescan_sent_at", "DATETIME")],   # W15 已送複掃
     # email 後加（AD 登入時由 mail 屬性寫入，供伺服器端一鍵發送）：舊 DB 缺欄時補上
     # weekly_report：#8 每週排程本人開關（SQLite 無 bool，用 INTEGER 0/1）
     "app_user": [("email", "VARCHAR(200)"), ("weekly_report", "INTEGER DEFAULT 0"),
@@ -56,12 +74,15 @@ _ENSURE_COLUMNS = {
                  ("ad_bound_by", "VARCHAR(100)"), ("ad_bound_at", "DATETIME"),
                  ("department_source", "VARCHAR(20)")],   # V2.112 部門自動對應（deptmap.py）
     # row_key：每一列的穩定識別碼（2026-10-05，見 rowkey.py）
-    "finding": [("row_key", "VARCHAR(500)")],
+    "finding": [("row_key", "VARCHAR(500)"), ("excel_src", "JSON")],
     # 員工名錄（V2.113 新表；V2.114 加 AD 登入時間）
     "directory_person": [("last_seen", "DATETIME"), ("created_at", "DATETIME"), ("disabled_reason", "VARCHAR(20)"),
                          ("absent_count", "INTEGER DEFAULT 0"), ("login_conflict", "VARCHAR(300)")],
     # rules_version／import_report：規則版本與匯入檢核報告（V2.110，見 importcheck.py）
     "import_batch": [("rules_version", "VARCHAR(40)"), ("import_report", "JSON")],
+    # 整批轉單（W26）：刪掉讓轉單「追上 Excel」的那批時要補回指定值
+    "transfer_item": [("synced_batch_id", "INTEGER"), ("synced_override", "JSON"),
+                      ("origin_owner", "VARCHAR(100)"), ("origin_department", "VARCHAR(200)")],
 }
 
 
@@ -80,10 +101,15 @@ def _ensure_columns(eng: Engine) -> None:
             for name, decl in cols:
                 if name not in have:
                     conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            if table == "transfer_item" and "origin_owner" not in have:   # 舊轉單列：原值＝當時的比對基準
+                conn.exec_driver_sql("UPDATE transfer_item SET origin_owner=excel_owner, "
+                                     "origin_department=excel_department")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='finding'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_row_key ON finding (row_key)")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='app_user'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_user_employee_id ON app_user (employee_id)")
+        if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='mail_log'").fetchone():
+            conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_mail_log_run_item ON mail_log (run_id, item_key)")
 
 
 def init_db(target_engine: Engine | None = None) -> None:
@@ -94,7 +120,9 @@ def init_db(target_engine: Engine | None = None) -> None:
     Base.metadata.create_all(eng)
     _ensure_columns(eng)
     _migrate_rowkey(eng)
+    _backfill_excel_src(eng)
     _backfill_changes(eng)
+    _backfill_apply_events(eng)
     _cleanup_legacy_departments(eng)
 
 
@@ -115,6 +143,28 @@ def _cleanup_legacy_departments(eng: Engine) -> None:
         s.close()
 
 
+def _backfill_excel_src(eng: Engine) -> None:
+    """升版一次性：舊資料列補上「當批 Excel 原值」（冪等；失敗不影響開機，之後改寫前會逐列補）。"""
+    from sqlalchemy import select
+    from . import cases
+    from .models import Finding
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        ids = [i for (i,) in s.execute(select(Finding.id).where(Finding.excel_src.is_(None))).all()]
+        for n in range(0, len(ids), 500):
+            for f in s.execute(select(Finding).where(Finding.id.in_(ids[n:n + 500]))).scalars().all():
+                cases.keep_src(s, f)
+            s.commit()
+            s.expunge_all()
+        if ids:
+            print(f"[excel_src] 補上 {len(ids)} 列的 Excel 原值")
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[excel_src] !! 補值失敗：{e!r}")
+    finally:
+        s.close()
+
+
 def _backfill_changes(eng: Engine) -> None:
     """變化紀錄補算：還沒跟前一批比對過的批次補一次（冪等）。失敗不影響開機。"""
     from . import changes
@@ -126,6 +176,21 @@ def _backfill_changes(eng: Engine) -> None:
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[changes] !! 補算失敗：{e!r}")
+    finally:
+        s.close()
+
+
+def _backfill_apply_events(eng: Engine) -> None:
+    """申請事件補建（W16，冪等）：把操作紀錄裡還沒有事件的進度變化補上。失敗不影響開機，下次開機再補。"""
+    from . import applyevents
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        n = applyevents.backfill(s)
+        if n:
+            print(f"[apply_event] 補建 {n} 筆申請事件")
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[apply_event] !! 補建失敗：{safe_error(e)}")
     finally:
         s.close()
 

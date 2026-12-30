@@ -33,6 +33,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, mailer, query, security
+from .db import safe_error
 from .logic import PROGRESS_RESCAN, SUBMIT_STALE
 from .models import AppSetting, MailLog, User
 
@@ -313,7 +314,12 @@ STALE_RUNNING = dt.timedelta(minutes=30)    # 「寄送中」超過 30 分鐘＝
 
 
 def _claim_raw(db: Session, week: str) -> Optional[str]:
-    v = appsettings.get_json(db, CLAIM_PREFIX + week, None)
+    # 只取欄位值：整列 ORM 物件會留在 session 裡（expire_on_commit=False），讀到別人改之前的舊值
+    v = db.execute(select(AppSetting.value).where(AppSetting.key == CLAIM_PREFIX + week)).scalar()
+    try:
+        v = json.loads(v) if v else None
+    except ValueError:
+        return None
     return v if isinstance(v, str) else None
 
 
@@ -336,25 +342,31 @@ def claim_status(db: Session, week: str) -> Optional[str]:
     return _claim_parts(_claim_raw(db, week))[0]
 
 
-def try_claim(db: Session, week: str, status: str, at: Optional[dt.datetime] = None) -> bool:
-    """插入認領列；key unique → 同一週只有一個能插成功（跨執行緒、跨重啟都成立）。"""
+def try_claim(db: Session, week: str, status: str, at: Optional[dt.datetime] = None,
+              commit: bool = True) -> bool:
+    """插入認領列；key unique → 同一週只有一個能插成功（跨執行緒、跨重啟都成立）。
+    commit=False＝併入呼叫者的交易（開輪用）；插不進時整個交易一起 rollback。"""
     import json as _json
     db.add(AppSetting(key=CLAIM_PREFIX + week, value=_json.dumps(_stamp(status, at), ensure_ascii=False)))
     try:
-        db.commit()
+        db.flush()
+        if commit:
+            db.commit()
         return True
     except IntegrityError:
         db.rollback()
         return False
 
 
-def _cas_claim(db: Session, week: str, old_raw: str, new_raw: str) -> bool:
-    """compare-and-set（old_raw／new_raw 為完整值，含時間戳）：只有目前是 old 才改成 new。"""
+def _cas_claim(db: Session, week: str, old_raw: str, new_raw: str, commit: bool = True) -> bool:
+    """compare-and-set（old_raw／new_raw 為完整值，含時間戳）：只有目前是 old 才改成 new。
+    commit=False＝併入呼叫者的交易。"""
     import json as _json
     r = db.execute(update(AppSetting).where(AppSetting.key == CLAIM_PREFIX + week,
                                             AppSetting.value == _json.dumps(old_raw, ensure_ascii=False))
                    .values(value=_json.dumps(new_raw, ensure_ascii=False)))
-    db.commit()
+    if commit:
+        db.commit()
     return (r.rowcount or 0) == 1
 
 
@@ -687,8 +699,8 @@ def build_jobs(db: Session, cfg: dict, email_cfg: dict, today: dt.date,
                               "due_text": _due_text(r, today) if sec == SEC_DUE else NODUE_TEXT,
                               "progress_text": _progress_text(r)}
                         it["escalate"] = sec == SEC_DUE and is_escalation(it, today, esc_days)
-                    except Exception:  # noqa: BLE001 - 單列資料怪不擋整輪（記 log 略過該列）
-                        log.exception("auto_mail 組催辦項目失敗，略過：%s", r.get("host"))
+                    except Exception as e:  # noqa: BLE001 - 單列資料怪不擋整輪（記 log 略過該列）
+                        log.error("auto_mail 組催辦項目失敗，略過：%s（%s）", r.get("host"), safe_error(e))
                         continue
                     items.append(it)
                 if not items:
@@ -952,9 +964,9 @@ def raise_alert(db: Session, cfg: dict, week: str, key: str, subject: str, body:
     except IntegrityError:
         db.rollback()
         return None
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         db.rollback()
-        log.exception("auto mail alert create failed")
+        log.error("auto mail alert create failed：%s", safe_error(e))
         return None
     return deliver_alert(db, cfg, akey, now)
 
@@ -1030,9 +1042,9 @@ def deliver_alert(db: Session, cfg: dict, akey: str, now: dt.datetime) -> Option
             _push_state(db, alert={k: done.get(k) for k in ("week", "key", "subject", "to", "status", "error",
                                                               "test_mode", "attempts")} | {"at": done["last_try"]})
         return done
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         db.rollback()
-        log.exception("auto mail alert deliver failed")
+        log.error("auto mail alert deliver failed：%s", safe_error(e))
         return None
 
 
@@ -1174,9 +1186,9 @@ def alert_banner(db: Session, now: Optional[dt.datetime] = None) -> list[dict]:
                             "text": "告警信沒寄出（%s）：%s。請打開「自動寄信排程 → 紀錄」查看。" % (
                                 ev.get("error") or ev.get("status"), ev.get("subject") or "")})
                 break
-    except Exception:  # noqa: BLE001 - 橫幅失敗不擋畫面
+    except Exception as e:  # noqa: BLE001 - 橫幅失敗不擋畫面
         db.rollback()
-        log.exception("auto mail banner failed")
+        log.error("auto mail banner failed：%s", safe_error(e))
     return out
 
 
@@ -1209,16 +1221,17 @@ def _send_round(db: Session, cfg: dict, now: dt.datetime, week: str, reason: str
             _alert_for_run(db, cfg, week, now, res)
     except Exception as e:  # noqa: BLE001 - 不讓排程掛掉；本週標 error，不自動重試（避免部分重寄）
         db.rollback()
-        log.exception("auto mail run failed")
+        msg = safe_error(e)[:300]   # 寫進 log／紀錄／告警信的例外摘要：不含 SQL 參數
+        log.error("auto mail run failed：%s", msg)
         _set_claim(db, week, "error")
         rec = {"week": week, "at": now.isoformat(timespec="seconds"), "trigger": "schedule", "by": SCHED_USER,
                "test_mode": test, "sent": 0, "failed": 0, "skipped": 0,
-               "error": str(e)[:300], "summary": []}
+               "error": msg, "summary": []}
         _push_state(db, run=rec)
-        res = {"error": str(e)[:300], "record": rec}
+        res = {"error": msg, "record": rec}
         raise_alert(db, cfg, week, "error", "【告警】弱點自動寄信 %s 執行出錯，本週沒有寄出" % week,
                     "每週自動寄信執行時出錯（本週標為錯誤，不會自動重寄）：\n%s\n\n"
-                    "請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n（本信由弱點彙總系統自動發送）" % str(e)[:300],
+                    "請到系統「自動寄信排程」確認後手動「立即寄出一次」。\n（本信由弱點彙總系統自動發送）" % msg,
                     now)
     r = res["record"]
     security.log_audit(db, username=SCHED_USER, action="auto_mail_run", target="week:" + week,
@@ -1249,8 +1262,8 @@ def _rules_stale(db: Session) -> Optional[str]:
         rv = getattr(b, "rules_version", None)
         if rv != _lg.RULES_VERSION:
             return "最新一批資料的判斷規則版本（%s）跟系統（%s）不同，尚未重算" % (rv or "未記錄", _lg.RULES_VERSION)
-    except Exception:  # noqa: BLE001
-        log.exception("rules version check failed")
+    except Exception as e:  # noqa: BLE001
+        log.error("rules version check failed：%s", safe_error(e))
     return None
 
 
@@ -1262,9 +1275,9 @@ def tick(db: Session, now: Optional[dt.datetime] = None) -> dict:
         try:   # 告警補寄、上週漏寄偵測：失敗不影響本週寄送
             retry_alerts(db, cfg, now)
             _check_last_week(db, cfg, now)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
             db.rollback()
-            log.exception("auto mail alert housekeeping failed")
+            log.error("auto mail alert housekeeping failed：%s", safe_error(e))
         week = iso_week(now.date())
         raw = _claim_raw(db, week)
         st, at = _claim_parts(raw)
@@ -1416,8 +1429,8 @@ def _loop(factory: Callable[[], Session], interval: int) -> None:
                 tick(db, dt.datetime.now())
             finally:
                 db.close()
-        except Exception:  # noqa: BLE001 - 排程永不讓 app 掛掉
-            log.exception("auto mail tick failed")
+        except Exception as e:  # noqa: BLE001 - 排程永不讓 app 掛掉
+            log.error("auto mail tick failed：%s", safe_error(e))
         time.sleep(interval)
 
 

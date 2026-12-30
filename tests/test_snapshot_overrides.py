@@ -1,4 +1,6 @@
 """總覽（快照）要跟週報同一套數字：系統上改過的負責人／部門要寫回快照列（2026-10-06：同部門差 6 筆）。"""
+import pytest
+
 from webvuln import query
 
 
@@ -21,6 +23,7 @@ def _rows(client, sheet):
     return next(s for s in snap["sheets"] if s["name"] == sheet)["rows"]
 
 
+@pytest.mark.usefixtures("legacy_cross_dept")
 def test_override_reflected_in_snapshot(client):
     ids = _import(client)
     assert [r["負責單位"] for r in _rows(client, "s1")] == ["資訊架構部"] * 3

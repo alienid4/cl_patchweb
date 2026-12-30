@@ -122,14 +122,15 @@ def get_json(session: Session, key: str, default: Any = None) -> Any:
         return default
 
 
-def set_json(session: Session, key: str, value: Any) -> None:
+def set_json(session: Session, key: str, value: Any, commit: bool = True) -> None:
     row = session.execute(select(AppSetting).where(AppSetting.key == key)).scalars().first()
     payload = json.dumps(value, ensure_ascii=False)
     if row:
         row.value = payload
     else:
         session.add(AppSetting(key=key, value=payload))
-    session.commit()
+    if commit:   # False＝併入呼叫者的交易，由呼叫者 commit
+        session.commit()
 
 
 def get_ldap_presets(session: Session) -> list[dict]:
