@@ -186,7 +186,8 @@
       });
       tbody.innerHTML = '';
       arr.forEach(function (r) {
-        var tr = U.el('tr', { class: r.overdue ? 'row-overdue' : '' });
+        var tr = U.el('tr', { class: (r.overdue ? 'row-overdue ' : '') + 'row-raw', title: '點一下看原始資料' });
+        bindRawClick(tr, r);
         cols.forEach(function (c) {
           var val = c.disp(r);
           var td = U.el('td', { class: c.cls || '' });
@@ -221,6 +222,18 @@
     var viewport = U.el('div', { class: 'detail-viewport' }, [table]);
     enableDragScroll(viewport);   // 可用滑鼠「抓住拖曳」左右/上下捲動
     return U.el('div', {}, [count, viewport]);
+  }
+
+  /* 點一列看原始資料；拖曳捲動、反白選字、點到按鈕都不算點列 */
+  function bindRawClick(tr, rec) {
+    var x = 0, y = 0;
+    tr.addEventListener('mousedown', function (e) { x = e.clientX; y = e.clientY; });
+    tr.addEventListener('click', function (e) {
+      if (e.target.closest('button, a, input, select, label')) return;
+      if (Math.abs(e.clientX - x) > 3 || Math.abs(e.clientY - y) > 3) return;
+      if (String(window.getSelection() || '')) return;
+      if (global.UI.openRawRecord) global.UI.openRawRecord(rec);
+    });
   }
 
   /* -------- 抓取拖曳捲動：在捲動容器上按住拖曳即可平移(寬表好拉) --------

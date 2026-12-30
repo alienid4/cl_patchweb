@@ -179,7 +179,9 @@
 
   /* ---- 工作表 → {name, headers, rawCount, records, profile} ---- */
   function parseSheet(ws, name) {
-    var matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', blankrows: false });
+    // 伺服器快照帶每列 finding id（ws['!ids']）：空白列要保留，列位置才對得上 id（下面本來就會跳過空白列）
+    var ids = ws['!ids'];
+    var matrix = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', blankrows: !!ids });
     if (!matrix.length) return { name: name, headers: [], rawCount: 0, records: [], profile: {} };
     var headers = matrix[0].map(function (h) { return U.normStr(h); });
     var map = resolveProfile(headers);
@@ -220,7 +222,8 @@
       for (var c = 0; c < keys.length; c++) obj[keys[c]] = arr[c] === undefined ? '' : arr[c];
       // [CL_WebVuln 加 V2.110] Excel 列號（匯入檢核報告用）：SheetJS 每列帶 __rowNum__（0 起算、跳過空白列也準）
       var rowNo = (arr && arr.__rowNum__ != null) ? arr.__rowNum__ + 1 : i + 1;
-      buildRecords(obj, map, name).forEach(function (r) { r.rowNo = rowNo; records.push(r); });
+      var fid = ids ? ids[i - 1] : null;
+      buildRecords(obj, map, name).forEach(function (r) { r.rowNo = rowNo; r.fid = fid; records.push(r); });
     }
     return { name: name, headers: headers, rawCount: rawCount, records: records, profile: map, warnings: warnings };
   }
