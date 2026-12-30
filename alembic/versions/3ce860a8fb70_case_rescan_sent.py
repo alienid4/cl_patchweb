@@ -1,6 +1,6 @@
 """case_overlay 已送複掃時間（W15：結案申請中「已送 N」）
 
-Revision ID: f2a3b4c5d6e7
+Revision ID: 3ce860a8fb70
 Revises: e1f2a3b4c5d6
 Create Date: 2026-12-30
 """
@@ -10,7 +10,7 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = 'f2a3b4c5d6e7'
+revision: str = '3ce860a8fb70'
 down_revision: Union[str, Sequence[str], None] = 'e1f2a3b4c5d6'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

@@ -1201,6 +1201,10 @@ def apply_history(session: Session, keys: set) -> dict:
             continue
         if p in PROGRESS_SUBMITTED:
             t = "展延" if "展延" in p else "例外"
+            # 套用舊備份把已結束的那次送審標記放回來（送審時間不晚於上一筆結束）＝同一次申請，不重算
+            if (opened is None and e.action == "case_restore" and apps
+                    and e.since and apps[-1]["end"] and e.since <= apps[-1]["end"]):
+                continue
             if opened is None:
                 apps.append({"type": t, "start": e.since or e.at, "end": None, "result": None})
             elif opened["type"] != t:

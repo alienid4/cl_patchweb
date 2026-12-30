@@ -716,6 +716,7 @@
     wip: { label: '修補中', grp: 'prog', test: function (r) { return r.progress === '處理中'; } },
     sub: { label: '要申請展延／例外', grp: 'prog', test: function (r) { return r.progress === '要申請展延' || r.progress === '要申請例外'; } },
     rescan: { label: '結案申請中', grp: 'prog', test: function (r) { return r.progress === '等複掃'; } },
+    rescansent: { label: '已送複掃', grp: 'prog', test: function (r) { return r.progress === '等複掃' && !!r.rescan_sent; } },   // 「已送 N」下鑽
     // 2026-10-19：原標「展延送審／例外送審」改回「要申請展延／例外」，避免跟真正的「送審中（等核准）」搞混
     subext: { label: '要申請展延', grp: 'prog', test: function (r) { return r.progress === '要申請展延'; } },
     subexc: { label: '要申請例外', grp: 'prog', test: function (r) { return r.progress === '要申請例外'; } },
@@ -1470,7 +1471,11 @@
             style: 'display:inline-flex;gap:4px;align-items:baseline;padding:3px 10px;border:1px solid ' + (active ? g.color : '#dfe8e3') + ';border-radius:999px;cursor:pointer;background:' + (active ? g.color : '#f7faf8') }, [
             U.el('span', { text: STAT_DEFS[key].label, style: 'font-size:13.5px;color:' + (active ? '#fff' : '#6b7a73') }),
             U.el('b', { text: String(st[key]), style: 'font-size:15px;color:' + (active ? '#fff' : (key === 'overdue' ? '#c0392b' : (key === 'notewarn' || key === 'pendstale' || key === 'confstale') ? '#b9770e' : '#2a3430')) })]);
-          if (key === 'rescan' && st.rescansent) chip.appendChild(U.el('span', { text: '（已送 ' + st.rescansent + '）', style: 'font-size:12.5px;color:' + (active ? '#fff' : '#6b7a73') }));
+          if (key === 'rescan' && st.rescansent) {
+            var sent = U.el('span', { text: '（已送 ' + st.rescansent + '）', title: '點我只看已送複掃（再點取消）', style: 'font-size:12.5px;text-decoration:underline;color:' + (active || statKey === 'rescansent' ? (active ? '#fff' : g.color) : '#6b7a73') });
+            sent.addEventListener('click', function (e) { e.stopPropagation(); statKey = (statKey === 'rescansent') ? null : 'rescansent'; draw(); });
+            chip.appendChild(sent);
+          }
           chip.addEventListener('click', function () { statKey = (statKey === key) ? null : key; draw(); });
           statsEl.appendChild(chip);
         });
@@ -2810,6 +2815,7 @@
       var DRILL = {
         total: {}, original: { stage: '原始修補期限' }, extension: { stage: '首次展延中' },
         exception: { stage: '例外管理中' }, rescan: { progress: '等複掃' }, overdue: { band: '已逾期' },
+        rescan_sent: { progress: '等複掃', _stat: 'rescansent' },
       };
       var table = U.el('table', { class: 'tracking-table' });
       table.appendChild(U.el('thead', {}, [U.el('tr', {}, cols.map(function (c) { return U.el('th', { text: c[1] }); }))]));
@@ -5082,7 +5088,11 @@
           function () { return { should_apply: 'true', horizon: '0', _stat: k, due_min: '0', due_max: '14' }; })
       };
     });
-    var sentNote = U.el('div', { class: 'wx-node-note' }); if (NODES.rescan) NODES.rescan.appendChild(sentNote);   // 已送 N（W15）
+    var sentNote = U.el('div', { class: 'wx-node-note', style: 'cursor:pointer;text-decoration:underline', title: '點我只看已送複掃' }); if (NODES.rescan) NODES.rescan.appendChild(sentNote);   // 已送 N（W15）
+    sentNote.addEventListener('click', function (e) {   // 只列已送的幾筆（別觸發整格下鑽）
+      e.stopPropagation();
+      if (sentNote._v) openFindings('應申請未申請・結案申請中・已送複掃', { should_apply: 'true', horizon: String(H), _stat: 'rescansent' });
+    });
     var saSoon = dueNote(NODES.sa, function () { return '應申請未申請・14 天內到期（再不送就逾期）'; },
       function () { return { should_apply: 'true', horizon: '0', due_min: '0', due_max: '14' }; });
     // 已核准的例外／展延 14 天內到期＝要送續申請（不然就失效掉進應申請未申請）
@@ -5153,7 +5163,7 @@
         if (apv || sa || sub || nd) c.need++; else c.not++;
       });
       var st = dispoStats(saRows);
-      sentNote.textContent = st.rescansent ? '已送 ' + st.rescansent : '';   // 結案申請中的葉子（W15）
+      sentNote._v = st.rescansent; sentNote.textContent = st.rescansent ? '已送 ' + st.rescansent : '';   // 結案申請中的葉子（W15）
       var day = new Date(today.getTime() + H * 86400000);
       var ds = day.getFullYear() + '-' + ('0' + (day.getMonth() + 1)).slice(-2) + '-' + ('0' + day.getDate()).slice(-2);
       dateLb.textContent = H ? '（' + ds + '）' : '（今天）';

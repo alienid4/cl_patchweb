@@ -1,7 +1,7 @@
 """申請事件表（W16）
 
-Revision ID: a3b4c5d6e7f8
-Revises: f2a3b4c5d6e7
+Revision ID: 8c2fe3a71401
+Revises: 3ce860a8fb70
 Create Date: 2026-12-30
 """
 from typing import Sequence, Union
@@ -10,8 +10,8 @@ from alembic import op
 import sqlalchemy as sa
 
 
-revision: str = 'a3b4c5d6e7f8'
-down_revision: Union[str, Sequence[str], None] = 'f2a3b4c5d6e7'
+revision: str = '8c2fe3a71401'
+down_revision: Union[str, Sequence[str], None] = '3ce860a8fb70'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

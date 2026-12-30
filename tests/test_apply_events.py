@@ -196,3 +196,42 @@ def test_init_db_creates_table_and_backfills(tmp_path):
         assert c.exec_driver_sql("SELECT count(*) FROM apply_event").scalar() == 1
         assert c.exec_driver_sql("SELECT count(*) FROM audit_log").scalar() == 1
     eng.dispose()
+
+
+def _four(client):
+    s = _stats(client)
+    return {k: s[k] for k in ("total", "waiting", "approved", "renewal")}
+
+
+def _approved_batch():
+    b = _batch1()
+    b[0] = _f(1, remediation_due=d(10), first_extension_due=d(120), remark="首次展延(iForm_1)")
+    return b
+
+
+def test_restore_over_approved_does_not_recount(client):
+    """審查 M1：送審中→匯入自動解除（核准）→套用舊備份，是同一次申請，累計不變。"""
+    _imp(client, _batch1(), "a.xlsx")
+    _mark(client, _ids(client)[H], "展延送審中")
+    data = client.get("/api/cases/backup").json()
+    _imp(client, _approved_batch(), "b.xlsx")
+    before = _four(client)
+    assert before == {"total": 1, "waiting": 0, "approved": 1, "renewal": 0}
+    r = client.post("/api/cases/restore", json={"data": data, "apply": True, "overwrite": True})
+    assert r.status_code == 200 and r.json()["applied"]
+    assert _four(client) == before
+
+
+def test_restore_of_later_application_still_counts(client):
+    """備份裡的送審時間晚於上一筆結束（另一台後來又送的）＝新的一次，照算。"""
+    _imp(client, _batch1(), "a.xlsx")
+    _mark(client, _ids(client)[H], "展延送審中")
+    _mark(client, _ids(client)[H], "處理中")
+    _mark(client, _ids(client)[H], "例外送審中")
+    data = client.get("/api/cases/backup").json()
+    _mark(client, _ids(client)[H], "處理中")
+    for it in data["items"]:
+        it["status_changed_at"] = "2099-01-01T00:00:00"
+    assert _stats(client)["total"] == 2
+    client.post("/api/cases/restore", json={"data": data, "apply": True, "overwrite": True})
+    assert _stats(client)["total"] == 3

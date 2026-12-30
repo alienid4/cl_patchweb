@@ -1,5 +1,11 @@
 """W15 結案申請中「已送 N」：負責人勾「已送複掃」的筆數。只在進度＝結案申請中(等複掃)那一段有效。"""
 import datetime as dt
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from sqlalchemy import create_engine, inspect, select
 
@@ -116,3 +122,34 @@ def test_init_db_adds_column_and_keeps_old_data(tmp_path):
         assert tuple(c.exec_driver_sql("SELECT status,track_note,rescan_sent_at FROM case_overlay").one()) == (
             "等複掃", "舊備註", None)
     eng.dispose()
+
+
+# ── 「已送 N」下鑽：筆數＝N（審查 M2）──
+_DRILL_JS = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const def = src.match(/^ *rescansent: \{.*test: (function \(r\) \{.*?\}) \},/m);
+const drill = src.match(/^ *rescan_sent: (\{ progress: '等複掃', _stat: 'rescansent' \}),/m);
+if (!def || !drill) { process.stdout.write('null'); process.exit(0); }
+const test = eval('(' + def[1] + ')');
+process.stdout.write(String(JSON.parse(fs.readFileSync(0, 'utf8')).filter(test).length));
+"""
+
+
+def test_drill_rows_equal_sent_number(client, tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("沒有 node，略過前端原檔測試")
+    ids = _setup(client)
+    _send(client, ids[H])
+    _send(client, ids["10.40.0.2"])
+    _mark(client, ids["10.40.0.5"], "等複掃")            # 結案申請中但沒勾
+    n = client.get("/api/owner-summary").json()[0]["rescan_sent"]
+    rows = client.get("/api/findings", params={"status": "未結案", "progress": "等複掃"}).json()
+    assert (n, len(rows)) == (2, 3)
+    h = tmp_path / "drill.js"
+    h.write_text(_DRILL_JS, encoding="utf-8")
+    js = Path(__file__).resolve().parents[1] / "frontend" / "js" / "webext.js"
+    p = subprocess.run([node, str(h), str(js)], input=json.dumps(rows).encode("utf-8"), capture_output=True, timeout=60)
+    assert p.returncode == 0, p.stderr.decode("utf-8", "replace")
+    assert json.loads(p.stdout) == n, "前端沒有「已送」下鑽定義，或篩出的筆數不等於 N"
