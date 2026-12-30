@@ -130,3 +130,24 @@ def test_residual_blocks_package(mp, tmp_path, monkeypatch):
 def test_reject_unsafe_paths(mp, rel):
     with pytest.raises(SystemExit):
         mp._reject_unsafe(rel, "test")
+
+
+def test_base_version_recorded(mp, tmp_path, monkeypatch):
+    # patch.sh 靠它擋掉「裝的版本不是這包的起點」
+    with _build(mp, tmp_path, monkeypatch) as tf:
+        top = tf.getmembers()[0].name
+        assert tf.extractfile(f"{top}/BASE_VERSION").read() == b"1.00\n"
+
+
+def test_prune_moves_old_packages_aside(mp):
+    base = mp.repo / "APP" / "patch"
+    for n in range(1, 7):
+        _write(mp.repo, f"APP/patch/20260101/patch_x_20260101_v1.0{n}.tar.gz", b"x")
+        _write(mp.repo, f"APP/patch/20260101/patch_x_20260101_v1.0{n}.sha256", b"y")
+    _git(mp.repo, "add", "-A")
+    _git(mp.repo, "commit", "-q", "-m", "patches")
+    mp._prune_patches(base, keep=5)
+    moved = mp.repo / "ready_del" / "patch" / "20260101"
+    assert sorted(p.name for p in moved.iterdir()) == ["patch_x_20260101_v1.01.sha256", "patch_x_20260101_v1.01.tar.gz"]
+    assert not (base / "20260101" / "patch_x_20260101_v1.01.tar.gz").exists()
+    assert (base / "20260101" / "patch_x_20260101_v1.02.tar.gz").exists()
