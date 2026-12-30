@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from pathlib import Path
 
 import pytest
@@ -685,16 +686,105 @@ def test_f2_split_group_real_mismatch_and_one_ack(data):
     assert pv["can_apply"] and all(g["acked"] for g in pv["groups"])
 
 
-def test_f2_split_group_different_counts_uses_first_and_warns(data):
-    pv = _preview(data, T("1\t10.0.0.1-2\tp1\t\t處理中", "1\t10.0.0.3\tp1\t4\t處理中",
-                          "1\t10.0.0.4\tp1\t9\t處理中", head=GROUP_HEAD))
-    assert not any(g["count_mismatch"] for g in pv["groups"]) and pv["can_apply"]
-    assert all("不一致" in g["count_note"] and "4 台" in g["count_note"] for g in pv["groups"])
+def test_f2_split_group_different_counts_need_ack(data):
+    text = T("1\t10.0.0.1-2\tp1\t\t處理中", "1\t10.0.0.3\tp1\t4\t處理中",
+             "1\t10.0.0.4\tp1\t9\t處理中", head=GROUP_HEAD)
+    pv = _preview(data, text)
+    assert all(g["count_mismatch"] and "不一致（4、9）" in g["blocked"] for g in pv["groups"]) and not pv["can_apply"]
+    assert _preview(data, text, ack_count=[3])["can_apply"]
 
 
 def test_f2_rows_without_group_are_not_merged(data):
     pv = _preview(data, "IP\t弱點編號\t申請書台數\t處理進度\n10.0.0.1\tp1\t2\t處理中\n10.0.0.2\tp1\t\t處理中")
     assert pv["groups"][0]["count_mismatch"] and not pv["groups"][1]["count_mismatch"]
+
+
+# ── W25-F4：檢核找到的 1 高 2 中 ──
+def _import_audit(engine):
+    with _fac(engine)() as s:
+        return json.loads(s.query(AuditLog).filter(AuditLog.action == "table_import").one().detail)
+
+
+def test_f4_h1_split_group_apply_after_ack(data, engine):
+    text = T("1\t10.0.0.1-2\tp1\t5\t處理中", "1\t10.0.0.3-4\tp1\t\t處理中", head=GROUP_HEAD)
+    res = _run(data, text, ack_count=[1])
+    assert res["changed"] == 4 and res["batch_no"] and len(res["attach_ids"]) == 4
+    d = _import_audit(engine)
+    assert "台數不符已核對（以展開台數為準）：第1、2列（組別1）申請書5台／展開4台" in d["summary"]
+    assert d["summary"].count("申請書5台") == 1 and len(d["rows"]) == 2
+
+
+def test_f4_h1_single_row_audit_text(data, engine):
+    _run(data, T("1\t10.0.0.1-4\tp1\t5\t處理中", head=GROUP_HEAD), ack_count=[1])
+    assert "第1列 申請書5台／展開4台" in _import_audit(engine)["summary"]
+
+
+def test_f4_h1_audit_text_fails_before_any_write(data, engine, monkeypatch):
+    from webvuln import tableimport
+    monkeypatch.setattr(tableimport, "acked_lines", lambda groups: 1 / 0, raising=False)
+    text = T("10.0.0.2\tp1\t處理中")
+    pv = _preview(data, text)
+    with pytest.raises(ZeroDivisionError):
+        _apply(data, text, pv)
+    assert _state(engine)[("10.0.0.2", "p1")][2] == ""
+
+
+def test_f4_h1_attach_listing_failure_keeps_audit_and_200(data, engine, monkeypatch):
+    from webvuln import main as m
+    text = T("10.0.0.2\tp1\t處理中")
+    pv = _preview(data, text)
+    real, calls = m._latest_rows, []
+
+    def flaky(db):
+        calls.append(1)
+        if len(calls) > 1:   # 第一次是重算預覽，之後是寫完後找可掛附件的筆
+            raise RuntimeError("boom")
+        return real(db)
+    monkeypatch.setattr(m, "_latest_rows", flaky)
+    r = _apply(data, text, pv)
+    assert r.status_code == 200 and r.json()["changed"] == 1 and r.json()["attach_ids"] == [], r.text
+    assert len(_import_audit(engine)["rows"]) == 1
+
+
+def test_f4_h1_failure_mid_write_still_leaves_audit(data, engine, monkeypatch):
+    from webvuln import transfers
+    text = T("10.0.0.3\tp1\t處理中\t\t\t", "10.0.0.2\tp1\t\t陳小美\t乙部\t組織調整", head=XFER_HEAD)
+    pv = _preview(data, text)
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(transfers, "apply", boom)
+    with pytest.raises(RuntimeError):
+        _apply(data, text, pv)
+    assert _state(engine)[("10.0.0.3", "p1")][2] == "處理中"   # 前半段已寫入
+    d = _import_audit(engine)
+    assert "中途出錯" in d["summary"] and len(d["rows"]) == 2
+
+
+@pytest.mark.parametrize("rows, numbers", [
+    (("1\t10.0.0.1-3\tp1\t4\t處理中", "1\t10.0.0.4\tp1\t9\t處理中"), "4、9"),   # A 撞號＋漏貼剛好抵銷
+    (("1\t10.0.0.1-2\tp1\t3\t處理中", "1\t10.0.0.3\tp1\t2\t處理中"), "3、2"),   # B 各列填小計
+])
+def test_f4_m2_different_numbers_block(data, engine, rows, numbers):
+    text = T(*rows, head=GROUP_HEAD)
+    pv = _preview(data, text)
+    assert all(g["count_mismatch"] and numbers in g["blocked"] for g in pv["groups"]) and not pv["can_apply"], pv["groups"]
+    _run(data, text, ack_count=[1])
+    assert "各列寫 %s" % numbers in _import_audit(engine)["summary"]
+
+
+def test_f4_m2_same_subtotals_are_explained(data):
+    pv = _preview(data, T("1\t10.0.0.1-2\tp1\t2\t處理中", "1\t10.0.0.3-4\tp1\t2\t處理中", head=GROUP_HEAD))
+    assert not pv["can_apply"]
+    assert all("多列都填了申請書台數（2、2），請確認是不是各列小計" in g["count_note"] for g in pv["groups"])
+
+
+def test_f4_m3_hash_group_name_does_not_collide(data):
+    head = "組別\tIP\t弱點編號\t申請書台數\t處理進度"
+    pv = _preview(data, T("\t10.0.0.1\tp1\t2\t處理中", "#1\t10.0.0.2\tp1\t\t處理中", head=head))
+    assert [g["count_mismatch"] for g in pv["groups"]] == [True, False]
+    pv = _preview(data, T("\t10.0.0.1\tp1\t1\t處理中", "#1\t10.0.0.2\tp1\t1\t處理中", head=head))
+    assert [g["count_mismatch"] for g in pv["groups"]] == [False, False]
 
 
 def test_f2_ai_prompt_new_rules():

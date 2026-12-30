@@ -266,26 +266,46 @@ def parse(text: str) -> dict:
 
 def group_counts(rows: list) -> dict:
     """列號 → 同組別合起來的台數（W25-F2：AI 常把同一組拆成多列）。沒寫組別的列各自一組。
-    各列寫的台數不一致時，以第一個有寫的為準。"""
+    各列寫的台數不一致時，一律要人核對（W25-F4）。"""
     groups: dict = {}
     for r in rows:
-        groups.setdefault(r["group"] or "#%d" % r["row"], []).append(r)
+        # 沒寫組別的鍵跟使用者填的組別分開命名空間，填「#1」不會撞到沒填的第 1 列
+        groups.setdefault(("g", r["group"]) if r["group"] else ("r", r["row"]), []).append(r)
     out: dict = {}
     for same in groups.values():
         numbers = [r["declared"] for r in same if r["declared"] is not None]
         g = {"rows": [r["row"] for r in same], "declared": numbers[0] if numbers else None,
-             "count": len({ip for r in same for ip in r["ips"]}), "label": same[0]["label"], "note": ""}
+             "count": len({ip for r in same for ip in r["ips"]}), "label": same[0]["label"], "note": "",
+             "conflict": "、".join(map(str, numbers)) if len(set(numbers)) > 1 else ""}
         if len(same) > 1:
             g["note"] = "組別 %s 拆成第 %s 列，合起來展開 %d 台" % (
                 g["label"], "、".join(map(str, g["rows"])), g["count"])
-            if g["declared"] is not None:
+            if g["declared"] is not None and not g["conflict"]:
                 g["note"] += "／申請書 %d 台" % g["declared"]
-            if len(set(numbers)) > 1:
-                g["note"] += "。各列寫的申請書台數不一致（%s），以第一個有寫的 %d 台為準" % (
-                    "、".join(map(str, numbers)), numbers[0])
+            if len(numbers) > 1 and not g["conflict"] and g["declared"] != g["count"]:
+                g["note"] += "。多列都填了申請書台數（%s），請確認是不是各列小計" % "、".join(map(str, numbers))
+            if g["conflict"]:
+                g["note"] += "。各列寫的申請書台數不一致（%s）" % g["conflict"]
         for n in g["rows"]:
             out[n] = g
     return out
+
+
+def acked_lines(groups: list) -> list[str]:
+    """預覽結果裡「台數不符、已核對」的組 → 稽核文字，每組一筆、用合併後的台數。"""
+    out: dict = {}
+    for g in groups:
+        rows = tuple(g["count_rows"])
+        if not g["acked"] or rows in out:
+            continue
+        name = "第%s列" % "、".join(map(str, rows))
+        if len(rows) > 1:
+            name += "（組別%s）" % g["label"]
+        line = "%s%s申請書%d台／展開%d台" % (name, "" if len(rows) > 1 else " ", g["count_declared"], g["count_total"])
+        if g["count_conflict"]:
+            line += "（各列寫 %s）" % g["count_conflict"]
+        out[rows] = line
+    return list(out.values())
 
 
 def row_hash(r: dict, progress: Optional[str]) -> str:
@@ -444,9 +464,12 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
             progress = progress_pick[str(n)]
         blocked = []
         total = counts[n]
-        mismatch = total["declared"] is not None and total["declared"] != total["count"]
+        mismatch = total["declared"] is not None and (total["declared"] != total["count"] or bool(total["conflict"]))
         count_ok = mismatch and bool(acked.intersection(total["rows"]))   # 同組任一列核對過就算
-        if mismatch and not count_ok:
+        if mismatch and not count_ok and total["conflict"]:
+            blocked.append("台數不符：同組第 %s 列寫的申請書台數不一致（%s），合起來展開是 %d 台。核對後按「已核對，以展開台數為準」" % (
+                "、".join(map(str, total["rows"])), total["conflict"], total["count"]))
+        elif mismatch and not count_ok:
             blocked.append("台數不符：申請書寫 %d 台，%s展開是 %d 台。核對後按「已核對，以展開台數為準」" % (
                 total["declared"], "同組第 %s 列合起來" % "、".join(map(str, total["rows"]))
                 if len(total["rows"]) > 1 else "", total["count"]))
@@ -469,7 +492,8 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
         before_import = earlier.get(h)
         group = {"row": n, "label": r["label"], "ips": r["ips"], "ip_count": len(r["ips"]),
                  "declared": r["declared"], "count_mismatch": mismatch, "acked": count_ok,
-                 "count_rows": total["rows"], "count_note": total["note"],
+                 "count_rows": total["rows"], "count_note": total["note"], "count_declared": total["declared"],
+                 "count_total": total["count"], "count_conflict": total["conflict"],
                  "plugins": r["plugins"], "unknown_plugins": m["unknown_plugins"],
                  "missing_hosts": m["missing"], "no_plugin_hosts": m["no_plugin"],
                  "no_permission": m["denied"], "closed_skipped": m["closed"], "hit": len(m["keys"]),

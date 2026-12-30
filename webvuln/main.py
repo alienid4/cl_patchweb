@@ -1405,93 +1405,114 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
         raise HTTPException(status_code=400, detail=str(e))
     batch_of = {k: rows_by_key[k][0].batch_id for k in {e["key"] for e in entries}}
     hosts: set = set()
-    db.rollback()   # 寫入取鎖前先結束讀取交易
-    run = _run_bulk(db, user, normal, rows_by_key, summary, "append", True, ip)
-    out["batch_no"], out["changed"], out["failed"] = run["batch_no"], run["changed"], run["failed"]
-    out["applied_ids"] = run["done_ids"]
-    hosts |= run["hosts"]
-    stopped = run["stopped"]
-    state = {"no": run["batch_no"]}   # 轉單列的進度／日期也記在同一個批次號
+    acked = tableimport.acked_lines(plan["groups"])   # 寫入前先組好：組不出來就一筆都不寫（W25-F4）
+    state = {"no": None}   # 轉單列的進度／日期也記在同一個批次號
 
-    def part_writer(wdb: Session, fid: int, f0: Finding):
-        """轉單的那一筆裡，進度／預計完成日跟轉單寫在同一個交易（一起成功或一起失敗），
-        並記成批次修改（要復原：先收回轉單，再整批復原）。回傳 commit 成功後要做的事。"""
-        fields = part_of.get(fid)
-        if not fields:
-            return None
-        before = batchedit.state(wdb, f0)
-        r1 = cases.set_overlay(wdb, f0.id, fields, commit=False, rows_by_key=rows_by_key)
-        wdb.flush()
-        after = batchedit.state(wdb, f0)
-        if batchedit.sig(after) == batchedit.sig(before):
-            return None
-        rec = wdb.get(BatchEdit, state["no"]) if state["no"] else batchedit.new_batch(wdb, uname, "overlay", summary)
-        batchedit.add_item(wdb, rec, f0, before, after)
-        no = rec.id
-        log = {k: v for k, v in r1.items() if k in fields}
-        log["batch_no"] = no
-        wdb.add(AuditLog(username=uname, action="set_overlay", target="vuln:%s" % r1["vuln_key"],
-                         detail=str(log), ip=ip))
-        wdb.flush()
-
-        def committed():
-            state["no"] = no
-        return committed
-
-    for target, todo in targets:
-        if stopped:
-            out["failed"] += [{"id": fid, "error": "資料庫忙碌，沒有轉"} for fid, _k in todo]
-            continue
-        if any(batchedit.latest_batch_id(db) != batch_of[k] for _f, k in todo):
-            db.rollback()
-            out["failed"] += [{"id": fid, "error": "套用途中資料換了一批，這筆沒有轉"} for fid, _k in todo]
-            continue
-        db.rollback()
-        r = transfers.apply(db, user, target, todo, rows_by_key, body.expect, False,
-                            lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of)
-        bad = {x["id"] for x in r["failed"]}
-        ok_ids = [fid for fid, _k in todo if fid not in bad]
-        out["failed"] += r["failed"]
-        out["changed"] += r["changed"]
-        out["applied_ids"] += ok_ids
-        stopped = stopped or (len(bad) if r["partial"] else 0)
-        if r["transfer_no"] is not None:
-            out["transfer_nos"].append(r["transfer_no"])
-            out["notice"] = transfers.EXCEL_NOTICE
-            hosts |= {h for fid, k in todo if fid not in bad
-                      for h in batchedit.host_names(query.display_host(rows_by_key[k][0]))}
-            _audit_after_commit(db, swallow_all=True, username=uname, action="transfer_bulk",
-                                target="transfer:%d" % r["transfer_no"], ip=ip,
-                                detail="轉單第 %d 號（貼上申請表）：%d 筆 → %s" % (
-                                    r["transfer_no"], r["changed"],
-                                    transfers.who(target["department"], target["owner"])))
-    out["batch_no"] = state["no"]
-    out["hosts"] = len(hosts)
-    out["partial"] = bool(stopped)
-    if stopped:
-        out["message"] = "部分套用：已寫入 %d 筆，%d 筆沒有寫入；可重新預覽後再套一次" % (out["changed"], len(out["failed"]))
-    if out["applied_ids"]:
-        done = set(out["applied_ids"])
-        written = [e for e in entries if e["fid"] in done]
-        db.expire_all()   # 轉出去之後可能已不在自己權限內：掛附件只帶仍有權限的筆（規則同 _attach_many）
-        now = _latest_rows(db)
-        out["attach_ids"] = [e["fid"] for e in written if e["key"] in now and _rows_scope_ok(user, now[e["key"]], db)]
-        out["attach_denied"] = len(written) - len(out["attach_ids"])
-        out["attach_hosts"] = len({h for e in written if e["fid"] in set(out["attach_ids"])
-                                   for h in batchedit.host_names(query.display_host(now[e["key"]][0]))})
-        acked = ["第%d列 申請書%d台／展開%d台" % (g["row"], g["declared"], g["ip_count"])
-                 for g in plan["groups"] if g["acked"]]
-        text = "%s：寫入 %d 筆、沒寫入 %d 筆" % (summary, out["changed"], len(out["failed"]))
-        if out["batch_no"]:
-            text += "，批次號 %d" % out["batch_no"]
+    def write_audit(rows: list, note: str = "") -> None:
+        text = "%s：寫入 %d 筆、沒寫入 %d 筆%s" % (summary, out["changed"], len(out["failed"]), note)
+        if state["no"]:
+            text += "，批次號 %d" % state["no"]
         if out["transfer_nos"]:
             text += "，轉單號 %s" % "、".join(str(x) for x in out["transfer_nos"])
         if acked:
             text += "；台數不符已核對（以展開台數為準）：%s" % "；".join(acked)
         _audit_after_commit(db, swallow_all=True, username=uname, action=tableimport.AUDIT_ACTION,
                             target="count:%d" % out["changed"], ip=ip,
-                            detail=json.dumps({"summary": text, "rows": sorted({e["hash"] for e in written})},
+                            detail=json.dumps({"summary": text, "rows": sorted({e["hash"] for e in rows})},
                                               ensure_ascii=False))
+
+    def write_all() -> None:
+        nonlocal hosts
+        db.rollback()   # 寫入取鎖前先結束讀取交易
+        run = _run_bulk(db, user, normal, rows_by_key, summary, "append", True, ip)
+        out["batch_no"], out["changed"], out["failed"] = run["batch_no"], run["changed"], run["failed"]
+        out["applied_ids"] = run["done_ids"]
+        hosts |= run["hosts"]
+        stopped = run["stopped"]
+        state["no"] = run["batch_no"]
+
+        def part_writer(wdb: Session, fid: int, f0: Finding):
+            """轉單的那一筆裡，進度／預計完成日跟轉單寫在同一個交易（一起成功或一起失敗），
+            並記成批次修改（要復原：先收回轉單，再整批復原）。回傳 commit 成功後要做的事。"""
+            fields = part_of.get(fid)
+            if not fields:
+                return None
+            before = batchedit.state(wdb, f0)
+            r1 = cases.set_overlay(wdb, f0.id, fields, commit=False, rows_by_key=rows_by_key)
+            wdb.flush()
+            after = batchedit.state(wdb, f0)
+            if batchedit.sig(after) == batchedit.sig(before):
+                return None
+            rec = wdb.get(BatchEdit, state["no"]) if state["no"] else batchedit.new_batch(wdb, uname, "overlay", summary)
+            batchedit.add_item(wdb, rec, f0, before, after)
+            no = rec.id
+            log = {k: v for k, v in r1.items() if k in fields}
+            log["batch_no"] = no
+            wdb.add(AuditLog(username=uname, action="set_overlay", target="vuln:%s" % r1["vuln_key"],
+                             detail=str(log), ip=ip))
+            wdb.flush()
+
+            def committed():
+                state["no"] = no
+            return committed
+
+        for target, todo in targets:
+            if stopped:
+                out["failed"] += [{"id": fid, "error": "資料庫忙碌，沒有轉"} for fid, _k in todo]
+                continue
+            if any(batchedit.latest_batch_id(db) != batch_of[k] for _f, k in todo):
+                db.rollback()
+                out["failed"] += [{"id": fid, "error": "套用途中資料換了一批，這筆沒有轉"} for fid, _k in todo]
+                continue
+            db.rollback()
+            r = transfers.apply(db, user, target, todo, rows_by_key, body.expect, False,
+                                lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of)
+            bad = {x["id"] for x in r["failed"]}
+            ok_ids = [fid for fid, _k in todo if fid not in bad]
+            out["failed"] += r["failed"]
+            out["changed"] += r["changed"]
+            out["applied_ids"] += ok_ids
+            stopped = stopped or (len(bad) if r["partial"] else 0)
+            if r["transfer_no"] is not None:
+                out["transfer_nos"].append(r["transfer_no"])
+                out["notice"] = transfers.EXCEL_NOTICE
+                hosts |= {h for fid, k in todo if fid not in bad
+                          for h in batchedit.host_names(query.display_host(rows_by_key[k][0]))}
+                _audit_after_commit(db, swallow_all=True, username=uname, action="transfer_bulk",
+                                    target="transfer:%d" % r["transfer_no"], ip=ip,
+                                    detail="轉單第 %d 號（貼上申請表）：%d 筆 → %s" % (
+                                        r["transfer_no"], r["changed"],
+                                        transfers.who(target["department"], target["owner"])))
+        out["partial"] = bool(stopped)
+        if stopped:
+            out["message"] = "部分套用：已寫入 %d 筆，%d 筆沒有寫入；可重新預覽後再套一次" % (out["changed"], len(out["failed"]))
+
+    try:
+        write_all()
+    except Exception:
+        # 寫到一半出錯：已經寫進去的不能沒有紀錄
+        db.rollback()
+        try:
+            write_audit(entries, "（套用中途出錯，可能只寫入一部分、上列筆數可能不完整，請到批次修改紀錄與轉單紀錄核對）")
+        except Exception:  # noqa: BLE001 - 不蓋掉原本的錯誤
+            logging.getLogger(__name__).exception("貼上申請表：出錯後的操作紀錄也沒寫成")
+        raise
+    out["batch_no"] = state["no"]
+    out["hosts"] = len(hosts)
+    done = set(out["applied_ids"])
+    written = [e for e in entries if e["fid"] in done]
+    if done:
+        write_audit(written)   # 寫完資料馬上記，之後的整理失敗也不會漏
+        try:
+            db.expire_all()   # 轉出去之後可能已不在自己權限內：掛附件只帶仍有權限的筆（規則同 _attach_many）
+            now = _latest_rows(db)
+            ids = [e["fid"] for e in written if e["key"] in now and _rows_scope_ok(user, now[e["key"]], db)]
+            out["attach_hosts"] = len({h for e in written if e["fid"] in set(ids)
+                                       for h in batchedit.host_names(query.display_host(now[e["key"]][0]))})
+            out["attach_ids"], out["attach_denied"] = ids, len(written) - len(ids)
+        except Exception:  # noqa: BLE001 - 資料與紀錄都寫好了，不能因為找附件清單失敗而回報套用失敗
+            db.rollback()
+            logging.getLogger(__name__).exception("貼上申請表：套用後整理可掛附件清單失敗")
     return out
 
 
