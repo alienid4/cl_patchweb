@@ -124,12 +124,13 @@
       if (g.no_plugin_hosts.length) line(p, '這些主機沒有指定的弱點編號：' + g.no_plugin_hosts.join('、'), '#c0392b');
       if (g.unknown_plugins.length) line(p, '查不到的弱點編號：' + g.unknown_plugins.join('、'), '#c0392b');
       if (!g.plugins.length && g.hit) line(p, '這一組沒寫弱點編號：不會自動勾選，請自己勾要改的。', '#8a4b00');
+      if (g.count_note) line(p, g.count_note, '#8a4b00');
       if (g.blocked) line(p, '這一組暫停：' + g.blocked, '#c0392b', true);
       if (g.count_mismatch) {
         var cb = U.el('input', { type: 'checkbox' });
         cb.checked = g.acked;
         cb.addEventListener('change', function () {
-          var list = (choices.ack_count || []).filter(function (n) { return n !== g.row; });
+          var list = (choices.ack_count || []).filter(function (n) { return g.count_rows.indexOf(n) < 0; });
           if (cb.checked) list.push(g.row);
           choices.ack_count = list; check();
         });

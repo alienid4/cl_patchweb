@@ -255,11 +255,36 @@ def parse(text: str) -> dict:
         if m:
             owner, emp = m.group(1).strip(), m.group(2)
         rows.append({"row": n, "label": r.get("組別", "") or str(n), "ips": ips,
+                     "group": re.sub(r"\s+", "", _half(r.get("組別", ""))),
                      "plugins": [x for x in _SPLIT.split(_half(r.get("弱點編號", ""))) if x],
                      "declared": declared, "progress": progress, "ambiguous": ambiguous,
                      "progress_text": r.get("處理進度", ""), "date": date, "owner": owner, "emp": emp,
                      "department": names.collapse(r.get("部門", "")), "reason": (r.get("原因", "") or "").strip()})
     return {"rows": rows, "errors": errors, "unknown_columns": t["unknown_columns"], "todo": t["todo"]}
+
+
+def group_counts(rows: list) -> dict:
+    """列號 → 同組別合起來的台數（W25-F2：AI 常把同一組拆成多列）。沒寫組別的列各自一組。
+    各列寫的台數不一致時，以第一個有寫的為準。"""
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault(r["group"] or "#%d" % r["row"], []).append(r)
+    out: dict = {}
+    for same in groups.values():
+        numbers = [r["declared"] for r in same if r["declared"] is not None]
+        g = {"rows": [r["row"] for r in same], "declared": numbers[0] if numbers else None,
+             "count": len({ip for r in same for ip in r["ips"]}), "label": same[0]["label"], "note": ""}
+        if len(same) > 1:
+            g["note"] = "組別 %s 拆成第 %s 列，合起來展開 %d 台" % (
+                g["label"], "、".join(map(str, g["rows"])), g["count"])
+            if g["declared"] is not None:
+                g["note"] += "／申請書 %d 台" % g["declared"]
+            if len(set(numbers)) > 1:
+                g["note"] += "。各列寫的申請書台數不一致（%s），以第一個有寫的 %d 台為準" % (
+                    "、".join(map(str, numbers)), numbers[0])
+        for n in g["rows"]:
+            out[n] = g
+    return out
 
 
 def row_hash(r: dict, progress: Optional[str]) -> str:
@@ -302,6 +327,9 @@ def _resolve_owner(db: Session, r: dict, pick: Optional[str], full: bool) -> dic
     """負責人對名錄。回 {person, group, error, candidates}。"""
     out = {"person": None, "group": False, "error": "", "candidates": []}
     name = r["owner"]
+    if directory.is_empty(db):
+        out["error"] = directory.DIRECTORY_EMPTY
+        return out
     picked = directory.by_pick(db, pick) if pick else None
     g = None if r["emp"] else directory.group_by_name(db, name)
     if g is not None and (picked is None or picked.id == g.id):
@@ -405,6 +433,7 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
     conflict_seen = set()
     checked: dict = {}   # 同一個轉單目標（人、部門、原因）只查一次名錄與信箱
     seq = 0              # 預覽的固定項次
+    counts = group_counts(p["rows"])
 
     for r, m in zip(p["rows"], matched):
         n = r["row"]
@@ -413,10 +442,13 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
         if need_choice and progress_pick.get(str(n)) in PROGRESS_CHOICES:
             progress = progress_pick[str(n)]
         blocked = []
-        mismatch = r["declared"] is not None and r["declared"] != len(r["ips"])
-        if mismatch and n not in acked:
-            blocked.append("台數不符：申請書寫 %d 台，展開是 %d 台。核對後按「已核對，以展開台數為準」" % (
-                r["declared"], len(r["ips"])))
+        total = counts[n]
+        mismatch = total["declared"] is not None and total["declared"] != total["count"]
+        count_ok = mismatch and bool(acked.intersection(total["rows"]))   # 同組任一列核對過就算
+        if mismatch and not count_ok:
+            blocked.append("台數不符：申請書寫 %d 台，%s展開是 %d 台。核對後按「已核對，以展開台數為準」" % (
+                total["declared"], "同組第 %s 列合起來" % "、".join(map(str, total["rows"]))
+                if len(total["rows"]) > 1 else "", total["count"]))
         if need_choice and progress is None:
             blocked.append("「%s」看不出是展延、例外還是結案，請選一個" % r["progress_text"])
         if r["department"] and known_depts and r["department"] not in known_depts and any(
@@ -428,14 +460,15 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
             names.collapse(state(k)["department"]) != r["department"] for k in m["keys"])
         if renamed or moved:   # 換人，或轉單（同名要能挑、員編要生效）
             who = _resolve_owner(db, r, owner_pick.get(str(n)), full)
-            if who["error"] and not renamed and not who["candidates"] and not r["emp"]:
+            if who["error"] and not renamed and not who["candidates"] and (not r["emp"] or directory.is_empty(db)):
                 who["error"] = ""   # 人沒換、名錄也沒有這個名字：照轉單原本的檢查（W26）決定
             if who["error"]:
                 blocked.append("表格第 %d 列：%s" % (n, who["error"]))
         h = row_hash(r, progress)
         before_import = earlier.get(h)
         group = {"row": n, "label": r["label"], "ips": r["ips"], "ip_count": len(r["ips"]),
-                 "declared": r["declared"], "count_mismatch": mismatch, "acked": mismatch and n in acked,
+                 "declared": r["declared"], "count_mismatch": mismatch, "acked": count_ok,
+                 "count_rows": total["rows"], "count_note": total["note"],
                  "plugins": r["plugins"], "unknown_plugins": m["unknown_plugins"],
                  "missing_hosts": m["missing"], "no_plugin_hosts": m["no_plugin"],
                  "no_permission": m["denied"], "closed_skipped": m["closed"], "hit": len(m["keys"]),
@@ -480,9 +513,10 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                         if person is None and names.collapse(before["owner"]) != r["owner"]:
                             raise ValueError("名錄查無此人：%s" % r["owner"])
                         pick = "d:%d" % person.id if person is not None else None
-                        want = (r["owner"], r["department"], pick, r["reason"])
+                        same_owner = names.collapse(before["owner"]) == r["owner"]
+                        want = (r["owner"], r["department"], pick, r["reason"], same_owner)
                         if want not in checked:
-                            got = transfers.check_target(db, *want)
+                            got = transfers.check_target(db, *want[:4], currents=[before["owner"]])
                             checked[want] = (got, transfers.no_mail_notice(db, got))
                         target, no_mail = checked[want]
                     part, fields = fields, {}

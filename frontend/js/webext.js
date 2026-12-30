@@ -1627,8 +1627,8 @@
       box.appendChild(r);
       return { use: use, el: inputEl };
     }
-    var bOwnerP = dirPicker({ initial: '', placeholder: (_dirStatus || {}).active ? '打 2 個字以上搜尋 AD 名錄' : '改負責人為…（尚未匯入 AD 名單，可自由輸入）' });
-    if (!(_dirStatus || {}).active) bOwnerP.input.setAttribute('list', 'webext-owners');
+    var bOwnerP = dirPicker({ initial: '', placeholder: (_dirStatus || {}).active ? '打 2 個字以上搜尋 AD 名錄' : ((_dirStatus || {}).empty ? NEED_DIRECTORY : '改負責人為…（尚未匯入 AD 名單，請輸入名錄裡的姓名）') });
+    if (!(_dirStatus || {}).active && !(_dirStatus || {}).empty) bOwnerP.input.setAttribute('list', 'webext-owners');
     bOwnerP.wrap.style.margin = '0';
     var fOwner = rowField('負責人', bOwnerP.wrap, true);
     fOwner.el = bOwnerP.input;
@@ -1816,7 +1816,7 @@
     var owner = dirPicker({ initial: '', onPick: function (it) {
       if (it.department) { dept.el.value = it.department; reset(); }
     } });
-    if (!(_dirStatus || {}).active) owner.input.setAttribute('list', 'webext-owners');
+    if (!(_dirStatus || {}).active && !(_dirStatus || {}).empty) owner.input.setAttribute('list', 'webext-owners');
     var reason = U.el('textarea', { rows: '2', maxlength: '300' });
     reason.style.cssText = FS + ';font-family:inherit';
     var clearT = U.el('input', { type: 'checkbox' });
@@ -1996,6 +1996,7 @@
   // ---- 員工名錄挑選（V2.113）：負責人／部門窗口只能從 AD 名錄挑，打錯字＝沒信箱＝掉球 ----
   // _dirStatus.failed＝狀態讀不到（跟「還沒匯入」分開：讀不到時不退回自由輸入，給重試）
   var _dirStatus = null, _dirDepts = null;
+  var NEED_DIRECTORY = '要先匯入員工名錄才能換負責人';
   async function ensureDir(force) {
     if (_dirStatus && !_dirStatus.failed && !force) return _dirStatus;
     try { _dirStatus = await jget('/api/directory/status'); }
@@ -2012,7 +2013,7 @@
     var initial = (opts.initial || '').trim();
     var wrap = U.el('div', { style: 'position:relative;margin:4px 0 12px' });
     var input = U.el('input', { type: 'text', value: initial, autocomplete: 'off',
-      placeholder: opts.placeholder || (st.active ? '打 2 個字以上搜尋 AD 名錄（姓名／部門），↑↓ 選、Enter 確定' : (st.failed ? '名錄讀取失敗' : '自由輸入')) });
+      placeholder: opts.placeholder || (st.active ? '打 2 個字以上搜尋 AD 名錄（姓名／部門），↑↓ 選、Enter 確定' : (st.failed ? '名錄讀取失敗' : (st.empty ? NEED_DIRECTORY : '自由輸入'))) });
     input.style.cssText = 'display:block;width:100%;padding:8px;border:1px solid #e3e6ea;border-radius:6px;font-size:14px;font-family:inherit;box-sizing:border-box';
     var list = U.el('div', { style: 'display:none;position:absolute;z-index:60;left:0;right:0;top:100%;max-height:260px;overflow:auto;background:#fff;border:1px solid #cdd5dd;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.12);text-align:left' });
     var hint = U.el('div', { style: 'font-size:12px;margin-top:2px' });
@@ -2027,12 +2028,13 @@
         rb.addEventListener('click', async function (ev) {
           ev.preventDefault();
           await ensureDir(true); st = _dirStatus || st; strict = st.active || st.failed;
-          if (!st.active && !st.failed) input.setAttribute('list', 'webext-owners');
+          if (!st.active && !st.failed && !st.empty) input.setAttribute('list', 'webext-owners');
           setHint();
         });
         hint.appendChild(rb);
         return;
       }
+      if (st.empty && !opts.quietWarn) { hint.style.color = '#c0392b'; hint.textContent = '⚠ ' + NEED_DIRECTORY; return; }
       if (!st.active) { if (opts.quietWarn) { hint.textContent = ''; return; }  /* 自動寄信頁表格上方已統一提示一次 */ hint.style.color = '#b9770e'; hint.textContent = '⚠ ' + (st.warning || '尚未匯入 AD 名單，負責人無法驗證'); return; }
       var v = input.value.trim();
       if (st.stale_warning && !picked && !v) { hint.style.color = '#b9770e'; hint.textContent = '⚠ ' + st.stale_warning; return; }
@@ -2186,7 +2188,7 @@
     var title = (row.host || '') + ' / ' + (row.name || row.plugin_id || '');
     // 負責人：名錄啟用時只能從 AD 名錄挑（V2.113）；未匯入 AD 名單時維持舊的自由輸入＋提醒
     var ownerP = dirPicker({ initial: row.owner || '' });
-    if (!(_dirStatus || {}).active) ownerP.input.setAttribute('list', 'webext-owners');
+    if (!(_dirStatus || {}).active && !(_dirStatus || {}).empty) ownerP.input.setAttribute('list', 'webext-owners');
     var owner = ownerP.input;
     // 部門：只能從清單選
     var deptC = deptChooser(row.department || '');

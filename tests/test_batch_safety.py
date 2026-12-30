@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.exc import OperationalError
 
 from webvuln import batchedit, cases, config, query, security
+from conftest import seed_owners
 from webvuln.models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding
 
 _JS = Path(__file__).resolve().parents[1] / "frontend" / "js" / "iprange.js"
@@ -32,6 +33,11 @@ def _node(expr: str, data) -> object:
 
 def _parse(text):
     return _node("S.parse(d)", text)
+
+
+@pytest.fixture(autouse=True)
+def _owners_in_directory(engine):
+    seed_owners(engine, "王大明", "李小華", "原指定")
 
 
 # ── 搜尋：IP 區間 ──

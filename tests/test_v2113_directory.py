@@ -319,7 +319,8 @@ def test_free_text_when_directory_empty(client, session):
     st = client.get("/api/directory/status").json()
     assert (st["persons"], st["groups"], st["active"], st["warning"]) == (0, 0, False, "尚未匯入 AD 名單，負責人無法驗證")
     fid = _ids(session)["h0"]
-    assert client.post("/api/findings/%d/overlay" % fid, json={"set_owner": True, "owner": "隨便打"}).status_code == 200
+    r = client.post("/api/findings/%d/overlay" % fid, json={"set_owner": True, "owner": "隨便打"})
+    assert r.status_code == 400 and r.json()["detail"] == "要先匯入員工名錄才能換負責人"   # W25-F2
     assert client.post("/api/findings/%d/overlay" % fid, json={"set_department": True, "department": "新部門"}).status_code == 200
 
 

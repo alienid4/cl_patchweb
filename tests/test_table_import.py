@@ -590,3 +590,152 @@ def test_low_progress_options_come_from_system(data):
     js = (_APP / "frontend" / "js" / "tableimport.js").read_text(encoding="utf-8")
     assert "preview.progress_options" in js and "展延送審中（等核准）" not in js
     assert "'說明'" in js and "'更多'" in js and "wx-sortkey" in js
+
+
+# ── W25-F2：名錄空白時不能換負責人（貼表、轉單、批次、單筆同一套）──
+NEED_DIR = "要先匯入員工名錄才能換負責人"
+
+
+@pytest.fixture
+def nodir(client, engine):
+    """名錄完全空白（沒有任何人、沒有群組）。"""
+    _import(client, [_row("10.0.0.1"), _row("10.0.0.2")])
+    return client
+
+
+def test_f2_empty_directory_table_blocks_owner_change(nodir):
+    pv = _preview(nodir, "IP\t弱點編號\t負責人\n10.0.0.1\tp1\t李小華")
+    assert NEED_DIR in pv["groups"][0]["blocked"] and not pv["can_apply"]
+    pv = _preview(nodir, T("10.0.0.1\tp1\t\t李小華\t乙部\t組織調整", head=XFER_HEAD))
+    assert NEED_DIR in pv["groups"][0]["blocked"] and not pv["can_apply"]
+
+
+def test_f2_empty_directory_department_only_still_passes(nodir, engine):
+    with _fac(engine)() as s:
+        security.create_user(s, "w_b", "pw12345", role="dept_admin", display_name="乙窗口", department="乙部")
+    res = _run(nodir, T("10.0.0.1\tp1\t\t王大明\t乙部\t改部門", head=XFER_HEAD))
+    assert res["transfer_nos"] and _state(engine)[("10.0.0.1", "p1")][:2] == ("王大明", "乙部")
+
+
+def test_f2_empty_directory_transfer_endpoint_same_rule(nodir, engine):
+    with _fac(engine)() as s:
+        security.create_user(s, "w_b", "pw12345", role="dept_admin", display_name="乙窗口", department="乙部")
+    ids = [f["id"] for f in nodir.get("/api/findings").json()]
+    body = {"ids": ids, "owner": "隨便打", "department": "乙部", "reason": "移交"}
+    r = nodir.post("/api/transfers/preview", json=body)
+    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
+    r = nodir.post("/api/transfers", json=dict(body, expect={}))
+    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
+    same = dict(body, owner="王大明")
+    p = nodir.post("/api/transfers/preview", json=same)
+    assert p.status_code == 200, p.text
+    r = nodir.post("/api/transfers", json=dict(same, expect=p.json()["expect"]))
+    assert r.status_code == 200 and r.json()["changed"] == 2, r.text
+
+
+def test_f2_empty_directory_single_and_bulk_edit(nodir, engine):
+    fid = nodir.get("/api/findings").json()[0]["id"]
+    r = nodir.post("/api/findings/%d/overlay" % fid, json={"owner": "李小華", "set_owner": True})
+    assert r.status_code == 400 and NEED_DIR in r.json()["detail"]
+    pv = nodir.post("/api/findings/bulk-overlay/preview", json={"ids": [fid], "owner": "李小華", "set_owner": True}).json()
+    assert pv["will_change"] == 0 and NEED_DIR in pv["failed"][0]["error"]
+    r = nodir.post("/api/findings/bulk-overlay", json={"ids": [fid], "owner": "李小華", "set_owner": True})
+    assert r.status_code == 400 or r.json()["changed"] == 0, r.text
+    # 負責人不變照舊可以存
+    r = nodir.post("/api/findings/%d/overlay" % fid, json={"owner": "王大明", "set_owner": True})
+    assert r.status_code == 200, r.text
+
+
+def test_f2_manual_only_directory_table_and_transfer_agree(nodir, engine):
+    """只有手動新增的人（沒匯入過 AD）：兩邊都只認名錄裡的人。"""
+    with _fac(engine)() as s:
+        s.add(DirectoryEntry(kind="person", source="manual", employee_id="M001", chinese_name="李小華",
+                             display_name="李小華", department="甲部", email="m@example.test", enabled=True))
+        s.commit()
+    fid = nodir.get("/api/findings").json()[0]["id"]
+    body = {"ids": [fid], "owner": "查無此人", "department": "甲部", "reason": "移交"}
+    assert nodir.post("/api/transfers/preview", json=body).status_code == 400
+    assert "查無" in _preview(nodir, "IP\t弱點編號\t負責人\n10.0.0.1\tp1\t查無此人")["groups"][0]["blocked"]
+    assert nodir.post("/api/transfers/preview", json=dict(body, owner="李小華")).status_code == 200
+
+
+# ── W25-F2：同一組拆成多列，台數合起來比 ──
+GROUP_HEAD = "組別\tIP\t弱點編號\t申請書台數\t處理進度"
+
+
+def test_f2_split_group_count_on_first_row_only(data):
+    pv = _preview(data, T("1\t10.0.0.1-2\tp1\t4\t處理中", "1\t10.0.0.3-4\tp1\t\t處理中", head=GROUP_HEAD))
+    assert not any(g["count_mismatch"] or g["blocked"] for g in pv["groups"]) and pv["can_apply"], pv["groups"]
+
+
+def test_f2_split_group_real_mismatch_and_one_ack(data):
+    text = T("1\t10.0.0.1-2\tp1\t5\t處理中", "1\t10.0.0.3-4\tp1\t\t處理中", head=GROUP_HEAD)
+    pv = _preview(data, text)
+    assert all(g["count_mismatch"] and "寫 5 台" in g["blocked"] and "是 4 台" in g["blocked"] for g in pv["groups"])
+    assert not pv["can_apply"]
+    pv = _preview(data, text, ack_count=[2])
+    assert pv["can_apply"] and all(g["acked"] for g in pv["groups"])
+
+
+def test_f2_split_group_different_counts_uses_first_and_warns(data):
+    pv = _preview(data, T("1\t10.0.0.1-2\tp1\t\t處理中", "1\t10.0.0.3\tp1\t4\t處理中",
+                          "1\t10.0.0.4\tp1\t9\t處理中", head=GROUP_HEAD))
+    assert not any(g["count_mismatch"] for g in pv["groups"]) and pv["can_apply"]
+    assert all("不一致" in g["count_note"] and "4 台" in g["count_note"] for g in pv["groups"])
+
+
+def test_f2_rows_without_group_are_not_merged(data):
+    pv = _preview(data, "IP\t弱點編號\t申請書台數\t處理進度\n10.0.0.1\tp1\t2\t處理中\n10.0.0.2\tp1\t\t處理中")
+    assert pv["groups"][0]["count_mismatch"] and not pv["groups"][1]["count_mismatch"]
+
+
+def test_f2_ai_prompt_new_rules():
+    shipped = (_APP / "frontend" / "config" / "ai_table_prompt.txt").read_text(encoding="utf-8")
+    for s in ("同一組拆成多列時，申請書台數只寫在第一列，其他列留空", "沒寫年份一律留空", "「那台」「這台」不算台數"):
+        assert s in shipped
+    assert "「6 月底」這類填該月最後一天；沒寫年份、或只有" not in shipped
+
+
+# ── W25-F2：疊層開窗要清掉登入窗留下的寬度 ──
+_MODAL_JS = r"""
+const fs = require('fs');
+function node() {
+  const cls = new Set(), n = { style: {}, children: [], textContent: '', innerHTML: '',
+    classList: { add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c),
+                 toggle: (c, v) => v ? cls.add(c) : cls.delete(c) },
+    get firstChild() { return this.children[0] || null; },
+    appendChild(c) { if (c.frag) { while (c.children.length) this.children.push(c.children.shift()); }
+      else { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); this.children.push(c); } return c; },
+    addEventListener() {}, setAttribute() {}, querySelector() { return null; } };
+  Object.defineProperty(n, 'innerHTML', { get: () => '', set: () => { n.children.length = 0; } });
+  return n;
+}
+function moving(el) { const a = el.appendChild.bind(el); return a; }
+const modal = node(), overlay = node(), els = { 'modal-overlay': overlay, 'modal-title': node(), 'modal-body': node(), 'modal-footer': node() };
+overlay.querySelector = () => modal;
+global.document = { body: node(), getElementById: id => els[id] || null, addEventListener() {}, createElement: node,
+  createDocumentFragment: () => { const f = node(); f.frag = true;
+    f.appendChild = c => { for (const k of ['modal-body', 'modal-footer']) { const a = els[k].children, i = a.indexOf(c); if (i >= 0) a.splice(i, 1); } f.children.push(c); return c; };
+    return f; } };
+global.window = global;
+eval(fs.readFileSync(process.argv[1], 'utf8'));
+const UI = global.UI, out = [];
+UI.openModal('登入', node(), { narrow: true }); out.push(modal.style.maxWidth); UI.closeModal();
+UI.openModal('貼上申請表', node(), { stack: true, wide: true }); out.push(modal.style.maxWidth); UI.closeModal();
+UI.openModal('窄', node(), { narrow: true });
+UI.openModal('上層', node(), { stack: true, wide: true }); out.push(modal.style.maxWidth); UI.closeModal(); out.push(modal.style.maxWidth);
+console.log(JSON.stringify(out));
+"""
+
+
+def test_f2_stacked_modal_does_not_keep_login_width():
+    import json
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("沒有 node")
+    r = subprocess.run([node, "-e", _MODAL_JS, str(_APP / "frontend" / "js" / "ui-common.js")],
+                       capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == ["420px", "", "", "420px"]

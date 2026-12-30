@@ -36,26 +36,29 @@
     var bodyEl = document.getElementById('modal-body');
     var footEl = document.getElementById('modal-footer');
 
-    if (opts.stack && overlay.classList.contains('show')) {
+    // 真的疊在另一個視窗上才算疊層；只寫了 stack:true 但底下沒有視窗＝新開
+    var stacked = !!opts.stack && overlay.classList.contains('show');
+    var modalEl = overlay.querySelector('.modal');
+    if (stacked) {
       // 用 DocumentFragment 保存節點本身(而非 innerHTML)，才能保留輸入值與事件
       var savedBody = document.createDocumentFragment();
       while (bodyEl.firstChild) savedBody.appendChild(bodyEl.firstChild);
       var savedFoot = document.createDocumentFragment();
       while (footEl.firstChild) savedFoot.appendChild(footEl.firstChild);
       // 連同上一層的 sticky 一起存，收掉這層時要還原回去
-      modalStack.push({ title: titleEl.textContent, body: savedBody, foot: savedFoot, sticky: stickyNow, noBackdrop: noBackdropNow });
+      modalStack.push({ title: titleEl.textContent, body: savedBody, foot: savedFoot, sticky: stickyNow, noBackdrop: noBackdropNow,
+        maxWidth: modalEl ? modalEl.style.maxWidth : '' });
     }
 
     stickyNow = !!opts.sticky;
     noBackdropNow = !!opts.noBackdropClose;
 
     // 寬版(近滿版)：下鑽等寬表格用，免得一直左右拉。opts.wide=true 時加 .modal-wide。
-    var modalEl = overlay.querySelector('.modal');
     if (modalEl) modalEl.classList.toggle('modal-wide', !!opts.wide);
     // 新開(非疊層)的視窗：清掉上一個下鑽留下的滿版樣式，否則之後的登入／設定視窗都變滿版（2026-10-06）
     // opts.narrow：小視窗(登入這類只有兩三欄的)，寬度收窄
-    if (modalEl && !opts.stack) {
-      modalEl.classList.remove('wx-drillmax');
+    if (modalEl) {
+      if (!stacked) modalEl.classList.remove('wx-drillmax');
       modalEl.style.maxWidth = opts.narrow ? '420px' : '';
     }
 
@@ -83,6 +86,8 @@
       footEl.innerHTML = ''; footEl.appendChild(prev.foot);
       stickyNow = prev.sticky;      // 回到上一層，sticky 也跟著還原
       noBackdropNow = prev.noBackdrop;
+      var modalEl = document.getElementById('modal-overlay').querySelector('.modal');
+      if (modalEl) modalEl.style.maxWidth = prev.maxWidth || '';
       return;
     }
     overlay.classList.remove('show');
