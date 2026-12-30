@@ -8,6 +8,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -249,3 +251,69 @@ def test_unit_env_parsing(mp, tmp_path):
 def test_patch_sh_keeps_safeguards(mp, needle):
     # 這些防線是在測試主機的真 systemd 上演練過的，改寫腳本時不可以不知不覺掉了
     assert needle in mp.PATCH_SH
+
+
+# ----- rollback.sh 停不下來時的處理：抽出開頭到「還原程式」之前，用假指令實際跑 bash -----
+def _bash() -> str | None:
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")      # Windows 上 which("bash") 可能拿到 WSL 的，改找 Git 附的
+    for root in (Path(git).resolve().parents if git else []):
+        if (root / "bin" / "bash.exe").is_file():
+            return str(root / "bin" / "bash.exe")
+    return None
+
+
+def _run_stuck_rollback(mp, tmp_path, *args: str):
+    sh = mp.PATCH_SH
+    start = sh.index("\n", sh.index("""cat >> "$BACKUP/rollback.sh" <<'RBEOF'""")) + 1
+    head = sh[start:sh.index('echo "  2) 還原程式"', start)]
+    stubs = """
+APP=app BACKUP=bk DB=data/vuln.db DBDIR=data UNIT=svc.service HISTORY=history.log
+OLD_VER=1.00 WAS_RUNNING=1 STOP_WAIT=1 WEEKLY_SERVICES= WEEKLY_TIMERS=svc-weekly.timer WEEKLY_ON=svc-weekly.timer
+id() { echo 0; }
+systemctl() { echo "systemctl $*" >> calls; }
+timeout() { shift; "$@"; }
+unit_state() { echo failed; }
+stop_unit() { return 1; }
+weekly_running() { return 1; }
+weekly_stop() { return 0; }
+weekly_restore() { echo weekly_restore >> calls; }
+pids_of_app() { :; }
+db_holders() { :; }
+"""
+    _write(tmp_path, "app/frontend/config/version.js", b"window.APP_VERSION = 'V1.01';\n")
+    _write(tmp_path, "bk/app.tar", b"x")
+    _write(tmp_path, "bk/db/vuln.db", b"before")
+    _write(tmp_path, "data/vuln.db", b"after-upgrade")
+    _write(tmp_path, "bk/db.sha256", f"{hashlib.sha256(b'before').hexdigest()}  vuln.db\n".encode())
+    _write(tmp_path, "rb.sh", (stubs + head).encode("utf-8"))
+    bash = _bash()
+    if not bash:
+        pytest.skip("這台沒有 bash")
+    r = subprocess.run([bash, "rb.sh", *args], cwd=tmp_path, capture_output=True, encoding="utf-8",
+                       errors="replace", timeout=60)
+    calls = (tmp_path / "calls").read_text(encoding="utf-8") if (tmp_path / "calls").exists() else ""
+    return r, calls
+
+
+def test_auto_rollback_leaves_stuck_service_stopped(mp, tmp_path):
+    # 自動退回時停不下來：不可以把剛剛驗證失敗的新版和週報排程開回來
+    r, calls = _run_stuck_rollback(mp, tmp_path, "auto")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "start" not in calls and "weekly_restore" not in calls, calls
+    assert "還沒有改任何東西" not in r.stdout
+    assert "V1.01" in r.stdout and hashlib.sha256(b"after-upgrade").hexdigest() in r.stdout
+    assert "sudo bash bk/rollback.sh" in r.stdout
+
+
+def test_manual_rollback_reopens_stuck_service(mp, tmp_path):
+    r, calls = _run_stuck_rollback(mp, tmp_path)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "systemctl start svc.service" in calls and "weekly_restore" in calls, calls
+    assert "還沒有改任何東西" in r.stdout
+
+
+def test_stop_wait_longer_than_systemd_default(mp):
+    # systemd 預設 90 秒才強制收掉卡住的服務；等得比它短會把本來停得掉的判成失敗
+    assert int(re.search(r"^STOP_WAIT=(\d+)", mp.PATCH_SH, re.M).group(1)) > 90
