@@ -60,7 +60,8 @@ _ENSURE_COLUMNS = {
     "case_overlay": [("owner_override", "VARCHAR(100)"), ("track_note", "TEXT"),
                      ("target_date", "DATE"), ("department_override", "VARCHAR(200)"),
                      ("confirm_by", "VARCHAR(100)"), ("confirm_date", "DATE"), ("confirm_basis", "VARCHAR(500)"),
-                     ("owner_excel", "VARCHAR(100)"), ("department_excel", "VARCHAR(200)")],   # V2.113 清除覆蓋時還原
+                     ("owner_excel", "VARCHAR(100)"), ("department_excel", "VARCHAR(200)"),   # V2.113 清除覆蓋時還原
+                     ("rescan_sent_at", "DATETIME")],   # W15 已送複掃
     # email 後加（AD 登入時由 mail 屬性寫入，供伺服器端一鍵發送）：舊 DB 缺欄時補上
     # weekly_report：#8 每週排程本人開關（SQLite 無 bool，用 INTEGER 0/1）
     "app_user": [("email", "VARCHAR(200)"), ("weekly_report", "INTEGER DEFAULT 0"),
@@ -121,6 +122,7 @@ def init_db(target_engine: Engine | None = None) -> None:
     _migrate_rowkey(eng)
     _backfill_excel_src(eng)
     _backfill_changes(eng)
+    _backfill_apply_events(eng)
     _cleanup_legacy_departments(eng)
 
 
@@ -174,6 +176,21 @@ def _backfill_changes(eng: Engine) -> None:
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[changes] !! 補算失敗：{e!r}")
+    finally:
+        s.close()
+
+
+def _backfill_apply_events(eng: Engine) -> None:
+    """申請事件補建（W16，冪等）：把操作紀錄裡還沒有事件的進度變化補上。失敗不影響開機，下次開機再補。"""
+    from . import applyevents
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        n = applyevents.backfill(s)
+        if n:
+            print(f"[apply_event] 補建 {n} 筆申請事件")
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[apply_event] !! 補建失敗：{safe_error(e)}")
     finally:
         s.close()
 

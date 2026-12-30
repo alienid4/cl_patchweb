@@ -163,6 +163,8 @@ class Case(Base):
     target_date: Mapped[dt.date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(30), default="未申請", index=True)
     note: Mapped[str | None] = mapped_column(Text)
+    # 結案申請中(等複掃)時勾「已送複掃」的時間（W15）；是否有效一律看 logic.rescan_sent
+    rescan_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
     # reconcile 用
     last_seen_batch_id: Mapped[int | None] = mapped_column(Integer, index=True)
     is_orphan: Mapped[bool] = mapped_column(Boolean, default=False, index=True)  # 不在最新快照
@@ -177,6 +179,28 @@ class Case(Base):
     confirm_by: Mapped[str | None] = mapped_column(String(100))      # 確認人（資安窗口）
     confirm_date: Mapped[dt.date | None] = mapped_column(Date)       # 確認日期（≤ 今天）
     confirm_basis: Mapped[str | None] = mapped_column(String(500))   # 依據：email 主旨／iForm 編號…
+
+
+class ApplyEvent(Base):
+    """申請事件（W16，見 applyevents.py）：處理進度每變一次一列，只新增不刪，不跟案件／批次連動。"""
+    __tablename__ = "apply_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    audit_id: Mapped[int | None] = mapped_column(Integer, unique=True, index=True)   # 來源操作紀錄；還原寫的＝空
+    vuln_key: Mapped[str] = mapped_column(String(500), index=True)
+    at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now)
+    since: Mapped[dt.datetime | None] = mapped_column(DateTime)   # 還原帶來的原始標記時間（起算日用）
+    action: Mapped[str] = mapped_column(String(50))
+    progress: Mapped[str] = mapped_column(String(200), default="")
+    batch_no: Mapped[int | None] = mapped_column(Integer)         # 批次修改第幾號
+    undo_of: Mapped[int | None] = mapped_column(Integer)          # 這列是復原第幾號批次
+    username: Mapped[str | None] = mapped_column(String(100))
+    # 事件當下的歸屬：案件被清掉後靠這幾欄顯示與判斷權限範圍
+    sheet_key: Mapped[str | None] = mapped_column(String(100))
+    plugin_id: Mapped[str | None] = mapped_column(String(50))
+    host: Mapped[str | None] = mapped_column(String(200))
+    department: Mapped[str | None] = mapped_column(String(200))
+    owner: Mapped[str | None] = mapped_column(String(100))
 
 
 class AppSetting(Base):

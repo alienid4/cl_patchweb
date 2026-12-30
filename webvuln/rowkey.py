@@ -150,7 +150,7 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
               "backup": backup, "at": datetime.now().isoformat(timespec="seconds")}
     COPY_FIELDS = ("sheet_key", "plugin_id", "host", "department", "owner", "owner_override",
                    "department_override", "track_note", "target_date", "status", "note",
-                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at")
+                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at", "rescan_sent_at")
 
     # 2) 承辦記錄
     for c in session.execute(select(Case)).scalars().all():
@@ -186,6 +186,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
         a.vuln_key = targets[0]
         report["attachments_moved"] += 1
 
+    from . import applyevents
+    report["events_moved"] = applyevents.rename(session, fan)   # 申請事件同一交易改掛（W16）
     session.add(AppSetting(key=MIGRATION_FLAG, value=json.dumps(report, ensure_ascii=False)))
     session.commit()
     report["copied_manual"] = sum(1 for x in report["copied"] if x["manual"])

@@ -615,7 +615,7 @@
   function cellVal(r, key) {
     var v = r ? r[key] : null;
     // 處理進度存的值是「等複掃」，畫面／匯出顯示「結案申請中」（使用者 2026-10-06 改名，存值不動、舊資料免轉換）
-    if (key === 'progress' && v === '等複掃') return '結案申請中';
+    if (key === 'progress' && v === '等複掃') return r.rescan_sent ? '結案申請中（已送複掃）' : '結案申請中';
     // 送審中（2026-10-19）：一律標「等核准」，絕不顯示成已核准；超過送審逾時門檻加「⚠ 已 N 天」
     if (key === 'progress' && SUBMIT_SET.indexOf(v) >= 0) {
       return v + '（等核准）' + ((r.progress_state === '送審逾時' && r.submit_days != null) ? '⚠ 已 ' + r.submit_days + ' 天' : '');
@@ -679,7 +679,7 @@
   //      要申請＝要申請展延／例外；送審中（等核准）＝展延送審中／例外送審中（2026-10-19）；
   //      結案申請中＝等複掃（使用者 2026-10-06 改名；存的值仍是「等複掃」）
   function dispoStats(rs) {
-    var st = { total: rs.length, overdue: 0, notdue: 0, orig: 0, ext: 0, exc: 0, todo: 0, wip: 0, sub: 0, subext: 0, subexc: 0, pend: 0, rescan: 0, notewarn: 0, pendstale: 0, secok: 0, confstale: 0 };
+    var st = { total: rs.length, overdue: 0, notdue: 0, orig: 0, ext: 0, exc: 0, todo: 0, wip: 0, sub: 0, subext: 0, subexc: 0, pend: 0, rescan: 0, rescansent: 0, notewarn: 0, pendstale: 0, secok: 0, confstale: 0 };
     rs.forEach(function (r) {
       if (noteNoProgress(r)) st.notewarn++;   // 提醒用旗標，不屬於三組互斥
       if (STAT_DEFS.pendstale.test(r)) st.pendstale++;   // 送審逾時（提醒用旗標，2026-10-19）
@@ -693,7 +693,7 @@
       else st.orig++;
       // 承辦進度（互斥，相加＝總）
       if (r.progress === '處理中') st.wip++;
-      else if (r.progress === '等複掃') st.rescan++;
+      else if (r.progress === '等複掃') { st.rescan++; if (r.rescan_sent) st.rescansent++; }
       else if (r.progress === '要申請展延' || r.progress === '要申請例外') {
         st.sub++;
         if (r.progress === '要申請展延') st.subext++; else st.subexc++;
@@ -717,6 +717,7 @@
     wip: { label: '修補中', grp: 'prog', test: function (r) { return r.progress === '處理中'; } },
     sub: { label: '要申請展延／例外', grp: 'prog', test: function (r) { return r.progress === '要申請展延' || r.progress === '要申請例外'; } },
     rescan: { label: '結案申請中', grp: 'prog', test: function (r) { return r.progress === '等複掃'; } },
+    rescansent: { label: '已送複掃', grp: 'prog', test: function (r) { return r.progress === '等複掃' && !!r.rescan_sent; } },   // 「已送 N」下鑽
     // 2026-10-19：原標「展延送審／例外送審」改回「要申請展延／例外」，避免跟真正的「送審中（等核准）」搞混
     subext: { label: '要申請展延', grp: 'prog', test: function (r) { return r.progress === '要申請展延'; } },
     subexc: { label: '要申請例外', grp: 'prog', test: function (r) { return r.progress === '要申請例外'; } },
@@ -1471,6 +1472,11 @@
             style: 'display:inline-flex;gap:4px;align-items:baseline;padding:3px 10px;border:1px solid ' + (active ? g.color : '#dfe8e3') + ';border-radius:999px;cursor:pointer;background:' + (active ? g.color : '#f7faf8') }, [
             U.el('span', { text: STAT_DEFS[key].label, style: 'font-size:13.5px;color:' + (active ? '#fff' : '#6b7a73') }),
             U.el('b', { text: String(st[key]), style: 'font-size:15px;color:' + (active ? '#fff' : (key === 'overdue' ? '#c0392b' : (key === 'notewarn' || key === 'pendstale' || key === 'confstale') ? '#b9770e' : '#2a3430')) })]);
+          if (key === 'rescan' && st.rescansent) {
+            var sent = U.el('span', { text: '（已送 ' + st.rescansent + '）', title: '點我只看已送複掃（再點取消）', style: 'font-size:12.5px;text-decoration:underline;color:' + (active || statKey === 'rescansent' ? (active ? '#fff' : g.color) : '#6b7a73') });
+            sent.addEventListener('click', function (e) { e.stopPropagation(); statKey = (statKey === 'rescansent') ? null : 'rescansent'; draw(); });
+            chip.appendChild(sent);
+          }
           chip.addEventListener('click', function () { statKey = (statKey === key) ? null : key; draw(); });
           statsEl.appendChild(chip);
         });
@@ -2198,6 +2204,8 @@
     ]);
     progress.value = row.progress || '';
     var conf = confirmFields(row);   // 選「資安已確認結案」才出現（2026-10-28）
+    var sentCb = U.el('input', { type: 'checkbox' }); sentCb.checked = !!row.rescan_sent;   // 已送複掃（W15）
+    var sentBox = U.el('label', { style: 'display:block;margin:-6px 0 12px;font-size:14px;text-align:left' }, [sentCb, U.el('span', { text: ' 已送複掃（已經送資安複掃才勾）' })]);
     var note = U.el('textarea', { rows: '4' });
     note.value = row.track_note || '';
     [dept, target, progress, note].forEach(function (i) { i.style.cssText = 'display:block;width:100%;margin:4px 0 12px;padding:8px;border:1px solid #e3e6ea;border-radius:6px;font-size:14px;font-family:inherit'; });
@@ -2215,7 +2223,7 @@
       info,
       lb('負責人', '留空＝回到 Excel 的負責人'), ownerP.wrap,
       lb('部門', '留空＝回到 Excel 的部門'), dept,
-      lb('處理進度', '系統內自己標，不改 Excel'), progress, conf.box,
+      lb('處理進度', '系統內自己標，不改 Excel'), progress, sentBox, conf.box,
       lb('預計完成日', '承辦回報哪天做完'), target,
       lb('追蹤備註', '只存系統，不改 Excel 原備註'), note,
       _datalist('webext-owners', _ownerList),
@@ -2231,6 +2239,8 @@
     progress.addEventListener('change', updAttHint); updAttHint();
     function updConf() { conf.show(progress.value === CONF_PROG); }
     progress.addEventListener('change', updConf); updConf();
+    function updSent() { sentBox.style.display = progress.value === '等複掃' ? 'block' : 'none'; }
+    progress.addEventListener('change', updSent); updSent();
     // 防呆：這筆已在首次展延中又選「要申請展延」→ 展延只能一次，下一步應申請例外（使用者 2026-10-06）
     // 送審中比照要申請（2026-10-19）：展延送審中≈要申請展延、例外送審中≈要申請例外
     var stageHint = U.el('div', { style: 'display:none;margin:-6px 0 12px;padding:8px 10px;border:1px solid #f0c27b;background:#fff8ec;border-radius:6px;font-size:13.5px;text-align:left' });
@@ -2274,7 +2284,7 @@
       var bR = U.el('button', { class: 'btn ' + (looksDone ? 'btn-primary' : 'btn-secondary') + ' btn-sm', text: '設為「結案申請中」並存檔' + (looksDone ? '（建議）' : '') });
       var bW = U.el('button', { class: 'btn btn-secondary btn-sm', text: '設為「處理中」並存檔' });
       var bK = U.el('button', { class: 'btn btn-secondary btn-sm', text: '不用，照原樣存檔' });
-      bR.addEventListener('click', function () { progress.value = '等複掃'; updAttHint(); doSave(); });
+      bR.addEventListener('click', function () { progress.value = '等複掃'; updAttHint(); updSent(); doSave(); });
       bW.addEventListener('click', function () { progress.value = '處理中'; updAttHint(); doSave(); });
       bK.addEventListener('click', function () { doSave(); });
       warnBox.appendChild(U.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap' }, [bR, bW, bK]));
@@ -2304,7 +2314,8 @@
       var r = await fetch('/api/findings/' + row.id + '/overlay', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.assign({ set_owner: true, owner: ownerP.value(), owner_pick: ownerP.pick(), set_department: true, department: deptC.value(), set_target: true, target_date: target.value, set_progress: true, progress: progress.value, set_note: true, note: note.value },
-          progress.value === CONF_PROG ? conf.values() : {}))
+          progress.value === CONF_PROG ? conf.values() : {},
+          progress.value === '等複掃' ? { rescan_sent: sentCb.checked } : {}))
       });
       if (!r.ok) { var e = await r.json().catch(function () { return {}; }); UI.toast('存失敗：' + (e.detail || r.status), 'error'); return; }
       UI.closeModal(); UI.toast('已更新', 'success'); if (done) done();
@@ -2800,7 +2811,7 @@
     host.appendChild(leadToggle(function () { draw(); }));   // 含申請提前量開關(與到期倒數共用狀態)
     var box = U.el('div'); host.appendChild(box);
     var cols = [['owner', '負責人'], ['department', '部門'], ['total', '未結'], ['original', '原始'],
-      ['extension', '首次展延'], ['exception', '例外管理'], ['rescan', '結案申請中'], ['overdue', '逾期']];
+      ['extension', '首次展延'], ['exception', '例外管理'], ['rescan', '結案申請中'], ['rescan_sent', '其中已送複掃'], ['overdue', '逾期']];
     async function draw() {
       box.innerHTML = '';
       var lead = _dueLeadOn ? DUE_LEAD_DAYS : 0;
@@ -2822,6 +2833,7 @@
       var DRILL = {
         total: {}, original: { stage: '原始修補期限' }, extension: { stage: '首次展延中' },
         exception: { stage: '例外管理中' }, rescan: { progress: '等複掃' }, overdue: { band: '已逾期' },
+        rescan_sent: { progress: '等複掃', _stat: 'rescansent' },
       };
       var table = U.el('table', { class: 'tracking-table' });
       table.appendChild(U.el('thead', {}, [U.el('tr', {}, cols.map(function (c) { return U.el('th', { text: c[1] }); }))]));
@@ -5094,6 +5106,11 @@
           function () { return { should_apply: 'true', horizon: '0', _stat: k, due_min: '0', due_max: '14' }; })
       };
     });
+    var sentNote = U.el('div', { class: 'wx-node-note', style: 'cursor:pointer;text-decoration:underline', title: '點我只看已送複掃' }); if (NODES.rescan) NODES.rescan.appendChild(sentNote);   // 已送 N（W15）
+    sentNote.addEventListener('click', function (e) {   // 只列已送的幾筆（別觸發整格下鑽）
+      e.stopPropagation();
+      if (sentNote._v) openFindings('應申請未申請・結案申請中・已送複掃', { should_apply: 'true', horizon: String(H), _stat: 'rescansent' });
+    });
     var saSoon = dueNote(NODES.sa, function () { return '應申請未申請・14 天內到期（再不送就逾期）'; },
       function () { return { should_apply: 'true', horizon: '0', due_min: '0', due_max: '14' }; });
     // 已核准的例外／展延 14 天內到期＝要送續申請（不然就失效掉進應申請未申請）
@@ -5164,6 +5181,7 @@
         if (apv || sa || sub || nd) c.need++; else c.not++;
       });
       var st = dispoStats(saRows);
+      sentNote._v = st.rescansent; sentNote.textContent = st.rescansent ? '已送 ' + st.rescansent : '';   // 結案申請中的葉子（W15）
       var day = new Date(today.getTime() + H * 86400000);
       var ds = day.getFullYear() + '-' + ('0' + (day.getMonth() + 1)).slice(-2) + '-' + ('0' + day.getDate()).slice(-2);
       dateLb.textContent = H ? '（' + ds + '）' : '（今天）';
@@ -5546,7 +5564,7 @@
       + '<div class="block"><b>處理進度分佈（管理人標註）</b><br>'
       + kv('要申請展延', (s.progress || {}).apply_ext || 0) + kv('要申請例外', (s.progress || {}).apply_exc || 0)
       + kv('展延送審中（等核准）', (s.progress || {}).submit_ext || 0) + kv('例外送審中（等核准）', (s.progress || {}).submit_exc || 0)
-      + kv('處理中', (s.progress || {}).wip || 0) + kv('結案申請中', (s.progress || {}).rescan || 0)
+      + kv('處理中', (s.progress || {}).wip || 0) + kv('結案申請中', (s.progress || {}).rescan || 0) + kv('其中已送複掃', (s.progress || {}).rescan_sent || 0)
       + kv('待追查', (s.progress || {}).flagged || 0) + '</div>'
       + tbl('應申請未申請清單', s.need_apply_list)
       + tbl('要申請展延／例外（來源尚未反映）', s.apply_intent_list || [])

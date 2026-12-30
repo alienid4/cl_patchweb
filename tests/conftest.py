@@ -3,10 +3,10 @@ import tempfile
 
 import pytest
 
-# 在 git worktree 裡 commit 時，pre-commit 會帶著 GIT_DIR／GIT_INDEX_FILE 跑 pytest；有些測試在暫存資料夾下 git 指令，
-# 不清掉就會寫到真正 repo（2026-12-30 實際發生：共用設定變成 core.bare=true、暫存區被蓋掉）。
-for _k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX"):
-    os.environ.pop(_k, None)
+# 在 git 掛勾裡跑測試（pre-commit，尤其 worktree commit）會帶 GIT_DIR／GIT_INDEX_FILE，有些測試在暫存資料夾下 git 指令，
+# 不清掉就會打到真的 repo（2026-12-30 實際發生：共用設定變成 core.bare=true、暫存區被蓋掉）。GIT_ 開頭一律清掉。
+for _k in [k for k in os.environ if k.startswith("GIT_")]:
+    del os.environ[_k]
 
 # 測試一律用暫存資料夾：預設 DB、附件、刪批次前的備份都不落在 APP/data（要在 import webvuln 之前設）
 _TMP_DATA = tempfile.mkdtemp(prefix="webvuln_test_")

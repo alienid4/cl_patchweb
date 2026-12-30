@@ -11,7 +11,7 @@ from typing import Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import logic, query
+from . import applyevents, logic, query  # noqa: F401  applyevents：掛上操作紀錄→事件
 from .models import Case, Finding, ImportBatch
 
 
@@ -258,6 +258,13 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
     f0 = session.get(Finding, finding_id)
     if f0 is None:
         raise ValueError("弱點不存在")
+    if fields.get("rescan_sent"):   # 已送複掃只能勾在結案申請中（W15）
+        if "progress" in fields:
+            after_prog = (fields["progress"] or "").strip()
+        else:
+            after_prog = session.execute(select(Case.status).where(Case.vuln_key == key_str(f0))).scalars().first()
+        if after_prog != logic.PROGRESS_RESCAN:
+            raise ValueError("處理進度是「結案申請中」才能勾「已送複掃」")
     # 先驗證、再動任何欄位（2026-10-19）：驗不過就整筆不改，批次迴圈接著 commit 也不會把別的欄位偷偷寫進去
     new_prog = None
     evidence = None   # 資安已確認結案的證據 (by, date, basis)；None＝不動
@@ -334,6 +341,12 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
                 out["confirm_by"] = c.confirm_by
                 out["confirm_date"] = c.confirm_date.isoformat()
                 out["confirm_basis"] = c.confirm_basis
+    if "rescan_sent" in fields:   # 放在進度之後：勾的時間要不早於標記時間
+        was = logic.rescan_sent(c.status, c.rescan_sent_at, c.status_changed_at)
+        want = bool(fields["rescan_sent"])
+        if want != was:
+            c.rescan_sent_at = dt.datetime.now() if want else None
+            out["rescan_sent"] = want   # 只有真的變了才回傳／記操作紀錄
     if commit:
         session.commit()
     else:
@@ -410,13 +423,16 @@ def list_cases(session: Session, status: Optional[str] = None, department: Optio
 
 def purge_orphans(session: Session) -> int:
     """刪除所有『已消失』(is_orphan) 案件：來源快照已無此弱點的舊案件紀錄。
-    回傳刪除筆數。不影響現有弱點(finding)與仍在來源的案件。"""
+    回傳刪除筆數。不影響現有弱點(finding)與仍在來源的案件。申請事件保留，同一交易寫入歸屬（W16）。"""
+    from . import batchedit
+    session.rollback()   # 先結束讀取交易，拿到寫入鎖才讀
+    batchedit.lock_for_write(session)
     orphans = session.execute(select(Case).where(Case.is_orphan.is_(True))).scalars().all()
     n = len(orphans)
     for c in orphans:
+        applyevents.stamp(session, c)
         session.delete(c)
-    if n:
-        session.commit()
+    session.commit()
     return n
 
 
