@@ -98,10 +98,11 @@ def test_mail_log_populated_after_send(client, engine, monkeypatch):
     class FakeSMTP:
         def __init__(s, h, p, timeout=0): pass
         def starttls(s): pass
+        def noop(s): return (250, b"OK")
         def sendmail(s, f, t, m): pass
         def quit(s): pass
     monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)
-    client.post("/api/send-reminders", json={})
+    client.post("/api/send-reminders", json={"request_id": "r1", "expected_last_run_id": None})
     log = client.get("/api/mail-log").json()
     assert len(log) >= 1
     assert log[0]["owner"] == "張三"
@@ -128,6 +129,7 @@ def test_send_weekly_targets_optin_admins(session, monkeypatch):
     class FakeSMTP:
         def __init__(s, h, p, timeout=0): pass
         def starttls(s): pass
+        def noop(s): return (250, b"OK")
         def sendmail(s, f, t, m): sent.append(tuple(t))
         def quit(s): pass
     monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)
@@ -151,6 +153,7 @@ def test_copy_to_bcc_on_send(session, monkeypatch):
     class FakeSMTP:
         def __init__(s, h, p, timeout=0): pass
         def starttls(s): pass
+        def noop(s): return (250, b"OK")
         def sendmail(s, f, t, m): env.append(tuple(t))
         def quit(s): pass
     monkeypatch.setattr(mailer.smtplib, "SMTP", FakeSMTP)

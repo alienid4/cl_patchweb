@@ -15,7 +15,7 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from . import appsettings, config
+from . import actors, appsettings, config
 from .models import FeedbackComment, FeedbackEvent, FeedbackImage, FeedbackItem, FeedbackVote, User
 
 KINDS = {"bug": "Bug 回報", "wish": "許願"}
@@ -123,7 +123,8 @@ def voters(db: Session, item_id: int, user: str, admin: bool) -> list[dict]:
                       .outerjoin(User, User.username == FeedbackVote.username)
                       .where(FeedbackVote.item_id == it.id)
                       .order_by(FeedbackVote.created_at, FeedbackVote.username)).all()
-    return [{"no": f"V{n}", "name": "（機密：不列名單）" if it.confidential else (name or uname)}
+    who = actors.namer(db, admin)
+    return [{"no": f"V{n}", "name": "（機密：不列名單）" if it.confidential else who.stored(uname, name)}
             for n, (uname, name) in enumerate(rows, 1)]
 
 
@@ -139,13 +140,15 @@ def _counts(db, model, ids) -> dict:
                            .group_by(model.item_id)).all())
 
 
-def _rows(db: Session, items: list, user: str) -> list[dict]:
+def _rows(db: Session, items: list, user: str, admin: bool) -> list[dict]:
+    who = actors.namer(db, admin)
     ids = [i.id for i in items]
     votes, images, comments = (_counts(db, m, ids) for m in (FeedbackVote, FeedbackImage, FeedbackComment))
     mine = set(db.execute(select(FeedbackVote.item_id).where(FeedbackVote.username == user,
                                                              FeedbackVote.item_id.in_(ids))).scalars())
     return [{"id": i.id, "code": f"F{i.id}", "kind": i.kind, "kind_text": KINDS.get(i.kind, i.kind),
-             "title": i.title, "page": i.page, "reporter": i.reporter, "reporter_name": i.reporter_name or i.reporter,
+             "title": i.title, "page": i.page, "reporter": who.name(i.reporter),
+             "reporter_name": who.stored(i.reporter, i.reporter_name), "mine": i.reporter == user,
              "status": i.status, "status_text": STATUS_TEXT.get(i.status, i.status), "resolution": i.resolution or "",
              "confidential": bool(i.confidential), "votes": votes.get(i.id, 0), "voted": i.id in mine,
              "images": images.get(i.id, 0), "comments": comments.get(i.id, 0),
@@ -156,12 +159,13 @@ def listing(db: Session, user: str, admin: bool) -> list[dict]:
     q = select(FeedbackItem).order_by(FeedbackItem.id.desc())
     if not admin:
         q = q.where((FeedbackItem.confidential.is_(False)) | (FeedbackItem.reporter == user))
-    return _rows(db, list(db.execute(q).scalars()), user)
+    return _rows(db, list(db.execute(q).scalars()), user, admin)
 
 
 def detail(db: Session, item_id: int, user: str, admin: bool) -> dict:
     it = _get(db, item_id, user, admin)
-    r = _rows(db, [it], user)[0]
+    r = _rows(db, [it], user, admin)[0]
+    who = actors.namer(db, admin)
     imgs = db.execute(select(FeedbackImage).where(FeedbackImage.item_id == it.id)
                       .order_by(FeedbackImage.position)).scalars()
     cmts = db.execute(select(FeedbackComment).where(FeedbackComment.item_id == it.id)
@@ -172,10 +176,10 @@ def detail(db: Session, item_id: int, user: str, admin: bool) -> dict:
         what = ACTION_TEXT.get(e.action, e.action)
         if e.action == "status":
             what = f"{STATUS_TEXT.get(e.before_status, e.before_status)} → {STATUS_TEXT.get(e.after_status, e.after_status)}"
-        history.append({"no": f"H{n}", "at": _time(e.at), "actor": e.actor, "action": what, "reason": e.reason or ""})
+        history.append({"no": f"H{n}", "at": _time(e.at), "actor": who.name(e.actor), "action": what, "reason": e.reason or ""})
     return {**r, "body": it.body, "app_version": it.app_version, "browser": it.browser,
             "image_list": [{"position": i.position, "filename": i.orig_name, "size": i.size} for i in imgs],
-            "comment_list": [{"no": f"C{n}", "author": c.author_name or c.author, "body": c.body,
+            "comment_list": [{"no": f"C{n}", "author": who.stored(c.author, c.author_name), "body": c.body,
                               "at": _time(c.created_at)} for n, c in enumerate(cmts, 1)],
             "history": history,
             "next": [{"status": s, "text": STATUS_TEXT[s], "needs_reason": s in NEEDS_REASON}

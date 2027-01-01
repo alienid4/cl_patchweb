@@ -12,10 +12,48 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from contextlib import closing, suppress
 
+from . import config
 
-def backup_sqlite(src, dst) -> None:
+_BUSY, _LOCKED = 5, 6   # SQLITE_BUSY／SQLITE_LOCKED
+
+
+class BackupStalled(RuntimeError):
+    """備份連續 N 秒沒有任何進度（來源被別的程式鎖住）而中斷；目的檔沒有產生。"""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        super().__init__("備份卡住 %g 秒沒有進度" % seconds)
+
+
+def _copy(src: str, tmp: str, stall_seconds) -> None:
+    if not stall_seconds:                              # 0＝不設期限（原本的行為）
+        with closing(sqlite3.connect(src)) as source, closing(sqlite3.connect(tmp)) as target:
+            source.backup(target)
+        return
+    last = time.monotonic()
+
+    def progress(status, _remaining, _total):          # 每走一步（含被鎖擋下的那一步）呼叫一次
+        nonlocal last
+        if status & 0xFF not in (_BUSY, _LOCKED):
+            last = time.monotonic()
+        elif time.monotonic() - last >= stall_seconds:
+            raise BackupStalled(stall_seconds)
+
+    # timeout=0：被鎖時那一步立刻回 BUSY（backup 自己會稍等再試），計時才準
+    with closing(sqlite3.connect(src, timeout=0)) as source, closing(sqlite3.connect(tmp)) as target:
+        # 維持一步複製整個檔（pages=-1）：分成小批的話，批與批之間有人寫入會從頭重抄，可能永遠抄不完。
+        # 所以大檔只要抄得到就不會被中斷，不看總時間；只有拿不到鎖的時間會累計。
+        source.backup(target, pages=-1, progress=progress)
+
+
+def backup_sqlite(src, dst, stall_seconds=None) -> None:
+    """stall_seconds：連續幾秒沒有進度就丟 BackupStalled；0＝不設期限；None＝環境變數或預設值。"""
+    if stall_seconds is None:
+        env = config.BACKUP_STALL_SECONDS_ENV
+        stall_seconds = config.BACKUP_STALL_DEFAULT if env is None else env
     src, dst = str(src), str(dst)
     if not os.path.isfile(src):                       # sqlite3.connect 會默默建出空檔
         raise FileNotFoundError(src)
@@ -25,8 +63,7 @@ def backup_sqlite(src, dst) -> None:
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dst) + ".tmp-", dir=os.path.dirname(os.path.abspath(dst)))
     os.close(fd)
     try:
-        with closing(sqlite3.connect(src)) as source, closing(sqlite3.connect(tmp)) as target:
-            source.backup(target)
+        _copy(src, tmp, stall_seconds)
         os.chmod(tmp, mode)
         os.replace(tmp, dst)
     except BaseException:

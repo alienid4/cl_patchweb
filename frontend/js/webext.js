@@ -99,8 +99,9 @@
     slot.textContent = _dataFile ? ('📄 ' + _dataFile) : '';
     slot.title = _dataFile ? ('目前資料檔：' + _dataFile) : '';
   }
-  function _roleLabel(role) {
-    return role === 'super_admin' ? '最高管理員' : role === 'dept_admin' ? '部門窗口' : role === 'user' ? '一般使用者' : '使用者';
+  function _roleLabel(roles) {
+    var t = { R1: '弱點管理員', R2: '全公司唯讀', R3: '主管', R4: '部門窗口', R5: '一般使用者' };
+    return (roles || []).map(function (r) { return t[r] || r; }).join('兼') || '使用者';
   }
 
   // ── snapshot 快取（IndexedDB，依匯入批次為鍵；資料沒換就不重抓 5MB）──
@@ -140,7 +141,7 @@
       var meta = null;
       try { var mr = await fetch('/api/snapshot-meta'); if (mr.ok) meta = await mr.json(); } catch (e) {}
       // 快取鍵含換人指紋：系統上改了負責人／部門，總覽才會跟著更新（2026-10-06 總覽停在 300、週報 294）
-      var key = (meta && meta.batch_id != null) ? ('b' + meta.batch_id + '|' + (meta.imported_at || '') + '|' + (meta.ov_sig || '') + '|ids') : null;   // |ids：升版前存的快照沒有列編號，不沿用
+      var key = (meta && meta.batch_id != null) ? ('b' + meta.batch_id + '|' + (meta.imported_at || '') + '|' + (meta.ov_sig || '') + '|' + (meta.scope_sig || '') + '|ids') : null;   // |ids：升版前存的快照沒有列編號，不沿用
       var snap = null;
       if (key) { try { snap = await idbGet(key); } catch (e) {} }   // 命中快取＝秒開，不下載
       if (!snap) {
@@ -149,7 +150,15 @@
         snap = await r.json();
         if (key && snap && snap.sheets && snap.sheets.length) { idbPutOnly(key, snap); }   // 背景存，不 await
       }
-      if (!snap || !snap.sheets || !snap.sheets.length) return false;
+      if (!snap || !snap.sheets || !snap.sheets.length) {
+        // 有資料但不在我的範圍：不要退回「上傳檔案」畫面
+        if (meta && meta.batch_id != null && me.authenticated && !me.is_super && global.App && global.App.showNoData) {
+          global.App.showNoData(meta.source_file); showDataFile(meta.source_file);
+          _meta = meta; _loadedDay = _todayKey(); _shownBatchId = meta.batch_id;
+          return true;
+        }
+        return false;
+      }
       showDataFile(snap.source_file);
       // 快路徑：直接把伺服器資料組成 workbook 物件餵進解析，跳過 XLSX.write+read（大量列省近 1 秒）
       if (global.App && global.App.importWorkbookObj) {
@@ -247,23 +256,14 @@
 
   // 一致性自檢（事故 b：週報逾期 2、畫面 1）：同一份快照，伺服器存的數字 vs 瀏覽器用目前規則即時解析的數字。
   // 範圍：全部門、全部工作表；登入者只看得到自己（部門）的，就兩邊都照同一個範圍算。
-  function liveCounts(who) {
+  function liveCounts() {
     var st = global.App && global.App.getState && global.App.getState();
     if (!st || !st.sheets) return null;
-    var scope = null;
-    if (who && who.authenticated && !who.is_super) {
-      scope = who.role === 'dept_admin' ? ['dept', (who.department || '').trim()] : ['owner', (who.display_name || '').trim()];
-    }
     var c = { unresolved: 0, overdue: 0, soon: 0, due_days_sum: 0, row_sig: null };
     var openRecs = [];
     st.sheets.forEach(function (s) {
       (s.records || []).forEach(function (r) {
         if (r.closeBucket !== 'open') return;
-        if (scope) {
-          if (!scope[1]) return;
-          if (scope[0] === 'dept' && (r.unit || '') !== scope[1]) return;
-          if (scope[0] === 'owner' && ((r.owner === '(未指定)' ? '' : r.owner) || '').trim() !== scope[1]) return;
-        }
         c.unresolved++;
         openRecs.push(r);
         if (r.daysLeft != null) c.due_days_sum += r.daysLeft;
@@ -285,7 +285,7 @@
       setTimeout(syncWithServer, 2000);
       return;
     }
-    var live = liveCounts(who);
+    var live = liveCounts();   // 快照已由伺服器照登入範圍過濾（W23），這裡不再自己篩
     var diffs = [];
     if (live) {
       [['unresolved', '未結'], ['overdue', '已逾期'], ['soon', '30 天內到期']].forEach(function (k) {
@@ -552,14 +552,16 @@
   var PIPE = ['未申請', '待主管', '待資安', '核准', '完成', '退回補件'];
   var NEXT = { '未申請': ['待主管'], '待主管': ['待資安', '退回補件'], '待資安': ['核准', '退回補件'],
     '核准': ['完成'], '退回補件': ['待主管'], '完成': [] };
-  // 任何登入者都可寫(範圍由後端把關：super 全部／dept_admin 限部門／user 限自己)；免登入＝可寫
-  function canWrite() { return !!(me.open_write || me.authenticated); }
+  // 能做什麼由後端依角色給（access.Perm）；後端每個端點都會再擋一次，這裡只決定按鈕顯不顯示
+  function canWrite() { return !!(me.authenticated ? me.can_write : me.open_write); }
   function isSuper() { return !!me.is_super; }   // AD/權限設定、SMTP、資料管理只給 Super Admin
-  function isAdminRole() { return !!(me.is_super || me.role === 'dept_admin'); }   // super 或 部門窗口(可發送報告)
+  function isAdminRole() { return !!(me.authenticated ? me.can_send : me.is_super); }   // super 或 部門窗口(可發送報告)
   // 信已寄出但操作紀錄沒寫進去（資料庫忙碌）：結果區常駐提醒別重寄；一封都沒寄出就不講這句
   function warnRecordPending(j, box) {
-    if (!j || !j.record_pending || !((j.sent || 0) + (j.fallback || 0) > 0)) return;
-    var msg = '信已寄出，但操作紀錄沒有寫入，請勿重寄';
+    if (!j || !j.record_pending) return;
+    var sure = (j.sent || 0) + (j.fallback || 0) + (j.partial || 0);
+    if (!(sure + (j.uncertain || 0) > 0)) return;
+    var msg = (sure > 0 ? '信已寄出' : '信可能已經寄出') + '，但操作紀錄沒有寫入，請勿重寄';
     if (box) box.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700', text: msg }));
     UI.toast(msg, 'error');
   }
@@ -567,6 +569,76 @@
   function showSendError(box, msg) {
     box.appendChild(U.el('div', { style: 'color:#c0392b;font-weight:700', text: msg }));
     UI.toast(msg, 'error');
+  }
+  // ---- 寄信結果共用（P18 設計 2.6、2.9）：所有寄信畫面與寄送紀錄一律走這裡，不用有沒有錯誤字串推論寄到沒 ----
+  function mailStatusText(st, active) {
+    if (st === 'sending') return active ? '寄送中' : '不確定';
+    return { ok: '已寄', partial: '部分收件人被拒', failed: '失敗', skip: '略過', pending: '未寄', uncertain: '不確定', confirmed: '人工確認已寄達' }[st] || '不確定';
+  }
+  // 結果畫面的說明欄：不確定那列的原因是連線層的英文訊息，不放（發信紀錄仍查得到）
+  function mailNote(d) { return d.status === 'uncertain' || d.status === 'sending' ? '' : d.error || ''; }
+  function mailState(j) {   // 停滯只看伺服器給的 is_stale，不拿瀏覽器時間算
+    if (j.run_status === 'sending' && !j.is_stale) return 'sending';
+    return j.incomplete || j.run_status === 'sending' ? 'incomplete' : 'done';
+  }
+  function mailBad(j) { return (j.failed || 0) + (j.partial || 0); }   // 要提醒人看的封數
+  // 各類不重複：部分被拒另列，不算在失敗裡
+  function mailFails(j) { return '失敗 ' + (j.failed || 0) + (j.partial ? '　部分被拒 ' + j.partial : ''); }
+  function mailCounts(j) {   // 口徑同後端訊息：部分被拒那封算已寄，失敗算未寄
+    return '已寄 ' + ((j.sent || 0) + (j.fallback || 0) + (j.partial || 0)) + '、未寄 ' + ((j.pending || 0) + (j.failed || 0)) + '、不確定 ' + (j.uncertain || 0) + (j.in_flight ? '、寄送中 ' + j.in_flight : '');
+  }
+  function mailNormal(j) {
+    return '寄出 ' + (j.sent || 0) + (j.fallback ? '　轉窗口 ' + j.fallback : '') + '　略過 ' + (j.skipped || 0) + '　' + mailFails(j);
+  }
+  function mailHead(j, normalText) {
+    var s = mailState(j);
+    if (s === 'sending') return { state: s, color: '#b35c00', text: '寄送中：' + mailCounts(j) };
+    if (s === 'incomplete') return { state: s, color: '#c0392b', text: '寄送未完成：' + mailCounts(j) + (j.error ? '　' + j.error : '') };
+    return { state: s, color: mailBad(j) > 0 || j.error ? '#c0392b' : '#1a7f4b', text: normalText };
+  }
+  function mailLine(j, prefix, normalText) {
+    var h = mailHead(j, normalText);
+    return U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600;color:' + h.color }, [U.el('span', { text: (prefix || '') + h.text })]);
+  }
+  function mailToast(j, okText) {
+    var s = mailState(j);
+    if (s === 'sending') UI.toast('寄送中，請稍後看寄送紀錄', 'error');
+    else if (s === 'incomplete') UI.toast('寄送未完成，請看寄送紀錄', 'error');
+    else UI.toast(mailBad(j) > 0 ? ('有 ' + mailBad(j) + ' 封失敗或部分被拒') : okText, mailBad(j) > 0 ? 'error' : 'success');
+  }
+  var MAIL_NET = '網路中斷，沒有收到寄送結果';
+  var MAIL_STALE = '畫面資料已過期（剛剛有另一次寄送），已重新載入，請確認後再按一次';
+  function newReqId() {   // 公司機可能走 http，不能用 randomUUID（只在 https／localhost 有）
+    return Array.prototype.map.call(global.crypto.getRandomValues(new Uint8Array(16)), function (b) { return (b + 256).toString(16).slice(1); }).join('');
+  }
+  // 一個寄送視窗的狀態：識別碼、看到的最近一輪、有沒有送過、有沒有出現過結果不明、寄送鈕停用時的字樣
+  function newMailReq(lastRunId) { return { id: newReqId(), expected: lastRunId == null ? null : lastRunId, tried: false, unknown: false, lock: '' }; }
+  // 拿到結果之後：伺服器說可以再開一次才換發識別碼，否則停用寄送鈕
+  function mailAfter(req, j) {
+    if (j.can_new_request) {
+      var next = newMailReq(j.last_run_id != null ? j.last_run_id : j.run_id);
+      req.id = next.id; req.expected = next.expected; req.tried = req.unknown = false; req.lock = '';
+    } else {
+      req.lock = { done: '已寄出', sending: '寄送中', incomplete: '寄送未完成' }[mailState(j)];
+    }
+  }
+  // 寄送請求失敗（err.status 沒有＝網路中斷）。first＝這個識別碼第一次送出
+  async function mailSendFailed(req, err, first, out) {
+    showSendError(out, err.status ? err.message : MAIL_NET);
+    if (err.code === 'need_reload' || err.code === 'request_conflict') { req.lock = '請重新整理網頁'; return; }
+    if (err.code === 'busy_before_send') { if (first && !req.unknown) req.id = newReqId(); return; }
+    if (err.code === 'in_progress') { req.lock = '寄送中，請稍後重開視窗查看'; return; }   // 再按會在那一輪寄完後整批重寄
+    if (err.status && err.status < 500) return;   // 被拒絕：這次沒有寄
+    req.unknown = true;                            // 結果不明：用原識別碼查
+    var run = null;
+    try { run = await jget('/api/mail-runs/by-request/' + req.id); } catch (e) { }
+    if (run) out.appendChild(mailLine(run, '', mailNormal(run)));
+    if (err.status === 503) return;                // 原識別碼再送只會回放，不會重寄
+    if (run) mailAfter(req, run);
+    else { req.lock = '不確定，請先看寄送紀錄'; showSendError(out, req.lock); }
+  }
+  function mailError(r, j, fallback) {
+    var e = new Error(j.detail || fallback); e.status = r.status; e.code = j.code; e.can_force = j.can_force; return e;
   }
   async function jget(u) { var r = await fetch(u, { cache: 'no-store' });   // 資料一律現抓，不吃瀏覽器快取（2026-10-12 匯入後看到舊數字）
     if (!r.ok) throw new Error(u + ' ' + r.status); return r.json(); }
@@ -1634,6 +1706,7 @@
     fOwner.el = bOwnerP.input;
     var bDeptC = deptChooser('');
     var fDept = rowField('部門', bDeptC.el);
+    if (!canTransfer()) [fOwner, fDept].forEach(function (f) { f.use.disabled = true; f.use.title = '負責人和部門只有部門窗口或弱點管理員能改'; });
     box.appendChild(U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px;text-align:left', text: '這裡只能換同部門的負責人。要換到別部門請用清單上的「轉單」（負責人和部門一起換）。' }));
     var progSel = U.el('select'); PROGRESS_OPTS.forEach(function (o) { progSel.appendChild(U.el('option', { value: o[0], text: o[1] })); });
     var fProg = rowField('處理進度', progSel);
@@ -1779,13 +1852,15 @@
           var j = await r.json();
           if (!r.ok) { UI.toast(j.detail || '復原失敗', 'error'); btn.disabled = false; btn.textContent = '整批復原'; return; }
           if (j.partial) UI.toast(j.message, 'error');
-          else UI.toast('第 ' + no + ' 號：復原 ' + j.reverted + ' 筆、沒復原 ' + j.kept.length + ' 筆', j.kept.length ? 'error' : 'success');
+          else UI.toast('第 ' + no + ' 號：已復原 ' + j.reverted + ' 筆' +
+            (j.partial_count ? ('、部分復原 ' + j.partial_count + ' 筆（負責人／部門沒有權限改，其他欄位已還原）') : '') +
+            '、沒復原 ' + (j.kept.length - (j.partial_count || 0)) + ' 筆', j.kept.length ? 'error' : 'success');
           UI.closeModal(); UI.closeModal();   // 這一層＋紀錄清單
           if (onDone) onDone();
           if (j.kept.length) {
-            var left = U.el('div', {}, [U.el('p', { text: '下面這幾筆沒有復原，請人工確認：' }),
+            var left = U.el('div', {}, [U.el('p', { text: j.partial_count ? '下面這幾筆沒有復原或只復原一部分，請人工確認：' : '下面這幾筆沒有復原，請人工確認：' }),
               plainTable(['項次', '主機', '弱點', '原因'], j.kept.map(function (k, i) { return [i + 1, k.host, k.name, k.reason]; }))]);
-            UI.openModal('沒復原的項目（第 ' + no + ' 號）', left, { stack: true, sticky: true, wide: true });
+            UI.openModal((j.partial_count ? '沒全部復原的項目（第 ' : '沒復原的項目（第 ') + no + ' 號）', left, { stack: true, sticky: true, wide: true });
           }
         } catch (e) { UI.toast('復原時發生錯誤', 'error'); btn.disabled = false; btn.textContent = '整批復原'; }
       });
@@ -1796,7 +1871,7 @@
 
   /* ---- 整批轉單（W26）：負責人與部門一起換、轉單紀錄、整批收回 ---- */
   // 管理員與部門窗口可以轉（免登入模式比照管理員）；真正的權限由後端檢查
-  function canTransfer() { return !!(me.is_super || me.role === 'dept_admin' || (me.open_write && !me.authenticated)); }
+  function canTransfer() { return !!(me.authenticated ? me.can_send : me.open_write); }
 
   async function postJson(url, body) {
     var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -2191,6 +2266,7 @@
     // 部門：只能從清單選
     var deptC = deptChooser(row.department || '');
     var dept = deptC.el;
+    if (!canTransfer()) { owner.disabled = dept.disabled = true; owner.title = dept.title = '負責人和部門只有部門窗口或弱點管理員能改'; }
     var target = U.el('input', { type: 'date', value: row.target_date || '' });
     var progress = U.el('select', {}, [
       U.el('option', { value: '', text: '未標記' }),
@@ -2400,10 +2476,63 @@
   }
 
   // ---- 登入 ----
+  // <wxAuth>（測試會單獨拿這段用 node 跑）
+  // W29：任何資料請求收到 401，向 /api/me 確認真的沒登入（且不是免登入模式）才算過期，只處理一次
+  function authGuard(rawFetch, onExpired) {
+    var gone = false;
+    async function check() {
+      if (gone) return true;
+      var who = null;
+      try { var r = await rawFetch('/api/me', { cache: 'no-store' }); if (r.ok) who = await r.json(); } catch (e) {}
+      if (!who || who.authenticated || who.open_write) return false;
+      if (!gone) { gone = true; await onExpired(); }
+      return true;
+    }
+    return {
+      check: check,
+      fetch: async function (url, opts) {
+        var r = await rawFetch(url, opts);
+        if (r.status === 401 && /^\/api\//.test(String(url)) && !/^\/api\/(login|logout|me)\b/.test(String(url))) await check();
+        return r;
+      }
+    };
+  }
+  // </wxAuth>
+  var EXPIRED_KEY = 'wx_expired';
+  var _auth = null;
+  if (global.fetch) {
+    _auth = authGuard(global.fetch.bind(global), async function () {
+      try { sessionStorage.setItem(EXPIRED_KEY, '1'); } catch (e) {}
+      await clearLocalData();
+      location.reload();   // 整頁重載＝畫面上的資料一起清掉，回到登入畫面
+    });
+    global.fetch = _auth.fetch;
+  }
+  // 直接導頁下載（匯出、附件）不經過 fetch：先確認登入還在，過期就回登入畫面
+  async function downloadIfAlive(url) {
+    if (_auth && await _auth.check()) return;
+    window.location = url;
+  }
+  // <wxLink>（測試會單獨拿這段用 node 跑）
+  // 點指向 /api/ 的連結先確認登入還在。連結自己有 target、或按著 Ctrl／Meta／Shift／中鍵：只做檢查，開啟方式不動
+  function apiLinkClick(e, check, download) {
+    var a = e.target && e.target.closest ? e.target.closest('a[href^="/api/"]') : null;
+    if (!a) return;
+    if (a.getAttribute('target') || e.ctrlKey || e.metaKey || e.shiftKey || e.button === 1) { check(); return; }
+    e.preventDefault();
+    download(a.getAttribute('href'));
+  }
+  // </wxLink>
+  function onApiLink(e) { apiLinkClick(e, function () { if (_auth) _auth.check(); }, downloadIfAlive); }
+  document.addEventListener('click', onApiLink);
+  document.addEventListener('auxclick', function (e) { if (e.button === 1) onApiLink(e); });   // 中鍵不會觸發 click
   async function refreshMe() {
     try { me = await jget('/api/me'); } catch (e) { me = { authenticated: false }; }
-    if (me.authenticated && me.department && _lsGet('wx_dept') === null && !_deptPick) { _deptPick = me.department; }
+    // 全公司唯讀（R2）不預設自己部門；看得到的部門不含自己部門（主管管別的部門）也不預設（W23）
+    if (me.authenticated && me.department && _lsGet('wx_dept') === null && !_deptPick && (me.roles || []).indexOf('R2') < 0
+        && (!me.read_departments || !me.read_departments.length || me.read_departments.indexOf(me.department) >= 0)) { _deptPick = me.department; }
     _headInfo();
+    renderTodo();
     var who = document.getElementById('webext-whoami');
     var span = document.getElementById('webext-user');   // 原生 header 的使用者區(保留，隱藏)
     var btn = document.getElementById('webext-login-btn');
@@ -2412,9 +2541,9 @@
     if (who) {
       if (me.authenticated) {
         // 看得到的範圍跟著角色（後端 VIEW_SCOPE 擋），這裡講清楚，免得以為資料少了
-        var scopeTxt = me.is_super ? '' : (me.role === 'dept_admin' ? '；只顯示 ' + (me.department || '（未設部門）') + ' 的弱點'
-          : '；只顯示你負責的弱點');
-        who.textContent = '歡迎 ' + (me.display_name || me.username) + '（' + _roleLabel(me.role) + '）登入' + scopeTxt + online;
+        var scopeTxt = !me.read_departments ? '' : (me.read_departments.length ? '；只顯示 ' + me.read_departments.join('、') + ' 的弱點'
+          : '；清單與統計只算你名下的，同部門別人的請用「查同部門落點」');
+        who.textContent = '歡迎 ' + (me.display_name || me.username) + '（' + _roleLabel(me.roles) + '）登入' + scopeTxt + online;
       } else if (me.open_write) {
         who.textContent = '免登入模式（最高權限）' + online;
       } else {
@@ -2446,24 +2575,32 @@
         err.textContent = e.detail || ('登入失敗（' + (r.status >= 500 ? '伺服器錯誤 ' + r.status + '，請通知管理員查服務紀錄' : '狀態碼 ' + r.status) + '）');
         err.style.display = 'block'; return;
       }
-      UI.closeModal(); await refreshMe();
-      // 登入後部門預設成自己的部門（使用者 2026-10-06）；部門名要跟 Excel 對得上才選得到，對不上就維持原樣
-      var dsel = document.getElementById('my-dept-select');
-      if (me.department && dsel && [].some.call(dsel.options, function (o) { return o.value === me.department; })) {
-        _deptPick = null; _lsSet('wx_dept', null);
-        dsel.value = me.department; dsel.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      refreshGov(); UI.toast('已登入', 'success');
-      // V2.111：Super Admin 登入後就跑「規則版本不同→就地重算」，不用再手動重新整理
-      if (isSuper()) postLoadChecks();
+      // 換了身分＝看得到的資料不同：清掉這台瀏覽器的暫存後整頁重載（W23）。
+      // 部門預設成自己的部門（使用者 2026-10-06）；部門名對不上 Excel 時 main.js 會退回全部
+      await clearLocalData();
+      try { var u = await jget('/api/me'); if (u.department) localStorage.setItem('vulnDashboard.dept', u.department); } catch (e) {}
+      location.reload();
     }
     submit.addEventListener('click', doLogin);
     pass.addEventListener('keydown', function (e) { if (e.key === 'Enter') doLogin(); });
     submit.style.cssText = 'font-size:16px;padding:8px 28px';
     UI.openModal('登入', body, { footer: submit, narrow: true });
+    try {
+      if (sessionStorage.getItem(EXPIRED_KEY)) {
+        sessionStorage.removeItem(EXPIRED_KEY);
+        err.textContent = '登入已過期，請重新登入'; err.style.display = 'block';
+      }
+    } catch (e) {}
     setTimeout(function () { user.focus(); }, 0);
   }
-  async function doLogout() { await fetch('/api/logout', { method: 'POST' }); await refreshMe(); refreshGov(); UI.toast('已登出', 'info'); }
+  async function doLogout() { await fetch('/api/logout', { method: 'POST' }); await clearLocalData(); location.reload(); }
+  // 上一位使用者看過的資料不能留在這台瀏覽器
+  async function clearLocalData() {
+    try { var db = await idbOpen(); await new Promise(function (res) {
+      var t = db.transaction(_IDB_STORE, 'readwrite'); t.objectStore(_IDB_STORE).clear(); t.oncomplete = t.onerror = function () { res(); }; }); } catch (e) {}
+    ['vulnDashboard.v2', 'vulnDashboard.history', 'vulnDashboard.activeIdx', 'vulnDashboard.dept', 'wx_dept', 'wx_sheet'].forEach(function (k) {
+      try { localStorage.removeItem(k); } catch (e) {} });
+  }
 
   // ---- 承辦管線 ----
   async function transition(id, to, rerender) {
@@ -3305,6 +3442,7 @@
       ['摘要', null], ['收件人變動', chg], ['已對上', matched], ['同名／部門待確認', amb], ['身分衝突', cf], ['查無', nf],
       ['名單缺席', ab], ['在職但無信箱', nm], ['已停用（清信箱）', dep], ['主管對應', mgr], ['資料錯誤', errs], ['部門對應', dmap], ['部門變動且有開週報', wchg], ['名錄將停用', toDis],
       ['手動新增／AD 登入名錄', (dirInfo.manual_confirmed || []).concat(dirInfo.manual_absent || [], dirInfo.login_absent || [])]];
+    if (rep.role_changes) T.push(['角色暫停／恢復', rep.role_changes]);   // P21：預覽只試算，套用才真的暫停
     var tabs = T.map(function (t, ti) {
       return { label: t[1] ? t[0] + '（' + (ti === 9 ? mgrOk + '/' + mgr.length : t[1].length) + '）' : t[0], render: function (h) {
         if (ti === 0) {
@@ -3367,6 +3505,13 @@
               ['顯示名', function (r) { return r.name; }], ['目前部門', function (r) { return r.current || '（空）'; }],
               ['建議部門', function (r) { return r.suggestion; }], ['AD 部門', function (r) { return r.ad_department; }]], dsug));
           }
+        }
+        if (ti === 15) {
+          h.appendChild(U.el('p', { class: 'empty-hint', text: '套用後會發生的事（預覽只試算，還沒改）。暫停的角色不會自動恢復，要到角色設定重新確認。' }));
+          h.appendChild(amTable([['項次', function (r, i) { return 'O' + (i + 1); }], ['登入帳號', function (r) { return r.username; }],
+            ['角色', function (r) { return r.role_label; }],
+            ['套用後', function (r) { return { suspend: '暫停', review: '保留、請確認', restore: '恢復可用' }[r.change] || r.change; }],
+            ['原因', function (r) { return r.reason; }]], rows));
         }
         if (ti === 14) {
           var mc = dirInfo.manual_confirmed || [], ma = dirInfo.manual_absent || [], la = dirInfo.login_absent || [];
@@ -3600,8 +3745,10 @@
       var go = U.el('button', { class: 'btn btn-primary', text: '建立／重設' });
       go.addEventListener('click', async function () {
         if (!un.value.trim() || pw.value.length < 4) { UI.toast('帳號必填、密碼至少 4 碼', 'error'); return; }
+        var ap = askApproval(rl.value);
+        if (ap === null) return;
         try {
-          var r = await fetch('/api/users/local', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: un.value.trim(), password: pw.value, role: rl.value, display_name: dn.value, department: dp.value, note: nt.value }) });
+          var r = await fetch('/api/users/local', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ username: un.value.trim(), password: pw.value, role: rl.value, display_name: dn.value, department: dp.value, note: nt.value }, ap)) });
           var j = await r.json();
           if (!r.ok) { UI.toast(j.detail || '失敗', 'error'); return; }
           UI.toast((j.created ? '已建立 ' : '已更新 ') + j.username + '（' + rl.value + '）', 'success');
@@ -3618,8 +3765,10 @@
       var pwd = window.prompt('設定測試帳號（superadmin / admin / user）的共同密碼。\n※已存在的帳號會「略過、不覆蓋」，只建缺的。', 'test-1234');
       if (!pwd) return;
       if (pwd.length < 4) { UI.toast('密碼至少 4 碼', 'error'); return; }
+      var ap = askApproval('super_admin');
+      if (ap === null) return;
       try {
-        var r = await fetch('/api/users/seed-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pwd }) });
+        var r = await fetch('/api/users/seed-test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ password: pwd }, ap)) });
         var j = await r.json();
         if (!r.ok) { UI.toast(j.detail || '失敗', 'error'); return; }
         var exists = (j.accounts || []).filter(function (a) { return a.status === 'exists'; }).map(function (a) { return a.username; });
@@ -3663,12 +3812,16 @@
       var act = U.el('input', { type: 'checkbox' }); act.checked = u.is_active;
       var sv = U.el('button', { class: 'btn btn-sm btn-primary', text: '儲存' });
       sv.addEventListener('click', async function () {
-        var r = await fetch('/api/users/' + u.id + '/role', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role: roleSel.value, department: deptInp.value, email: mailInp.value, note: noteInp.value, is_active: act.checked }) });
-        UI.toast(r.ok ? '已更新 ' + u.username : '更新失敗', r.ok ? 'success' : 'error');
+        var ap = roleSel.value !== u.role ? askApproval(roleSel.value) : {};
+        if (ap === null) return;
+        var r = await fetch('/api/users/' + u.id + '/role', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ role: roleSel.value, department: deptInp.value, email: mailInp.value, note: noteInp.value, is_active: act.checked }, ap)) });
+        var j = await r.json().catch(function () { return {}; });
+        if (r.ok) u.role = roleSel.value;
+        UI.toast(r.ok ? '已更新 ' + u.username : ((typeof j.detail === 'string' && j.detail) || '更新失敗'), r.ok ? 'success' : 'error');
       });
       var del = U.el('button', { class: 'btn btn-sm', text: '刪除', style: 'margin-left:6px;background:#fff;border:1px solid #d9534f;color:#c0392b' });
       del.addEventListener('click', async function () {
-        if (!window.confirm('確定刪除帳號「' + u.username + (u.display_name ? '（' + u.display_name + '）' : '') + '」？\nAD 帳號刪掉後下次登入會自動重建（回預設一般角色）。')) return;
+        if (!window.confirm('確定刪除帳號「' + u.username + (u.display_name ? '（' + u.display_name + '）' : '') + '」？\nAD 帳號刪掉後下次登入會自動重建（回預設一般角色）。\n在 AD 設定 Super Admin 清單內的帳號不能刪除，要先從清單移除。')) return;
         var r = await fetch('/api/users/' + u.id, { method: 'DELETE' });
         var j = await r.json().catch(function () { return {}; });
         if (!r.ok) { UI.toast(j.detail || '刪除失敗', 'error'); return; }
@@ -3683,6 +3836,105 @@
     });
     table.appendChild(tb); makeSortable(table); box.appendChild(U.el('div', { class: 'table-scroll' }, [table]));
     UI.openModal('帳號與權限（Super Admin）', box, { sticky: true, wide: true });
+  }
+
+  // ---- 角色設定（W23）：指派、撤銷、暫停後重新確認、清單匯出 ----
+  var ROLE_OPTS = [['manager', '主管（看勾選的部門、唯讀）'], ['dept_admin', '部門窗口'], ['company_ro', '全公司唯讀'], ['super_admin', '弱點管理員']];
+
+  async function roleCall(url, body) {
+    var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var j = await r.json().catch(function () { return {}; });
+    if (!r.ok) { UI.toast((typeof j.detail === 'string' && j.detail) || '失敗', 'error'); return false; }
+    return true;
+  }
+
+  // 改角色時要核准單號＋原因的兩種角色；按取消回 null
+  function askApproval(role) {
+    if (role !== 'super_admin' && role !== 'company_ro') return {};
+    var no = window.prompt('核准單號（指派這個角色必填）');
+    if (!no) return null;
+    var why = window.prompt('指派原因');
+    if (!why) return null;
+    return { approval_no: no, reason: why };
+  }
+
+  async function openRoleAdmin() {
+    var data, unknown;
+    try { data = await jget('/api/roles'); unknown = (await jget('/api/roles/unresolved')).items; }
+    catch (e) { UI.toast('讀取失敗（需最高權限）', 'error'); return; }
+    var box = U.el('div');
+    async function reopen() { await refreshMe(); renderTodo(); UI.closeModal(); openRoleAdmin(); }
+    box.appendChild(unresolvedSection(unknown, reopen));
+    var FS = 'padding:6px 10px;border:1px solid #cdd5dd;border-radius:6px;font-size:14px';
+
+    var userSel = U.el('select', { style: FS }, data.users.map(function (u) {
+      return U.el('option', { value: String(u.id), text: (u.name || u.username) + '（' + u.username + (u.department ? '／' + u.department : '') + '）' }); }));
+    var roleSel = U.el('select', { style: FS }, ROLE_OPTS.map(function (o) { return U.el('option', { value: o[0], text: o[1] }); }));
+    var checks = data.departments.map(function (d) {
+      var c = U.el('input', { type: 'checkbox', value: d });
+      return { input: c, node: U.el('label', { style: 'margin-right:12px;white-space:nowrap' }, [c, U.el('span', { text: ' ' + d })]) };
+    });
+    var deptBox = U.el('div', { style: 'max-height:120px;overflow:auto;margin:6px 0' }, checks.map(function (c) { return c.node; }));
+    var noInp = U.el('input', { placeholder: '核准單號', style: FS });
+    var whyInp = U.el('input', { placeholder: '原因', style: FS + ';min-width:220px' });
+    function sync() {
+      var role = roleSel.value;
+      deptBox.style.display = (role === 'manager' || role === 'dept_admin') ? '' : 'none';
+      noInp.style.display = whyInp.style.display = (role === 'super_admin' || role === 'company_ro') ? '' : 'none';
+    }
+    roleSel.addEventListener('change', sync);
+    var add = U.el('button', { class: 'btn btn-primary btn-sm', text: '指派' });
+    add.addEventListener('click', async function () {
+      var deps = checks.filter(function (c) { return c.input.checked; }).map(function (c) { return c.input.value; });
+      if (await roleCall('/api/roles/grant', { user_id: Number(userSel.value), role: roleSel.value, departments: deps,
+        approval_no: noInp.value, reason: whyInp.value })) { UI.toast('已指派', 'success'); reopen(); }
+    });
+    box.appendChild(U.el('div', { style: 'display:flex;gap:8px;flex-wrap:wrap;align-items:center' }, [userSel, roleSel, noInp, whyInp, add]));
+    box.appendChild(deptBox);
+    sync();
+
+    var waiting = data.grants.filter(function (g) { return g.status === 'suspended' || g.review_note; });
+    if (waiting.length) box.appendChild(U.el('p', { style: 'color:#b0601a;font-weight:600', text: '有 ' + waiting.length + ' 筆因名錄異動待你確認（暫停中的要按「重新確認」才恢復）' }));
+    var table = U.el('table', { class: 'tracking-table' });
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '帳號', '姓名', '角色', '部門', '狀態', '核准單號／原因', '指派', '操作'].map(function (h) { return U.el('th', { text: h }); }))]));
+    var tb = U.el('tbody');
+    data.grants.forEach(function (g, i) {
+      var ops = U.el('td');
+      if (g.status === 'suspended' || g.review_note) {
+        var ok = U.el('button', { class: 'btn btn-sm btn-primary', text: '重新確認' });
+        ok.addEventListener('click', async function () {
+          var ap = askApproval(g.role); if (ap === null) return;
+          if (await roleCall('/api/roles/reconfirm', Object.assign({ grant_id: g.grant_id }, ap))) reopen();
+        });
+        ops.appendChild(ok);
+      }
+      var rm = U.el('button', { class: 'btn btn-sm', text: '撤銷', style: 'margin-left:6px' });
+      rm.addEventListener('click', async function () {
+        if (!window.confirm('撤銷「' + (g.name || g.username) + '」的' + g.role_label + '？')) return;
+        if (await roleCall('/api/roles/revoke', { user_id: g.user_id, role: g.role })) reopen();
+      });
+      ops.appendChild(rm);
+      tb.appendChild(U.el('tr', {}, [U.el('td', { text: String(i + 1) }), U.el('td', { text: g.username }), U.el('td', { text: g.name || '' }), U.el('td', { text: g.role_label }),
+        U.el('td', { text: (g.departments || []).join('、') }),
+        U.el('td', { text: g.status === 'suspended' ? '暫停：' + (g.suspend_reason || '') : (g.review_note || '生效') }),
+        U.el('td', { text: [g.approval_no, g.reason].filter(Boolean).join('／') }),
+        U.el('td', { text: (g.granted_by || '') + ' ' + (g.granted_at || '').slice(0, 10) }), ops]));
+    });
+    table.appendChild(tb); makeSortable(table);
+    box.appendChild(U.el('div', { class: 'table-scroll' }, [table]));
+
+    var exp = U.el('button', { class: 'btn btn-secondary btn-sm', text: '匯出權限清單（每季覆核）' });
+    exp.addEventListener('click', function () { downloadIfAlive('/api/roles/export'); });
+    box.appendChild(exp);
+    if (data.suggestions.length) {
+      box.appendChild(U.el('details', { style: 'margin-top:10px' }, [U.el('summary', { text: '建議的主管名單（名錄裡有直屬部屬，' + data.suggestions.length + ' 位；只是建議，不會自動給權限）', style: 'cursor:pointer' }),
+        U.el('ul', {}, data.suggestions.map(function (s) { return U.el('li', { text: s.name + '（' + s.employee_id + '／' + (s.department || '') + '，直屬 ' + s.reports + ' 人）' }); }))]));
+    }
+    if (data.mismatches.length) {
+      box.appendChild(U.el('details', { style: 'margin-top:10px' }, [U.el('summary', { text: '負責人部門與弱點負責單位不一致（' + data.mismatches.length + ' 組；個人待辦歸負責人、部門報表歸負責單位）', style: 'cursor:pointer' }),
+        U.el('ul', {}, data.mismatches.map(function (x) { return U.el('li', { text: x.owner + '（名錄：' + x.owner_department + '）的弱點掛在 ' + x.finding_department + '，' + x.count + ' 筆' }); }))]));
+    }
+    UI.openModal('角色設定', box, { sticky: true, wide: true });
   }
 
   // ---- Email／SMTP 設定（Super Admin）：伺服器端寄信設定，存 DB、免重部署 ----
@@ -3719,7 +3971,7 @@
       var r = await fetch('/api/cases/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ data: data, overwrite: ow.checked, apply: apply }) });
       var j = await r.json().catch(function () { return {}; });
-      if (!r.ok) { res.innerHTML = ''; res.appendChild(U.el('p', { text: '✗ ' + (j.detail || ('失敗 ' + r.status)), style: 'color:#c0392b' })); bApply.disabled = true; return; }
+      if (!r.ok) { res.innerHTML = ''; res.appendChild(U.el('p', { text: '✗ ' + (j.detail || ('失敗 ' + r.status)), style: 'color:#c0392b' })); bApply.disabled = true; refreshAutoMailAlert(); return; }
       res.innerHTML = '';
       if (j.backup_source_file !== j.here_source_file) {
         res.appendChild(U.el('p', { style: 'color:#b9770e', text: '⚠ 兩台的資料檔不同（備份檔：' + (j.backup_source_file || '?') + '；這台：' + (j.here_source_file || '?') + '），對不到的會比較多。' }));
@@ -3841,7 +4093,7 @@
   }
 
   // ---- 一鍵發送（Super Admin／部門窗口）：伺服器端寄催辦信。先預覽計畫，確認才寄 ----
-  async function openSendReminders() {
+  async function openSendReminders(notice) {
     var data;
     try { data = await jget('/api/send-reminders/preview?' + qd()); }
     catch (e) {
@@ -3849,6 +4101,11 @@
       UI.toast(st ? '需最高權限或部門窗口才能發送' : '讀取失敗', 'error'); return;
     }
     var box = U.el('div');
+    if (typeof notice === 'string') showSendError(box, notice);   // 按鈕事件也會傳參數進來，只認文字
+    (data.recent_runs || []).slice(0, 3).forEach(function (r) {
+      var h = mailHead(r, mailNormal(r));
+      box.appendChild(U.el('div', { class: 'empty-hint', style: 'margin:2px 0;text-align:left;color:' + h.color, text: '最近寄送 ' + fmtMin(r.at) + '　' + h.text }));
+    });
     var plan = data.plan || [];
     var sendable = plan.filter(function (p) { return p.mode !== 'skip'; });
     var days0 = (plan[0] && plan[0].days) || data.dunning_days;
@@ -3921,32 +4178,38 @@
     var sending = false;
     var sendBtn = U.el('button', { class: 'btn btn-primary', text: '確認寄出' });
     if (blocked) { sendBtn.disabled = true; sendBtn.title = '需先設定並啟用寄信'; }
+    var req = newMailReq(data.last_run_id);
     sendBtn.addEventListener('click', async function () {
-      if (sending || blocked) return;
+      if (sending || blocked || req.lock) return;
       var owners = Object.keys(checks).filter(function (k) { return checks[k].checked; });
       if (!owners.length) { UI.toast('請至少勾選一位', 'error'); return; }
       if (!confirm('確認寄出催辦信給 ' + owners.length + ' 位負責人？')) return;
-      sending = true; sendBtn.disabled = true; sendBtn.textContent = '寄送中…';
+      var first = !req.tried; req.tried = true;
+      sending = true; sendBtn.disabled = true; sendBtn.textContent = '寄送中…'; result.innerHTML = '';
       try {
-        var r = await fetch('/api/send-reminders?' + qd(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ owners: owners, department: data.scope && data.scope !== '全部' ? data.scope : null }) });
+        var r = await fetch('/api/send-reminders?' + qd(), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ owners: owners, department: data.scope && data.scope !== '全部' ? data.scope : null, request_id: req.id, expected_last_run_id: req.expected }) });
         var j = await r.json().catch(function (e) { if (r.ok) throw e; return {}; });
-        result.innerHTML = '';
-        if (!r.ok) {
-          showSendError(result, j.detail || '寄送失敗');
-          sendBtn.disabled = false; sendBtn.textContent = '寄送失敗，請先確認寄送紀錄'; return;
-        }
-        result.appendChild(U.el('div', { class: 'scope-info' + (j.failed > 0 ? '' : ''), style: 'font-weight:600' }, [U.el('span', { text:
-          '完成：寄出 ' + j.sent + '　轉窗口 ' + j.fallback + '　略過 ' + j.skipped + '　失敗 ' + j.failed })]));
+        if (!r.ok) throw mailError(r, j, '寄送失敗');
+        var head = mailHead(j, '完成：寄出 ' + j.sent + '　轉窗口 ' + j.fallback + '　略過 ' + j.skipped + '　' + mailFails(j));
+        result.appendChild(U.el('div', { class: 'scope-info', style: 'font-weight:600;color:' + head.color }, [U.el('span', { text: head.text + (j.replayed ? '（沒有重寄，這是同一次寄送的結果）' : '') })]));
+        var active = head.state === 'sending';
         (j.details || []).forEach(function (d) {
-          var txt = d.mode === 'skip' ? (d.owner + '：略過（' + (d.error || '查無信箱') + '）')
-                  : d.error ? (d.owner + '：失敗 ' + d.error)
-                  : (d.owner + ' → ' + d.to + (d.mode === 'fallback' ? '（轉窗口）' : ''));
-          result.appendChild(U.el('div', { class: 'empty-hint', style: 'margin:2px 0;color:' + (d.error ? '#c0392b' : '#445'), text: txt }));
+          var sent = d.status === 'ok' || d.status === 'confirmed' || d.status === 'partial';
+          var txt = d.owner + '：' + mailStatusText(d.status, active) +
+            (sent ? ' → ' + d.to + (d.mode === 'fallback' ? '（轉窗口）' : '') : '') +
+            (d.status === 'skip' ? '（' + (d.error || '查無信箱') + '）' : (mailNote(d) ? '　' + mailNote(d) : ''));
+          result.appendChild(U.el('div', { class: 'empty-hint', style: 'margin:2px 0;color:' + (d.status === 'ok' || d.status === 'confirmed' ? '#445' : '#c0392b'), text: txt }));
         });
-        UI.toast(j.failed > 0 ? ('有 ' + j.failed + ' 封失敗') : ('已寄出 ' + j.sent + ' 封'), j.failed > 0 ? 'error' : 'success');
+        mailToast(j, '已寄出 ' + j.sent + ' 封');
         warnRecordPending(j, result);
-        sendBtn.textContent = '已寄出';
-      } catch (e) { UI.toast('寄送時發生錯誤', 'error'); sendBtn.disabled = false; sendBtn.textContent = '確認寄出'; }
+        mailAfter(req, j);
+        sendBtn.disabled = !!req.lock; sendBtn.textContent = req.lock || '確認寄出';
+      } catch (e) {
+        if (e.code === 'stale_view') { openSendReminders(MAIL_STALE); return; }
+        await mailSendFailed(req, e, first, result);
+        sendBtn.disabled = !!req.lock;
+        sendBtn.textContent = req.lock || (e.code === 'busy_before_send' ? '確認寄出' : '寄送失敗，請先確認寄送紀錄');
+      }
       finally { sending = false; }
     });
     UI.openModal('一鍵發送（催辦信）', box, { footer: sendBtn, sticky: true, wide: true });
@@ -3994,11 +4257,12 @@
     var tb = U.el('tbody');
     var modeLabel = { send: '寄本人', fallback: '轉窗口', skip: '略過', weekly: '每週', inventory: '自動·盤點週報', dunning: '自動·到期催辦', test: '測試（改寄）', alert: '自動·失敗告警' };
     rows.forEach(function (m) {
-      var tr = U.el('tr', { class: (m.status === 'failed' ? 'row-overdue' : '') });
+      var tr = U.el('tr', { class: (['failed', 'uncertain', 'pending', 'sending'].indexOf(m.status) >= 0 ? 'row-overdue' : '') });
       cols.forEach(function (c) {
         var v = m[c[0]];
         if (c[0] === 'sent_at') v = fmtMin(v);
         if (c[0] === 'mode') v = modeLabel[v] || v;
+        if (c[0] === 'status') v = m.status === 'sending' ? '寄送中或不確定' : mailStatusText(m.status);   // 紀錄沒有輪狀態可判斷
         var td = U.el('td', { text: v == null ? '' : String(v) });
         if (c[0] === 'error' || c[0] === 'to') { td.style.whiteSpace = 'normal'; td.style.textAlign = 'left'; }
         tr.appendChild(td);
@@ -4013,14 +4277,20 @@
   // ---- 每週自動寄信排程（Super Admin；2026-10-27）：設定／預覽／紀錄 三個頁籤，不做一頁到底 ----
   // 以前的「每週一 08:00 自動寄」其實沒有任何排程在跑；現在由伺服器內建排程負責，這裡是它的控制台。
   var AM_WEEKDAYS = ['週一', '週二', '週三', '週四', '週五', '週六', '週日'];
-  var AM_STATUS = { sent: '本週已寄出', test: '本週已用測試模式寄出', running: '本週寄送中', missed: '本週漏寄', error: '本週寄送出錯（未寄出）',
+  var AM_STATUS = { sent: '本週已寄出', test: '本週已用測試模式寄出', running: '本週寄送中', missed: '本週漏寄', error: '本週寄送出錯（寄出狀況請看寄送紀錄）',
     retry: '本週寄不出，補寄截止前每 10 分鐘自動重試', interrupted: '本週寄送中斷（未自動重寄，請看發信紀錄）' };
   var AM_TRIGGER = { schedule: '排程', run_now: '立即寄出', test_run: '完整測試' };
   async function amSend(method, url, body) {
-    var r = await fetch(url, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
-    var j = await r.json().catch(function () { return {}; });
-    if (!r.ok) { var e = new Error(j.detail || ('HTTP ' + r.status)); e.status = r.status; throw e; }
+    var r;
+    try { r = await fetch(url, { method: method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }); }
+    catch (x) { throw new Error(MAIL_NET); }       // 沒有 status＝網路中斷
+    var j = await r.json().catch(function () { if (r.ok) throw new Error(MAIL_NET); return {}; });
+    if (!r.ok) throw mailError(r, j, '伺服器發生錯誤');
     return j;
+  }
+  function amWeekStatus(d) {
+    if (d.this_week_status === 'running' && d.this_week_stale) return '本週寄送停住了（寄出狀況請看寄送紀錄）';
+    return AM_STATUS[d.this_week_status] || '本週寄送狀況請看寄送紀錄';
   }
   function amEmails(text) { return String(text || '').split(/[,;\s]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
   function amBadEmails(list) { return list.filter(function (x) { return !/^[^@\s,;<>"']+@[^@\s,;<>"']+\.[^@\s,;<>"']+$/.test(x); }); }
@@ -4098,6 +4368,7 @@
     try { data = await jget('/api/auto-mail'); }
     catch (e) { UI.toast('讀取失敗（需最高權限）', 'error'); return; }
     var box = U.el('div');
+    var nowReq = newMailReq(data.last_run_id), nowNotice = '';   // 「立即寄出」這個視窗的寄送狀態
     UI.openModal('自動寄信排程（Super Admin）', box, { sticky: true, wide: true });
     function myTestAddr() { var s = data.settings || {}; return (s.test_addresses && s.test_addresses.length) ? s.test_addresses.join(', ') : (data.my_email || ''); }
     function redraw(d) { if (d) data = d; box.innerHTML = ''; build(); }
@@ -4108,7 +4379,7 @@
       var s = data.settings || {}; var wrap = U.el('div');
       var line = '伺服器現在時間：' + fmtMin(data.server_now) + '（' + (data.server_tz || '') + '）　·　' +
         (s.enabled ? ('下次寄送：' + (data.next_run ? data.next_run.replace('T', ' ') : '—')) : '排程未開啟') +
-        (data.this_week_status ? '　·　' + (AM_STATUS[data.this_week_status] || data.this_week_status) : '') +
+        (data.this_week_status ? '　·　' + amWeekStatus(data) : '') +
         '';
       wrap.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left' }, [U.el('span', { text: line })]));
       if ((data.alerts || []).length) wrap.appendChild(amAlertBox(data.alerts));
@@ -4281,15 +4552,18 @@
       var bNow = U.el('button', { class: 'btn btn-primary', text: '立即寄出一次' });
       tools.appendChild(bSample); tools.appendChild(bFull); tools.appendChild(bNow); host.appendChild(tools);
       var out = U.el('div', { style: 'margin:6px 0' }); host.appendChild(out);
+      if (nowNotice) { showSendError(out, nowNotice); nowNotice = ''; }
+      if (nowReq.lock) { bNow.disabled = true; bNow.textContent = nowReq.lock; }
       function showResult(j, title) {
         out.innerHTML = '';
-        out.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600;color:' + (j.failed || j.error ? '#c0392b' : '#1a7f4b') }, [U.el('span', { text:
-          title + '：寄出 ' + (j.sent || 0) + '　失敗 ' + (j.failed || 0) + '　略過 ' + (j.skipped || 0) + (j.error ? '　' + j.error : '') + (j.note ? '　' + j.note : '') })]));
+        var active = mailState(j) === 'sending';
+        out.appendChild(mailLine(j, title + '：', '寄出 ' + (j.sent || 0) + '　' + mailFails(j) + '　略過 ' + (j.skipped || 0) + (j.error ? '　' + j.error : '') + (j.note ? '　' + j.note : '') +
+          (j.replayed ? '（沒有重寄，這是同一次寄送的結果）' : '')));
         if ((j.details || []).length) out.appendChild(amTable([
           ['項次', function (d, i) { return i + 1; }], ['部門', function (d) { return d.department; }],
           ['種類', function (d) { return d.kind === 'inventory' ? '盤點週報' : '到期催辦'; }], ['對象', function (d) { return d.label; }],
-          ['寄到', function (d) { return d.to; }], ['結果', function (d) { return d.status === 'ok' ? '成功' : d.status === 'skip' ? '略過' : d.status === 'partial' ? '部分收件人被拒' : '失敗'; }],
-          ['說明', function (d) { return d.error || ''; }]], j.details));
+          ['寄到', function (d) { return d.status === 'pending' ? '' : d.to; }], ['結果', function (d) { return mailStatusText(d.status, active); }],
+          ['說明', mailNote]], j.details));
       }
       // 測試收件人：自己填，可多個；預設帶本人信箱
       function askAddr(title, extra, onGo) {
@@ -4316,39 +4590,53 @@
           if (sel && !sel.value) { UI.toast('請選部門', 'error'); return; }
           go.disabled = true; go.textContent = '寄送中…'; err.innerHTML = '';
           try { await onGo(list, sel && sel.value); UI.closeModal(); }
-          catch (e) { showSendError(err, e.message); go.disabled = false; go.textContent = '寄出'; }
+          catch (e) { showSendError(err, e.status ? e.message : MAIL_NET + '，請先看寄送紀錄'); go.disabled = false; go.textContent = '寄出'; }
         });
         UI.openModal(title, fb, { footer: go, stack: true, sticky: true });
       }
       bSample.addEventListener('click', function () {
         askAddr('先寄一份給我（測試）', 'dept', async function (list, dept) {
           var j = await amSend('POST', '/api/auto-mail/test', { to: list, department: dept });
-          showResult(j, '範例測試（' + dept + '）'); UI.toast('已寄出測試信 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
+          showResult(j, '範例測試（' + dept + '）'); mailToast(j, '已寄出測試信 ' + (j.sent || 0) + ' 封'); warnRecordPending(j, out);
         });
       });
       bFull.addEventListener('click', function () {
         askAddr('完整測試寄送', '會把正式的 ' + (tt.mails || 0) + ' 封全部改寄到這些信箱（主旨加 [測試]、開頭註明正式收件人與 CC）。不會佔用本週，週一正式寄送照常。', async function (list) {
           var j = await amSend('POST', '/api/auto-mail/test-run', { to: list });
-          showResult(j, '完整測試寄送'); UI.toast('測試寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
+          showResult(j, '完整測試寄送'); mailToast(j, '測試寄出 ' + (j.sent || 0) + ' 封'); warnRecordPending(j, out);
         });
       });
       bNow.addEventListener('click', async function () {
+        if (nowReq.lock) return;
         var msg = (pv.test_mode ? '【測試模式】' + (tt.mails || 0) + ' 封全部改寄到 ' + (pv.test_addresses || []).join('、') :
           '確認現在正式寄出 ' + (tt.mails || 0) + ' 封？（盤點週報 ' + (tt.inventory || 0) + '、到期催辦 ' + (tt.dunning || 0) + '）') +
           '\n寄出後本週排程就不會再寄。';
         if (!confirm(msg)) return;
+        var first = !nowReq.tried; nowReq.tried = true;
         bNow.disabled = true; bNow.textContent = '寄送中…'; out.innerHTML = '';
+        function body(force) {
+          var b = { confirm: true, request_id: nowReq.id, expected_last_run_id: nowReq.expected };
+          if (force) b.force = true;
+          return b;
+        }
         try {
           var j;
-          try { j = await amSend('POST', '/api/auto-mail/run-now', { confirm: true }); }
+          try { j = await amSend('POST', '/api/auto-mail/run-now', body()); }
           catch (e) {
-            if (e.status !== 409 || !confirm(e.message + '\n\n確定要「強制」再寄一次？')) throw e;
-            j = await amSend('POST', '/api/auto-mail/run-now', { confirm: true, force: true });
+            if (!(e.status === 409 && e.can_force && confirm(e.message + '\n\n確定要「強制」再寄一次？'))) throw e;
+            j = await amSend('POST', '/api/auto-mail/run-now', body(true));
           }
-          showResult(j, '立即寄出'); UI.toast('寄出 ' + (j.sent || 0) + ' 封', j.failed ? 'error' : 'success'); warnRecordPending(j, out);
-          data = await jget('/api/auto-mail'); refreshBanner();   // 本週狀態／下次寄送跟著更新
-        } catch (e) { showSendError(out, e.message); }
-        finally { bNow.disabled = false; bNow.textContent = '立即寄出一次'; }
+          showResult(j, '立即寄出'); mailToast(j, '寄出 ' + (j.sent || 0) + ' 封'); warnRecordPending(j, out);
+          mailAfter(nowReq, j);
+          try { data = await jget('/api/auto-mail'); refreshBanner(); } catch (x) { }   // 本週狀態／下次寄送跟著更新
+        } catch (e) {
+          if (e.code === 'stale_view') {   // 別人剛寄過：整個畫面重新載入
+            try { var fresh = await jget('/api/auto-mail'); nowReq.expected = fresh.last_run_id; nowNotice = MAIL_STALE; redraw(fresh); return; }
+            catch (x) { }
+          }
+          await mailSendFailed(nowReq, e, first, out);
+        }
+        finally { bNow.disabled = !!nowReq.lock; bNow.textContent = nowReq.lock || '立即寄出一次'; }
       });
 
       if (!jobs.length) { host.appendChild(U.el('p', { class: 'empty-hint', text: '目前沒有要寄的信（請到「設定」勾選部門）。' })); return; }
@@ -4391,22 +4679,45 @@
     function renderLog(host) {
       var st = data.state || {};
       var lr = st.last_run;
-      host.appendChild(U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600' }, [U.el('span', { text: lr ?
-        ('最近一次正式寄送：' + fmtMin(lr.at) + '（' + (AM_TRIGGER[lr.trigger] || lr.trigger) + (lr.test_mode ? '，測試模式' : '') + '）寄出 ' + lr.sent + '　失敗 ' + lr.failed + '　略過 ' + lr.skipped + (lr.error ? '　' + lr.error : ''))
-        : '尚未正式寄送過。' })]));
+      var lrText = lr && '寄出 ' + lr.sent + '　' + mailFails(lr) + '　略過 ' + lr.skipped + (lr.error ? '　' + lr.error : '');
+      var lrWho = lr && '最近一次正式寄送：' + fmtMin(lr.at) + '（' + (AM_TRIGGER[lr.trigger] || '其他方式') + (lr.test_mode ? '，測試模式' : '') + '）';
+      host.appendChild(lr ? mailLine(lr, lrWho, lrText)
+        : U.el('div', { class: 'scope-info', style: 'text-align:left;font-weight:600' }, [U.el('span', { text: '尚未正式寄送過。' })]));
+      // 升版前的舊紀錄沒有 run_status：新欄位留空
+      function runStatus(r) {
+        if (!r.run_status) return '';
+        var s = mailState(r);
+        var t = s === 'sending' ? '寄送中' : s === 'incomplete' ? '寄送未完成' : mailBad(r) > 0 ? '有失敗' : '完成';
+        return U.el('span', { style: 'color:' + mailHead(r, '').color, text: t });
+      }
       var hist = st.history || [];
       function showRun(r) {
-        UI.openModal(fmtMin(r.at) + ' ' + (AM_TRIGGER[r.trigger] || r.trigger), amTable([
+        var b = U.el('div');
+        if (r.run_status) b.appendChild(mailLine(r, '', mailNormal(r)));
+        b.appendChild(amTable([
           ['項次', function (x, i) { return i + 1; }], ['部門', function (x) { return x.department; }], ['種類', function (x) { return x.kind_label; }],
-          ['寄出', function (x) { return x.sent; }], ['失敗', function (x) { return x.failed; }], ['略過', function (x) { return x.skipped; }]], r.summary || []), { stack: true, sticky: true, wide: true });
+          ['寄出', function (x) { return x.sent; }], ['失敗', function (x) { return x.failed; }], ['部分被拒', function (x) { return x.partial || 0; }], ['略過', function (x) { return x.skipped; }]], r.summary || []));
+        UI.openModal(fmtMin(r.at) + ' ' + (AM_TRIGGER[r.trigger] || '其他方式'), b, { stack: true, sticky: true, wide: true });
+        if (!r.run_status) return;
+        jget('/api/mail-runs/' + r.run_id).then(function (run) {   // 逐封狀態（含未寄、不確定）
+          var active = mailState(run) === 'sending';
+          function part(x, i) { return String(x.item_key || '').split('｜')[i] || ''; }
+          b.appendChild(amTable([
+            ['項次', function (x, i) { return i + 1; }], ['部門', function (x) { return part(x, 0); }],
+            ['種類', function (x) { return part(x, 1) === 'inventory' ? '盤點週報' : '到期催辦'; }], ['對象', function (x) { return part(x, 2) || x.owner; }],
+            ['寄到', function (x) { return x.status === 'pending' ? '' : x.to; }], ['結果', function (x) { return mailStatusText(x.status, active); }],
+            ['說明', mailNote]], run.details || []));
+        }).catch(function () { b.appendChild(U.el('p', { class: 'empty-hint', text: '逐封明細讀取失敗' })); });
       }
       host.appendChild(U.el('div', { style: 'margin:12px 0 4px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '寄送歷史（最近 30 次，含測試）' })]));
       if (hist.length) host.appendChild(amTable([
         ['項次', function (r, i) { return 'H' + (i + 1); }], ['時間', function (r) { return fmtMin(r.at); }],
-        ['週', function (r) { return r.week; }], ['方式', function (r) { return (AM_TRIGGER[r.trigger] || r.trigger) + (r.test_mode && r.trigger !== 'test_run' ? '（測試模式）' : ''); }],
-        ['執行者', function (r) { return r.by || ''; }],
+        ['週', function (r) { return r.week; }], ['方式', function (r) { return (AM_TRIGGER[r.trigger] || '其他方式') + (r.test_mode && r.trigger !== 'test_run' ? '（測試模式）' : ''); }],
+        ['執行者', function (r) { return r.by || ''; }], ['狀態', runStatus],
         ['寄出', function (r) { return amLink(r.sent, function () { showRun(r); }); }], ['失敗', function (r) { return r.failed; }],
-        ['略過', function (r) { return r.skipped; }], ['錯誤', function (r) { return r.error || ''; }]], hist));
+        ['部分被拒', function (r) { return r.partial || 0; }], ['略過', function (r) { return r.skipped; }], ['未寄', function (r) { return r.run_status ? r.pending : ''; }],
+        ['不確定', function (r) { return r.run_status ? r.uncertain : ''; }],
+        ['寄送中', function (r) { return r.run_status ? r.in_flight || 0 : ''; }], ['錯誤', function (r) { return r.error || ''; }]], hist));
       else host.appendChild(U.el('p', { class: 'empty-hint', text: '尚無紀錄。' }));
       var missed = st.missed || [];
       host.appendChild(U.el('div', { style: 'margin:14px 0 4px;font-weight:700;color:#c0392b' }, [U.el('span', { text: '漏寄（' + missed.length + '）' })]));
@@ -4469,14 +4780,26 @@
     function updDomWarn() { domWarn.textContent = doms.value.trim() ? '（手動新增名錄、群組信箱、部門窗口只能用這些網域）' : '⚠ 空白＝不限制網域，手動新增可能打錯成外部信箱'; domWarn.style.color = doms.value.trim() ? '' : '#c0392b'; }
     doms.addEventListener('input', updDomWarn); updDomWarn();
     box.appendChild(U.el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap' }, [doms, domWarn]));
+    // 資料庫備份卡住（P15-A）：刪批、還原、開機轉換前的備份連續沒有進度就中斷並通知
+    box.appendChild(U.el('div', { style: 'margin:14px 0 6px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '備份卡住多久就中斷' })]));
+    var bstall = U.el('input', { type: 'number', min: '0', max: '86400', value: String(cfg.backup_stall_seconds == null ? 120 : cfg.backup_stall_seconds) }); bstall.style.cssText = FS;
+    var bover = !!cfg.backup_stall_env_override;   // 環境變數蓋掉時：唯讀、顯示實際值、儲存不送這欄
+    if (bover) { bstall.value = String(cfg.backup_stall_seconds_effective); bstall.readOnly = true; bstall.style.background = '#eef1f4'; }
+    box.appendChild(U.el('div', { style: 'display:flex;gap:10px;align-items:center' }, [bstall, U.el('span', { class: 'empty-hint', style: 'margin:0', text: '秒（備份連續這麼久沒有進度就中斷、這次不動資料；不看總時間。0＝一直等；預設 120。開機資料轉換最多只等 120 秒。伺服器有設 WEBVULN_BACKUP_STALL_SECONDS 時以它為準）' })]));
+    if (bover) box.appendChild(U.el('div', { style: 'margin-top:4px;color:#b9770e;font-weight:700', text: '伺服器設定覆蓋中：實際值 ' + cfg.backup_stall_seconds_effective + ' 秒' }));
+    box.appendChild(U.el('div', { style: 'margin:14px 0 6px;font-weight:700;color:#1a7f4b' }, [U.el('span', { text: '備份卡住告警信間隔' })]));
+    var brep = U.el('input', { type: 'number', min: '1', max: '720', value: String(cfg.backup_alert_repeat_hours || 24) }); brep.style.cssText = FS;
+    box.appendChild(U.el('div', { style: 'display:flex;gap:10px;align-items:center' }, [brep, U.el('span', { class: 'empty-hint', style: 'margin:0', text: '小時內只寄一次（畫面上方的告警也顯示這麼久；寄給「自動寄信排程」的告警收件人，沒設就寄最高管理員帳號信箱；1～720，預設 24）' })]));
     var save = U.el('button', { class: 'btn btn-primary btn-sm', text: '儲存', style: 'margin-top:8px' });
     save.addEventListener('click', async function () {
       var r = await fetch('/api/general-settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ session_ttl_hours: parseInt(ttl.value, 10) || 12, submit_stale_days: parseInt(stale.value, 10) || 14,
           confirm_stale_days: parseInt(cstale.value, 10) || 14, directory_stale_days: parseInt(dstale.value, 10) || 35,
+          backup_stall_seconds: bover ? undefined : (String(bstall.value).trim() === '' ? 120 : Number(bstall.value)),
+          backup_alert_repeat_hours: parseInt(brep.value, 10) || 24,
           allowed_email_domains: doms.value }) });
       var j = await r.json().catch(function () { return null; });
-      if (r.ok && j) { ttl.value = String(j.session_ttl_hours); stale.value = String(j.submit_stale_days); cstale.value = String(j.confirm_stale_days); dstale.value = String(j.directory_stale_days); doms.value = (j.allowed_email_domains || []).join(', '); updDomWarn(); }
+      if (r.ok && j) { ttl.value = String(j.session_ttl_hours); stale.value = String(j.submit_stale_days); cstale.value = String(j.confirm_stale_days); dstale.value = String(j.directory_stale_days); doms.value = (j.allowed_email_domains || []).join(', '); bstall.value = String(bover ? j.backup_stall_seconds_effective : j.backup_stall_seconds); brep.value = String(j.backup_alert_repeat_hours); updDomWarn(); }
       if (r.ok) ensureDir(true);   // 名錄過舊提醒跟著新門檻更新
       UI.toast(r.ok ? '已儲存' : ('儲存失敗：' + ((j && j.detail) || r.status)), r.ok ? 'success' : 'error');
     });
@@ -4486,16 +4809,36 @@
     box.appendChild(U.el('p', { class: 'empty-hint', text: '舊版週報：手動寄給「有開啟每週週報」的部門窗口。每週自動寄信請改用「其他功能 → 自動寄信排程」。' }));
     var runOut = U.el('span', { style: 'margin-left:10px;font-size:13px' });
     var runBtn = U.el('button', { class: 'btn btn-secondary btn-sm', text: '立即試跑一次' });
+    var wkLast = null;
+    try { wkLast = await jget('/api/send-weekly/status'); } catch (e) { }
+    var wkReq = newMailReq(wkLast && wkLast.last_run_id);
+    if (wkLast && wkLast.run && mailState(wkLast.run) !== 'done') runOut.appendChild(mailLine(wkLast.run, '上次週報', ''));
+    function wkShow(j) {
+      var ok = mailState(j) === 'done' && !(mailBad(j) > 0);
+      var h = mailHead(j, '寄出 ' + j.sent + '　略過 ' + j.skipped + '　' + mailFails(j));
+      runOut.textContent = (ok ? '✅ ' : '⚠️ ') + h.text + (j.replayed ? '（沒有重寄，這是同一次寄送的結果）' : '');
+      runOut.style.color = h.color;
+    }
     runBtn.addEventListener('click', async function () {
+      if (wkReq.lock) return;
       if (!window.confirm('立即寄一次每週週報給所有「有開啟」的部門窗口？')) return;
-      runOut.textContent = '寄送中…'; runOut.style.color = '#666';
+      var first = !wkReq.tried; wkReq.tried = true;
+      runBtn.disabled = true; runOut.textContent = '寄送中…'; runOut.style.color = '#666';
       try {
-        var r = await fetch('/api/send-weekly', { method: 'POST' });
-        var j = await r.json();
-        if (!r.ok) { runOut.textContent = '⚠️ ' + (j.detail || '失敗'); runOut.style.color = '#c0392b'; return; }
-        runOut.textContent = '✅ 寄出 ' + j.sent + '　略過 ' + j.skipped + '　失敗 ' + j.failed; runOut.style.color = '#1a7f4b';
+        var r = await fetch('/api/send-weekly', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ request_id: wkReq.id, expected_last_run_id: wkReq.expected }) });
+        var j = await r.json().catch(function (e) { if (r.ok) throw e; return {}; });
+        if (!r.ok) throw mailError(r, j, '寄送失敗');
+        wkShow(j);
         warnRecordPending(j, runOut);
-      } catch (e) { runOut.textContent = '試跑失敗'; runOut.style.color = '#c0392b'; }
+        mailAfter(wkReq, j);
+      } catch (e) {
+        runOut.textContent = '';
+        if (e.code === 'stale_view') {
+          try { wkReq.expected = (await jget('/api/send-weekly/status')).last_run_id; } catch (x) { }
+          showSendError(runOut, MAIL_STALE);
+        } else await mailSendFailed(wkReq, e, first, runOut);
+      }
+      runBtn.disabled = !!wkReq.lock; runBtn.textContent = wkReq.lock || '立即試跑一次';
     });
     box.appendChild(U.el('div', { style: 'display:flex;align-items:center' }, [runBtn, runOut]));
     UI.openModal('系統設定（Super Admin）', box, { sticky: true });
@@ -4572,6 +4915,7 @@
     var cSys = card('權限與系統（Super Admin）');
     item(cSys, '員工名錄', '名錄、群組信箱、匯入 AD 名單與上次結果', function () { openDirectoryAdmin(false); });
     item(cSys, '帳號與權限', '登入帳號的角色、部門、信箱', openUserAdmin);
+    item(cSys, '角色設定', '管理員、全公司唯讀、主管、部門窗口；暫停待確認與清單匯出', openRoleAdmin);
     item(cSys, 'AD 登入設定', 'LDAP／員編／測試連線', openAdSettings);
     item(cSys, '系統設定', '登入時數等一般設定（需登入）', openGeneralSettings);
   }
@@ -4868,7 +5212,7 @@
             ], '未結趨勢（每次匯入）');
           }).catch(function () { });
           if (s.change && s.change.has_prev) {
-            c.appendChild(U.el('p', { class: 'empty-hint', text: '本期變化（本批 vs 上批）：新增 ' + s.change.new + '、解決 ' + s.change.resolved + '，淨變化 ' + (s.change.delta > 0 ? '+' : '') + s.change.delta + '。' }));
+            c.appendChild(U.el('p', { class: 'empty-hint', text: '本期變化（本批 vs 上批）：新增 ' + s.change.new + '、解決 ' + s.change.resolved + (s.change.moved_in || s.change.moved_out ? '、換人移入 ' + s.change.moved_in + '、換人移出 ' + s.change.moved_out : '') + '，淨變化 ' + (s.change.delta > 0 ? '+' : '') + s.change.delta + '。' }));
           }
 
       } },
@@ -5030,7 +5374,7 @@
           if (ok !== '刪除') return;
           var r = await fetch('/api/batches/' + b.id, { method: 'DELETE' });
           var j = await r.json().catch(function () { return {}; });
-          if (!r.ok) { UI.toast('刪除失敗：' + (j.detail || r.status), 'error'); return; }
+          if (!r.ok) { UI.toast('刪除失敗：' + (j.detail || r.status), 'error'); refreshAutoMailAlert(); return; }
           UI.toast('已刪除；資料庫備份在 ' + (j.db_backup || '（無）'), 'success');
           UI.closeModal(); if (onDone) onDone();
         });
@@ -5312,6 +5656,7 @@
     var a = U.el('a', { href: url, download: (title || '弱點清單').replace(/[\\\/:*?"<>|]/g, '_') + '.csv' });
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    if (UI && UI.logExport) UI.logExport('csv', title || '弱點清單', rows.length);
     if (UI && UI.toast) UI.toast('已匯出此清單 CSV', 'success');
   }
 
@@ -5547,7 +5892,8 @@
       + ((s.change && s.change.has_prev) ? ('<div class="block"><b>本週變化（本批 vs 上批）</b><br>'
           + kv('上批未結', s.change.prev) + kv('本批未結', s.change.now)
           + kv('淨變化', (s.change.delta > 0 ? '+' : '') + s.change.delta)
-          + kv('本週新增', s.change.new) + kv('本週解決', s.change.resolved) + '</div>') : '')
+          + kv('本週新增', s.change.new) + kv('本週解決', s.change.resolved)
+          + (s.change.moved_in || s.change.moved_out ? kv('換人移入', s.change.moved_in) + kv('換人移出', s.change.moved_out) : '') + '</div>') : '')
       + cmpPrintBlock(esc)
       + '<div class="block"><b>本期概況（未結案）</b><br>'
       + kv('未結案', s.unresolved) + kv('逾期', s.overdue) + kv('如期', s.on_track)
@@ -5573,7 +5919,9 @@
       + tbl('待追查（聲稱申請或完成，來源未反映）', s.flagged_list || [])
       + tbl('逾期清單', s.overdue_list)
       + '<p class="muted" style="margin-top:16px">結論以資安 Excel 為準；「處理進度」為管理人追蹤標註。</p>'
+      + UI.watermarkHtml()
       + '</body></html>';
+    UI.logExport('print', '主管週報 範圍=' + scope, (s.overdue_list || []).length + (s.need_apply_list || []).length);
     var w = window.open('', '_blank');
     if (!w) { UI.toast('瀏覽器擋了新視窗，請允許彈出視窗後再試', 'error'); return; }
     w.document.open(); w.document.write(html); w.document.close();
@@ -5620,7 +5968,9 @@
       + '<h3>本期新結案' + (close ? '（' + esc(close.new_closed) + '）' : '') + '</h3>'
       + (closerRows ? ('<table><thead><tr><th>結案人</th><th>結案數</th></tr></thead><tbody>' + closerRows + '</tbody></table>') : '<p class="muted">本期無新結案或尚無上一批可比。</p>')
       + '<p class="muted" style="margin-top:16px">結論以資安 Excel 為準。</p>'
+      + UI.watermarkHtml()
       + '</body></html>';
+    UI.logExport('print', '季度總覽 範圍=' + scope, s.unresolved || 0);
     var w = window.open('', '_blank');
     if (!w) { UI.toast('瀏覽器擋了新視窗，請允許彈出視窗後再試', 'error'); return; }
     w.document.open(); w.document.write(html); w.document.close();
@@ -5629,7 +5979,130 @@
 
   // ===== 左側第二大項「承辦管線」（與「總覽」並列，綠色），底下放全部新功能 =====
   // 架構＝四個角度：看（負責人追蹤）／做（到期倒數）／報（主管週報，含一鍵發送）／查（查核：結案稽核＋對帳健檢＋資料缺口）
+  // ---- 查同部門落點（W23）：先給條件才查；只有落點欄位、不能匯出 ----
+  function renderDeptQueryInto(host) {
+    host.innerHTML = '';
+    host.appendChild(U.el('p', { class: 'empty-hint', text: '查 ' + (me.department || '') + ' 的弱點落點（含同事名下）。先輸入條件（IP、弱點名稱、負責人，至少 2 個字，空格分隔多字）。每次查詢會留紀錄；不提供匯出。' }));
+    var inp = U.el('input', { type: 'search', placeholder: '例：10.30.5  或  段譽 openssl', style: 'width:360px;max-width:100%;padding:8px 10px;border:1px solid #cdd5dd;border-radius:8px;font-size:15px;margin-right:8px' });
+    var go = U.el('button', { class: 'btn btn-primary btn-sm', text: '查詢' });
+    var box = U.el('div', { style: 'margin-top:12px;overflow:auto' });
+    host.appendChild(U.el('div', {}, [inp, go])); host.appendChild(box);
+    var cols = [['host', 'IP'], ['port', '埠號'], ['name', '弱點名稱'], ['severity', '嚴重度'], ['owner', '負責人'], ['effective_due', '到期日'], ['progress', '進度'], ['close_status', '結案狀態']];
+    var rows = [], sortKey = 'effective_due', asc = true;
+    function draw() {
+      box.innerHTML = '';
+      if (!rows.length) { box.appendChild(U.el('p', { class: 'empty-hint', text: '查無符合的弱點。' })); return; }
+      rows.sort(function (a, b) { var x = String(a[sortKey] || ''), y = String(b[sortKey] || ''); return (x < y ? -1 : x > y ? 1 : 0) * (asc ? 1 : -1); });
+      var t = U.el('table', { class: 'tracking-table' });
+      t.appendChild(U.el('thead', {}, [U.el('tr', {}, [U.el('th', { text: '項次' })].concat(cols.map(function (c) {
+        var th = U.el('th', { text: c[1] + (sortKey === c[0] ? (asc ? ' ▲' : ' ▼') : ''), style: 'cursor:pointer' });
+        th.addEventListener('click', function () { asc = sortKey === c[0] ? !asc : true; sortKey = c[0]; draw(); });
+        return th; })))]));
+      t.appendChild(U.el('tbody', {}, rows.map(function (r, i) {
+        return U.el('tr', {}, [U.el('td', { text: String(i + 1) })].concat(cols.map(function (c) { return U.el('td', { text: String(r[c[0]] || '') }); })));
+      })));
+      box.appendChild(U.el('p', { class: 'empty-hint', text: '共 ' + rows.length + ' 筆' })); box.appendChild(t);
+    }
+    async function run() {
+      box.innerHTML = '';
+      var r = await fetch('/api/dept-query?q=' + encodeURIComponent(inp.value.trim()), { cache: 'no-store' });
+      var j = await r.json().catch(function () { return {}; });
+      if (!r.ok) { box.appendChild(U.el('p', { class: 'empty-hint', style: 'color:#c0392b', text: j.detail || ('查詢失敗 ' + r.status) })); return; }
+      rows = j.items; draw();
+    }
+    go.addEventListener('click', run);
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') run(); });
+  }
+
+  async function renderMineInto(host) {
+    if (!host) return;
+    host.innerHTML = '';
+    var rows;
+    try { rows = await jget('/api/findings?status=' + encodeURIComponent('未結案')); }
+    catch (e) { host.appendChild(U.el('p', { class: 'empty-hint', text: '讀不到資料，請重新整理。' })); return; }
+    var box = U.el('div'); host.appendChild(box);
+    if (!reportTable(box, '我的弱點（未結案）', rows, renderMineInto, false)) {
+      box.appendChild(U.el('p', { class: 'empty-hint', text: '目前沒有你名下的未結弱點。' }));
+    }
+  }
+
+  // 部門窗口的首頁（承辦作業）：本部門未結弱點，直接改負責人／進度、寄本部門的信
+  async function renderWorkInto(host) {
+    if (!host) return;
+    host.innerHTML = '';
+    var rows;
+    try { rows = await jget('/api/findings?status=' + encodeURIComponent('未結案')); }
+    catch (e) { host.appendChild(U.el('p', { class: 'empty-hint', text: '讀不到資料，請重新整理。' })); return; }
+    if (me.can_send) {
+      var mail = U.el('button', { class: 'btn btn-primary btn-sm', text: '寄本部門催辦信' });
+      mail.addEventListener('click', function () { openSendReminders(); });
+      host.appendChild(mail);
+    }
+    var box = U.el('div'); host.appendChild(box);
+    if (!reportTable(box, (me.department || '') + ' 承辦作業（未結案）', rows, renderWorkInto, false)) {
+      box.appendChild(U.el('p', { class: 'empty-hint', text: '本部門目前沒有未結弱點。' }));
+    }
+  }
+
+  // 弱點管理員首屏固定入口「要你處理」（沒事也要寫沒有）
+  function renderTodo() {
+    var old = document.getElementById('todo-bar'); if (old) old.parentNode.removeChild(old);
+    var main = document.querySelector('.ws-main');
+    if (!main || !me.authenticated || !me.todo) return;
+    var total = me.todo.unresolved + me.todo.roles;
+    var bar = U.el('div', { id: 'todo-bar', style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 10px;padding:10px 14px;border-radius:8px;border:1px solid ' + (total ? '#e0b070;background:#fff6e8' : '#cdd5dd;background:#f6f8fa') });
+    bar.appendChild(U.el('strong', { text: total ? '要你處理（' + total + ' 件）' : '沒有要你處理的事' }));
+    [[me.todo.unresolved, '指定負責人（' + me.todo.unresolved + ' 筆認不出）'], [me.todo.roles, '確認角色（' + me.todo.roles + ' 筆）']].forEach(function (x) {
+      if (!x[0]) return;
+      var b = U.el('button', { class: 'btn btn-primary btn-sm', text: x[1] });
+      b.addEventListener('click', function () { openRoleAdmin(); });
+      bar.appendChild(b);
+    });
+    main.insertBefore(bar, main.firstChild);
+  }
+
+  function unresolvedSection(items, reopen) {
+    var wrap = U.el('div', { style: 'margin:0 0 14px' });
+    wrap.appendChild(U.el('p', { style: 'font-weight:600;margin:4px 0;color:' + (items.length ? '#b0601a' : '#1a7f4b'),
+      text: '認不出負責人的列（' + items.length + ' 筆）' }));
+    if (!items.length) return wrap;
+    wrap.appendChild(U.el('p', { class: 'empty-hint', style: 'margin:0 0 6px', text: '同名的人超過一位、又對不到員編，這幾位本人現在都看不到這些列；原指定者已停用的列也列在這裡。指定後本人就看得到；重匯不會洗掉。' }));
+    var table = U.el('table', { class: 'tracking-table' });
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, ['項次', '工作表', '主機', '弱點', '負責人', '負責單位', '結案狀態', '指定是哪一位'].map(function (h) { return U.el('th', { text: h }); }))]));
+    table.appendChild(U.el('tbody', {}, items.map(function (r, i) {
+      var sel = U.el('select', {}, [U.el('option', { value: '', text: '請選擇' })].concat(r.candidates.map(function (c) {
+        return U.el('option', { value: c.employee_id, text: c.name + '（' + c.employee_id + '／' + (c.department || '沒有部門') + '）' }); })));
+      var ok = U.el('button', { class: 'btn btn-sm btn-primary', text: '指定', style: 'margin-left:6px' });
+      ok.addEventListener('click', async function () {
+        if (!sel.value) { UI.toast('請先選是哪一位', 'error'); return; }
+        if (await roleCall('/api/roles/unresolved/assign', { finding_id: r.finding_id, employee_id: sel.value })) {
+          UI.toast('已指定', 'success'); reopen();
+        }
+      });
+      var owner = r.owner_disabled ? r.owner + '（原指定者名錄已停用）' : r.owner;
+      return U.el('tr', {}, [i + 1, r.sheet_key, r.host, r.name, owner, r.department, r.close_status].map(function (v) {
+        return U.el('td', { text: String(v || '') }); }).concat([U.el('td', {}, [sel, ok])]));
+    })));
+    makeSortable(table);   // 項次跟著列走，排序後仍指同一筆
+    wrap.appendChild(U.el('div', { class: 'table-scroll', style: 'max-height:260px' }, [table]));
+    return wrap;
+  }
+
+  // 依角色決定首頁：summary＝總覽（預設）、report＝主管週報、mine＝我的弱點、work＝本部門承辦
+  function goHome() {
+    if (UI.setWatermarkUser) UI.setWatermarkUser(me.authenticated ? (me.display_name || me.username) + '（' + me.username + '）' : '');
+    if (!me.authenticated || !me.home || me.home === 'summary') return;
+    var item = GOV_ITEMS.filter(function (x) { return x.key === me.home; })[0];
+    if (!item) return;
+    injectNavGroup();
+    var btn = [].filter.call(document.querySelectorAll('#sheet-nav .webext-navitem'), function (b) { return b.title === item.label; })[0];
+    if (btn) showWebextView(item, btn);
+  }
+
   var GOV_ITEMS = [
+    { key: 'mine', label: '我的弱點', render: renderMineInto, show: function () { return !!(me.authenticated && (me.roles || []).indexOf('R5') >= 0); } },
+    { key: 'work', label: '本部門承辦', render: renderWorkInto, show: function () { return !!(me.authenticated && (me.roles || []).indexOf('R4') >= 0); } },
+    { key: 'deptq', label: '查同部門落點', render: renderDeptQueryInto, show: function () { return !!(me.authenticated && me.department); } },
     // 收斂：主管週報一站看完(負責人/到期倒數都併成其分頁，下鑽亦以負責人為主)；查核(查帳)獨立留。
     // 開發期暫加 A/B 代號方便對話指稱；開發完畢再拿掉(搜 'DEV-LETTER' 一次清)
     { key: 'report', label: 'A. 主管週報', render: renderReportInto },    // 看＋報：總覽/負責人/到期倒數/處置落點/各清單(含一鍵發送鈕)
@@ -5641,7 +6114,7 @@
     // 其他功能：原右上角選單移來這(資料管理/系統設定)；右上角改顯示資料版本
     { key: 'more', label: 'D. 其他功能', render: renderMoreInto },
     // AI 表格匯入（W25）：畫面在 js/tableimport.js
-    { key: 'paste', label: 'E. 貼上申請表', action: function () {
+    { key: 'paste', label: 'E. 貼上申請表', show: function () { return !me.authenticated || canWrite(); }, action: function () {   // 唯讀角色不顯示（W23）
         if (!canWrite()) { UI.toast('請先登入', 'error'); return; }
         TableImport.open({ plainTable: plainTable, changeText: changeText, attach: openBatchAttach });
       } },
@@ -5653,6 +6126,8 @@
     document.addEventListener('click', function (e) {
       var b = e.target && e.target.closest ? e.target.closest('button, a') : null;
       if (!b) return;
+      // 一般使用者沒有整份原封匯出（W23）：讓原本的匯出照跑，內容只有畫面上自己名下的資料
+      if (me.authenticated && me.can_export_all === false) return;
       var t = (b.textContent || '').replace(/\s/g, '');
       // 「匯出此清單」是下鑽視窗的『只匯出眼前這份子集』(原生 exportCSV，client 端)——
       // 不可攔；攔了會變成匯出原封全量(幾千筆)。只統一其餘『整表/總覽匯出』→ 原封 xlsx。
@@ -5662,7 +6137,7 @@
       if (b.getAttribute && b.getAttribute('data-wx-list-export')) return;
       if (/匯出/.test(t) && /(CSV|清單|Excel|匯出$)/.test(t) && b.id.indexOf('webext') !== 0) {
         e.preventDefault(); e.stopImmediatePropagation();
-        window.location = '/api/export?' + qd();   // 原封 1:1 xlsx（帶目前部門）
+        downloadIfAlive('/api/export?' + qd());   // 原封 1:1 xlsx（帶目前部門）
       }
     }, true);
   }
@@ -5706,6 +6181,7 @@
     GOV_ITEMS.forEach(function (item) {
       if (item.superOnly && !isSuper()) return;   // 僅 Super Admin
       if (item.adminOnly && !isAdminRole()) return;   // super 或 部門窗口(如一鍵發送)
+      if (item.show && !item.show()) return;
       var b = U.el('button', { class: 'sheet-item webext-navitem', title: item.label },
         [U.el('span', { class: 'sheet-name', text: '　• ' + item.label })]);
       b.addEventListener('click', function () {
@@ -5777,7 +6253,6 @@
         if (!nav.querySelector('.webext-navgroup')) { hideWebextView(); injectNavGroup(); }
       }).observe(nav, { childList: true });
     }
-    refreshMe();
   }
 
   function start() {
@@ -5787,10 +6262,20 @@
     var up = document.getElementById('upload-section');
     if (up) up.classList.add('hidden');   // 先藏上傳區(有資料時不會閃出來)
     function dropBoot() { var b = document.getElementById('webext-boot'); if (b && b.parentNode) b.parentNode.removeChild(b); }
-    loadFromServer().then(function (ok) {   // 有伺服器資料就自動載入
-      if (!ok && up) up.classList.remove('hidden');   // 沒資料→回到上傳畫面
-      dropBoot();
-      if (ok) setTimeout(postLoadChecks, 300);   // V2.110：規則版本重算＋數字一致性自檢（不擋開頁）
+    refreshMe().then(function () {
+      if (!me.authenticated && !me.open_write) {   // W23：要登入才看得到資料
+        // W29：伺服器明講不是免登入 → 這台瀏覽器留著的資料也不能給沒登入的人看；畫面已經畫出本機檔就整頁重載
+        if (me.open_write === false) {
+          var had = _lsGet('vulnDashboard.v2') !== null;
+          return clearLocalData().then(function () { if (had) { location.reload(); return; } dropBoot(); openLogin(); });
+        }
+        dropBoot(); openLogin(); return;
+      }
+      return loadFromServer().then(function (ok) {   // 有伺服器資料就自動載入
+        if (!ok && up) up.classList.remove('hidden');   // 沒資料→回到上傳畫面
+        dropBoot();
+        if (ok) { setTimeout(goHome, 0); setTimeout(postLoadChecks, 300); }   // V2.110：規則版本重算＋數字一致性自檢（不擋開頁）
+      });
     }).catch(function () { if (up) up.classList.remove('hidden'); dropBoot(); });
   }
 
@@ -5945,7 +6430,7 @@
       tab('許願', function (r) { return r.kind === 'wish'; }),
       tab('新＋處理中', function (r) { return r.status === 'new' || r.status === 'doing'; }),
       tab('已修＋不做', function (r) { return r.status === 'fixed' || r.status === 'wontfix'; }),
-      tab('我提的', function (r) { return r.reporter === data.me; }),
+      tab('我提的', function (r) { return r.mine; }),
     ], 'feedback');
   }
 
@@ -6054,7 +6539,7 @@
     }
     var ops = U.el('div', { style: 'display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px' });
     ops.appendChild(button(d.voted ? '已 +1（點了收回）' : '+1 我也要', function () {
-      if (d.voted && d.reporter === me.username) { UI.toast('提出人自己的那一票不能收回', 'error'); return; }
+      if (d.voted && d.mine) { UI.toast('提出人自己的那一票不能收回', 'error'); return; }
       act(function () { return fbCall(base + '/vote', 'POST', { vote: !d.voted }); }, d.voted ? '已收回' : '已 +1');
     }, d.voted ? 'btn-secondary' : 'btn-primary'));
     ops.appendChild(U.el('span', {}, [U.el('span', { text: '+1 人數 ' }), fbCount(d.votes, function () { fbVoters(d.id, d.code, true); })]));

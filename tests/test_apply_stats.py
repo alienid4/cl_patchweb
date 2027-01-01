@@ -128,18 +128,18 @@ def test_mail_path_skips_stats(session):
 
 def test_view_scope_does_not_leak_other_department_history(client, session):
     """部門窗口只看得到自己部門的歷史申請（Antigravity 檢核 #1）。"""
-    from webvuln import query
+    from webvuln import access, query
     fs = _batch1() + [_f(9, department="應用系統部", remediation_due=d(10))]
     _imp(client, fs, "a.xlsx")
     _mark(client, _ids(client)["10.40.0.9"], "展延送審中")
     _imp(client, [x for x in fs if x["host"] != "10.40.0.9"], "b.xlsx")   # 那列從 Excel 消失（只剩歷史）
-    tok = query.VIEW_SCOPE.set(("dept", "資訊架構部"))
+    tok = query.VIEW_SCOPE.set(access.Scope(depts=frozenset(["資訊架構部"])))
     try:
         st = query.weekly_report(session)["apply_stats"]
     finally:
         query.VIEW_SCOPE.reset(tok)
     assert st["total"] == 0
-    tok = query.VIEW_SCOPE.set(("dept", "應用系統部"))
+    tok = query.VIEW_SCOPE.set(access.Scope(depts=frozenset(["應用系統部"])))
     try:
         st = query.weekly_report(session)["apply_stats"]
     finally:

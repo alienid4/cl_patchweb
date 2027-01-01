@@ -117,6 +117,9 @@ def _smtp(monkeypatch, on_send=None):
             if on_send and len(sent) == 1:
                 on_send()
 
+        def noop(self):
+            return (250, b"OK")
+
         def quit(self):
             pass
 
@@ -150,8 +153,8 @@ def _prepare_mail(session, what):
 
 
 MAIL_CALLS = {   # 端點：(參數, 應寄出幾封)
-    "send-reminders": ({"json": {"owners": ["喬峰"]}}, 1),
-    "send-weekly": ({}, 1),
+    "send-reminders": ({"json": {"owners": ["喬峰"], "request_id": "busy", "expected_last_run_id": None}}, 1),
+    "send-weekly": ({"json": {"request_id": "busy", "expected_last_run_id": None}}, 1),
     "auto-mail/test": ({"json": {"to": "me@corp.test", "department": test_auto_mail.DEPT}}, 2),
 }
 
@@ -178,9 +181,9 @@ def test_mail_sent_then_audit_busy_still_succeeds(client, engine, session, monke
     assert _logged_missing_audit(caplog, action), caplog.text
 
 
-@pytest.mark.parametrize("what", ["send-reminders"])   # run-now／test-run 寄完後的狀態寫入遇忙＝P18
+@pytest.mark.parametrize("what", ["send-reminders", "send-weekly"])   # run-now／test-run 在 test_p18_c_auto_mail.py
 def test_busy_from_the_moment_first_mail_goes_out(client, engine, session, monkeypatch, caplog, what):
-    """寄第一封時別人就拿走寫入鎖：寄信紀錄、操作紀錄全寫不進去，仍要回 200、每封只寄一次。"""
+    """寄第一封時別人就拿走寫入鎖：寄信紀錄、操作紀錄全寫不進去，要回 503「不要直接重寄」、每封只寄一次。"""
     _prepare_mail(session, what)
     holders = []
     sent = _smtp(monkeypatch, on_send=lambda: holders.append(_hold_lock(engine)))
@@ -190,7 +193,8 @@ def test_busy_from_the_moment_first_mail_goes_out(client, engine, session, monke
     finally:
         for h in holders:
             _release(h)
-    assert r.status_code == 200, r.text
+    assert r.status_code == 503 and r.json()["code"] == "busy_after_send", r.text
+    assert r.json()["detail"].startswith(MAIL_BUSY)
     assert holders and len(sent) == mails
     action = what.replace("auto-mail/", "auto_mail_").replace("-", "_")
     assert _logged_missing_audit(caplog, action), caplog.text
@@ -217,11 +221,12 @@ def test_account_saved_then_audit_busy_still_succeeds(client, engine, session, m
 MAIL_BUSY = "系統忙碌：信件可能已經寄出，請先到寄送紀錄確認，不要直接重寄"
 MAIL_ENDPOINTS = [   # (端點, 參數, 寄信函式所在模組, 函式名)
     ("email-test", {"json": {}}, mailer, "send_test"),
-    ("send-reminders", {"json": {"owners": ["喬峰"]}}, mailer, "send_plan"),
-    ("send-weekly", {}, mailer, "send_weekly"),
+    ("send-reminders", {"json": {"owners": ["喬峰"], "request_id": "busy", "expected_last_run_id": None}}, mailer, "send_plan"),
+    ("send-weekly", {"json": {"request_id": "busy", "expected_last_run_id": None}}, mailer, "send_weekly"),
     ("auto-mail/test", {"json": {"to": "me@corp.test", "department": test_auto_mail.DEPT}}, automail, "sample_test"),
     ("auto-mail/test-run", {"json": {"to": "me@corp.test"}}, automail, "test_run"),
-    ("auto-mail/run-now", {"json": {"confirm": True}}, automail, "run_now"),
+    ("auto-mail/run-now", {"json": {"confirm": True, "request_id": "busy", "expected_last_run_id": None}},
+     automail, "run_now"),
 ]
 
 
@@ -235,7 +240,25 @@ def test_mail_endpoint_busy_warns_not_to_resend(client, session, monkeypatch, pa
 
     monkeypatch.setattr(module, func, _locked)
     r = client.post("/api/" + path, **kwargs)
-    assert r.status_code == 503 and r.json() == {"detail": MAIL_BUSY}, r.text
+    # 六支寄信端點都接上寄送旗標（P18）：還沒開始寄就遇忙＝確定沒寄出
+    assert r.status_code == 503 and r.json()["code"] == "busy_before_send", r.text
+    assert "沒有寄出任何信件" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("path,kwargs,module,func", MAIL_ENDPOINTS, ids=[c[0] for c in MAIL_ENDPOINTS])
+def test_mail_endpoint_busy_after_send_started_warns_not_to_resend(client, session, monkeypatch, path, kwargs,
+                                                                   module, func):
+    _prepare_mail(session, "auto-mail/test")
+    _smtp(monkeypatch)
+
+    def _locked(*a, **kw):
+        kw["hooks"].on_send_start()
+        raise OperationalError("UPDATE x", {}, sqlite3.OperationalError("database is locked"))
+
+    monkeypatch.setattr(module, func, _locked)
+    r = client.post("/api/" + path, **kwargs)
+    assert r.status_code == 503 and r.json()["code"] == "busy_after_send", r.text
+    assert r.json()["detail"].startswith(MAIL_BUSY)
 
 
 def test_run_now_busy_after_mail_sent_warns_not_to_resend(client, engine, session, monkeypatch):
@@ -244,8 +267,10 @@ def test_run_now_busy_after_mail_sent_warns_not_to_resend(client, engine, sessio
     holders = []
     sent = _smtp(monkeypatch, on_send=lambda: holders.append(_hold_lock(engine)))
     try:
-        r = client.post("/api/auto-mail/run-now", json={"confirm": True})
+        r = client.post("/api/auto-mail/run-now",
+                        json={"confirm": True, "request_id": "busy", "expected_last_run_id": None})
     finally:
         for h in holders:
             _release(h)
-    assert sent and r.status_code == 503 and r.json() == {"detail": MAIL_BUSY}, r.text
+    assert len(sent) == 1 and r.status_code == 503 and r.json()["code"] == "busy_after_send", r.text
+    assert r.json()["detail"].startswith(MAIL_BUSY)

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from . import batchedit, cases, config, directory, logic, names, query
+from . import access, batchedit, cases, config, directory, identity, logic, names, query
 from .models import Attachment, AuditLog, Case, Finding, Transfer, TransferItem, User
 
 REASON_MAX = 300
@@ -54,8 +54,11 @@ def cross_department_error(db: Session, rows: list, fields: dict, chk: Optional[
         if not new:
             if c and c.owner_override and moves_when_cleared():
                 return "這筆的部門是指定過的，只清掉負責人會改一半，" + hint
-        elif new != _n(f.owner) and directory.active(db):
+        elif directory.active(db):
             person = (chk or {}).get("person")
+            emp = (getattr(person, "employee_id", None) or "").strip()
+            if new == _n(f.owner) and not (emp and any(emp != r.owner_emp for r in rows)):
+                return None   # 姓名和員編都沒變＝沒換人
             if person is None:
                 person = directory.group_by_name(db, new)
             dept = _n(person.department) if person is not None else ""
@@ -96,8 +99,9 @@ def check_target(db: Session, owner: Optional[str], department: Optional[str], p
     known = allowed_departments(db)
     if known and department not in known:
         raise ValueError(directory.DEPT_REQUIRED)
-    return {"owner": owner, "department": department, "reason": reason, "person": chk.get("person"),
-            "warning": same_name_warning(db, owner, chk.get("person"))}
+    person = None if chk.get("identity_only") else chk.get("person")   # 名錄沒啟用時照舊不帶人
+    return {"owner": owner, "department": department, "reason": reason, "person": person,
+            "warning": same_name_warning(db, owner, person)}
 
 
 def same_name_warning(db: Session, owner: str, person) -> str:
@@ -119,7 +123,8 @@ def no_mail_notice(db: Session, target: dict) -> str:
     from . import mailer
     if (getattr(target["person"], "email", None) or "").strip():
         return ""
-    rule = mailer.resolve_recipients(db, target["owner"], target["department"], {})["rule"]
+    rule = mailer.resolve_recipients(db, target["owner"], target["department"], {},
+                                     emp=getattr(target["person"], "employee_id", None))["rule"]
     if rule in ("群組", "本人"):
         return ""
     return "以下新負責人沒有信箱，催辦可能寄不到：%s" % target["owner"]
@@ -196,7 +201,8 @@ def apply(db: Session, user, target: dict, todo: list, rows_by_key: dict, expect
                                                    "轉單第%d號：%s" % (number, target["reason"]))}
             if clear_target:
                 fields["target_date"] = ""
-            cases.set_overlay(db, f0.id, fields, commit=False, rows_by_key=rows_by_key)
+            cases.set_overlay(db, f0.id, fields, commit=False, rows_by_key=rows_by_key, person=person,
+                              reassigned=True, memo=False)
             if person is not None and not linked:
                 directory.link_account(db, person, uname)
             db.flush()
@@ -244,19 +250,18 @@ def _is_super(user) -> bool:
     return config.canon_role(getattr(user, "role", "") or "") == config.ROLE_SUPER
 
 
-def _sees(user, see_all: bool, t: Transfer, item: TransferItem) -> bool:
-    """原單位與新單位都看得到；一般使用者只看負責人欄有自己的。"""
-    if see_all:
+def _sees(perm, user, see_all: bool, t: Transfer, item: TransferItem) -> bool:
+    """看得到部門範圍的：原單位或新單位在範圍內；一般使用者只看負責人欄有自己的；自己轉出的一定看得到。"""
+    if see_all or (perm is not None and perm.view_all):
         return True
-    role = config.canon_role(getattr(user, "role", "") or "")
     uid = getattr(user, "id", None)
     if uid and t.user_id == uid and t.username == getattr(user, "username", None):
         return True
-    if role == config.ROLE_DEPT_ADMIN:
-        d = _n(getattr(user, "department", None))
-        return bool(d) and d in (_n(item.from_department), _n(t.to_department))
-    me = _n(getattr(user, "display_name", None))
-    return bool(me) and me in (_n(item.from_owner), _n(t.to_owner))
+    if perm is None:
+        return False
+    if perm.read_depts:
+        return bool(perm.read_depts & {_n(item.from_department), _n(t.to_department)})
+    return perm.owns(item.from_owner) or perm.owns(t.to_owner, t.to_employee_id)
 
 
 def is_transferor(user, t: Transfer) -> bool:
@@ -306,38 +311,41 @@ def _item_status(it: TransferItem, latest_id) -> str:
     return ("沒收回：" + it.reason) if it.reason else "生效"
 
 
-def _row(t: Transfer, items: list, latest_id) -> dict:
+def _row(t: Transfer, items: list, latest_id, actor=None) -> dict:
     hosts: set = set()
     for it in items:
         hosts.update(batchedit.host_names(it.host))
     reverted = sum(1 for it in items if it.status == "reverted")
     status = "生效" if not reverted else ("已收回" if reverted >= len(items) else "部分收回")
     froms = list(dict.fromkeys(who(it.from_department, it.from_owner) for it in items))
-    return {"no": t.id, "at": t.at.isoformat(timespec="seconds"), "by": t.by_name or t.username,
+    return {"no": t.id, "at": t.at.isoformat(timespec="seconds"), "by": actor.stored(t.username, t.by_name) if actor else (t.by_name or t.username),
             "from": "、".join(froms[:5]) + (" 等" if len(froms) > 5 else ""),
             "to": who(t.to_department, t.to_owner), "reason": t.reason, "count": len(items),
             "hosts": len(hosts), "status": status,
             "conflicts": sum(1 for it in items if it.status == "applied" and it.conflict_batch_id is not None
                              and it.conflict_batch_id == latest_id),
             "reverted_at": t.reverted_at.isoformat(timespec="seconds") if t.reverted_at else None,
-            "reverted_by": t.reverted_by}
+            "reverted_by": actor.name(t.reverted_by) if actor else t.reverted_by}
 
 
-def list_transfers(db: Session, user, see_all: bool) -> list[dict]:
+def list_transfers(db: Session, user, see_all: bool, actor=None) -> list[dict]:
+    perm = None if not getattr(user, "id", None) else access.perm_for(db, user)
     latest_id = batchedit.latest_batch_id(db)
     by: dict = {}
     for it in db.execute(select(TransferItem).order_by(TransferItem.id)).scalars().all():
         by.setdefault(it.transfer_id, []).append(it)
     out = []
     for t in db.execute(select(Transfer).order_by(Transfer.id.desc())).scalars().all():
-        items = [it for it in by.get(t.id, []) if _sees(user, see_all, t, it)]
+        items = [it for it in by.get(t.id, []) if _sees(perm, user, see_all, t, it)]
         if items:
-            out.append(_row(t, items, latest_id))
+            out.append(_row(t, items, latest_id, actor))
     return out
 
 
-def detail(db: Session, user, see_all: bool, t: Transfer, open_mode: bool) -> Optional[dict]:
-    items = [it for it in items_of(db, t.id) if _sees(user, see_all, t, it)]
+def detail(db: Session, user, see_all: bool, t: Transfer, open_mode: bool,
+           actor=None) -> Optional[dict]:
+    perm = None if user is None or not getattr(user, "id", None) else access.perm_for(db, user)
+    items = [it for it in items_of(db, t.id) if _sees(perm, user, see_all, t, it)]
     if not items:
         return None
     latest_id = batchedit.latest_batch_id(db)
@@ -345,7 +353,7 @@ def detail(db: Session, user, see_all: bool, t: Transfer, open_mode: bool) -> Op
     out = [{"seq": n, "host": it.host, "name": it.name, "from": who(it.from_department, it.from_owner),
             "to": who(t.to_department, t.to_owner), "status": _item_status(it, latest_id)}
            for n, it in enumerate(items, 1)]
-    return dict(_row(t, items, latest_id), items=out, can_undo=not blocked, undo_blocked=blocked,
+    return dict(_row(t, items, latest_id, actor), items=out, can_undo=not blocked, undo_blocked=blocked,
                 notice=EXCEL_NOTICE)
 
 
@@ -353,7 +361,7 @@ def detail(db: Session, user, see_all: bool, t: Transfer, open_mode: bool) -> Op
 def _touched(db: Session, item: TransferItem, f: Finding, admin: bool) -> str:
     now = batchedit.state(db, f)
     changed = [batchedit.FIELD_LABEL[g] for g, keys in batchedit.GROUPS.items()
-               if any(now[k] != item.after[k] for k in keys)]
+               if any(k in item.after and now[k] != item.after[k] for k in keys)]
     if _attach_sig(db, item.vuln_key) != [list(x) for x in (item.attach_sig or [])]:
         changed.append("附件")
     if changed:
@@ -366,12 +374,12 @@ def _touched(db: Session, item: TransferItem, f: Finding, admin: bool) -> str:
     return ADMIN_TOUCHED if admin else "之後又被動過，請管理員處理"
 
 
-def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -> dict:
-    """呼叫端已用 undo_block_reason 放行。逐筆一個交易；被動過、Excel 已改、已不在最新一批的不動。"""
+def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str],
+         actor_now: Optional[Callable[[], object]] = None, open_mode: bool = False) -> dict:
+    """呼叫端已用 undo_block_reason 放行。逐筆一個交易；被動過、Excel 已改、已不在最新一批的不動。
+    actor_now()＝每筆拿到寫入鎖後重讀操作者（None＝已停用）；不再能收回就停，剩下的不動、不改紀錄。"""
     no = t.id
     uname = getattr(user, "username", None)
-    admin = _is_super(user)
-    my_dept = _n(getattr(user, "department", None))
     todo = [(it.id, it.vuln_key, it.host, it.name) for it in items_of(db, no) if it.status != "reverted"]
     batch_of = {k: r[0].batch_id for k, r in rows_by_key.items()}   # 呼叫端讀清單時的那一批
     db.rollback()
@@ -385,6 +393,13 @@ def undo(db: Session, t: Transfer, user, rows_by_key: dict, ip: Optional[str]) -
             if item.status == "reverted":
                 db.commit()
                 continue
+            actor = user if actor_now is None else actor_now()
+            if actor is None or (actor_now is not None and undo_block_reason(actor, t, open_mode)):
+                db.rollback()
+                kept += [{"host": h, "name": n, "reason": "沒有權限"} for _i, _k, h, n in todo[done:]]
+                break
+            admin = _is_super(actor)
+            my_dept = _n(getattr(actor, "department", None))
             rows = rows_by_key.get(key)
             lb_id = batchedit.latest_batch_id(db)
             why = ""
@@ -452,7 +467,8 @@ def _remember(it: TransferItem, c: Case, batch_id: int) -> None:
     """清掉指定值之前記下來：刪掉這一批時要原樣補回。"""
     it.synced_batch_id = batch_id
     it.synced_override = {"owner": c.owner_override, "department": c.department_override,
-                          "owner_excel": c.owner_excel, "department_excel": c.department_excel}
+                          "owner_excel": c.owner_excel, "department_excel": c.department_excel,
+                          "owner_emp": c.owner_emp, "owner_emp_for": c.owner_emp_for, "owner_pins": c.owner_pins}
 
 
 def judge_excel(db: Session, batch) -> None:
@@ -479,7 +495,9 @@ def judge_excel(db: Session, batch) -> None:
         system = (_n(c.owner_override or x_owner), _n(c.department_override or x_dept))
         if excel == system:
             _remember(it, c, batch.id)
-            c.owner_override = c.department_override = None
+            c.owner_pins = None   # 轉單結束、改跟 Excel：之前記的「來源→誰」作廢（刪這批時一起補回）
+            identity.write_owner(c, None, c.owner_emp, c.owner_emp_for)   # 人沒變，只是 Excel 追上了
+            c.department_override = None
             c.owner_excel = c.department_excel = None
             c.owner, c.department = x_owner, x_dept
             it.status, it.reason, it.conflict_batch_id = "synced", None, None
@@ -540,7 +558,14 @@ def restore_synced(db: Session, batch_id: int, was_latest: bool) -> None:
                 target = (_n(ov.get("owner") or head.to_owner), _n(ov.get("department") or head.to_department))
                 it.synced_batch_id = lb if now == target else None
                 continue
-        c.owner_override, c.department_override = ov.get("owner"), ov.get("department")
+        if "owner_emp" in ov:
+            emp, emp_for = ov.get("owner_emp"), ov.get("owner_emp_for")
+        else:   # 升版前存的：用轉單當時挑的員編
+            head = db.get(Transfer, it.transfer_id)
+            emp, emp_for = head.to_employee_id, names.owner_key(head.to_owner)
+        c.owner_pins = ov.get("owner_pins") or c.owner_pins
+        identity.write_owner(c, ov.get("owner"), emp, emp_for)
+        c.department_override = ov.get("department")
         c.owner_excel, c.department_excel = ov.get("owner_excel"), ov.get("department_excel")
         c.owner = c.owner_override or c.owner
         c.department = c.department_override or c.department
@@ -617,9 +642,12 @@ def resolve(db: Session, user, item_ids: list, choice: str, rows_by_key: dict,
                     cases.keep_src(db, f)
                     f.owner, f.department = owner, dept
                 _remember(it, c, lb_id)
-                c.owner_override = c.department_override = None
+                c.owner_pins = None
+                identity.write_owner(c, None)   # 放棄轉單：當時指定的那一位一起放掉
+                c.department_override = None
                 c.owner_excel = c.department_excel = None
                 c.owner, c.department = owner, dept
+                identity.reassign(db, rows)
                 it.status = "excel"
                 text = "改用 Excel 的 %s" % who(dept, owner)
             else:

@@ -48,10 +48,10 @@ def _ad(monkeypatch, attrs, matches=1):
     monkeypatch.setattr(ad, "_lookup_attrs", lambda cfg, conn, login: dict(a))
 
 
-def _login(client, monkeypatch, username, attrs, matches=1):
+def _login(client, monkeypatch, username, attrs, matches=1, status=200):
     monkeypatch.setattr(config, "NO_AUTH", False)
     _ad(monkeypatch, attrs, matches)
-    assert client.post("/api/login", json={"username": username, "password": "pw"}).status_code == 200
+    assert client.post("/api/login", json={"username": username, "password": "pw"}).status_code == status
 
 
 def _person(session, emp):
@@ -138,7 +138,7 @@ def test_login_does_not_overwrite_manual_person(real, session, monkeypatch):
                                                  "email": "wang@corp.test", "enabled": False})
     assert r.status_code == 200
     _login(real, monkeypatch, "s77", {"name": "李四", "department": "資訊處資訊架構部(1)", "email": "li@corp.test",
-                                      "employee_id": "90000077"})
+                                      "employee_id": "90000077"}, status=401)   # 停用＝擋登入，但仍留「請確認」
     e = _person(session, "90000077")
     assert (e.chinese_name, e.enabled, e.source, e.email) == ("王大同", False, "manual", "wang@corp.test")
     assert e.login_conflict
@@ -162,7 +162,8 @@ def test_login_does_not_reenable_absent(client, session, monkeypatch):
     _apply(session, _rows(), now=MON + dt.timedelta(days=1))
     e = _person(session, "90000008")
     assert (e.enabled, e.disabled_reason) == (False, "absent")
-    _login(client, monkeypatch, "s8", {"name": "吳缺席", "email": "absent@corp.test", "employee_id": "90000008"})
+    _login(client, monkeypatch, "s8", {"name": "吳缺席", "email": "absent@corp.test", "employee_id": "90000008"},
+           status=401)
     e = _person(session, "90000008")
     assert e.enabled is False and "名單缺席" in (e.login_conflict or "")
 

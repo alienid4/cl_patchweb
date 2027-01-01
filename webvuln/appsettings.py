@@ -27,6 +27,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import config
 from .models import AppSetting
 
 # LDAP 伺服器「站點預設」：公開 repo 不寫死內網 IP（資安）。由 Super Admin 於設定畫面填一次、存 DB。
@@ -88,7 +89,12 @@ EMAIL_DEFAULTS: dict[str, Any] = {
 # 一般系統設定（Super Admin 畫面可調、存 DB、免重部署）。
 #   session_ttl_hours  登入 session 有效時數（預設 12；改這裡只影響「新登入」）
 #   submit_stale_days  送審中（等核准）超過幾天算「送審逾時」（預設 14；1～180）（2026-10-19）
+#   backup_stall_seconds       線上備份連續幾秒沒有進度就中斷（P15-A；0＝不設期限；環境變數
+#                              WEBVULN_BACKUP_STALL_SECONDS 有設時以它為準；開機轉換另受 BACKUP_STALL_BOOT_MAX 限制）
+#   backup_alert_repeat_hours  備份卡住的告警信，幾小時內只寄一次；畫面告警條也顯示這麼久
 GENERAL_DEFAULTS: dict[str, Any] = {
+    "backup_stall_seconds": config.BACKUP_STALL_DEFAULT,
+    "backup_alert_repeat_hours": 24,
     "session_ttl_hours": 12,
     "submit_stale_days": 14,
     "confirm_stale_days": 14,   # 資安已確認結案超過幾天 Excel 仍未結案 → 確認逾期未更新（2026-10-28；1～180）
@@ -100,10 +106,21 @@ GENERAL_DEFAULTS: dict[str, Any] = {
 
 # 各數值設定的合理範圍（防誤填 0 或天文數字）
 _GENERAL_RANGES = {"session_ttl_hours": (1, 720), "submit_stale_days": (1, 180), "confirm_stale_days": (1, 180),
-                   "directory_stale_days": (1, 365)}
+                   "directory_stale_days": (1, 365), "backup_stall_seconds": (0, 86400),
+                   "backup_alert_repeat_hours": (1, 720)}
+
+
+def _is_negative(v) -> bool:
+    try:
+        return float(v) < 0   # 用 float：-0.5 取整會變 0（＝不限）
+    except (TypeError, ValueError):
+        return False
 
 
 def _clamp_general(cfg: dict) -> dict:
+    # 負數不可收斂成 0（0＝不設期限，等於關掉保護）→ 回預設值
+    if _is_negative(cfg.get("backup_stall_seconds")):
+        cfg["backup_stall_seconds"] = GENERAL_DEFAULTS["backup_stall_seconds"]
     for k, (lo, hi) in _GENERAL_RANGES.items():
         try:
             cfg[k] = max(lo, min(hi, int(cfg[k])))
@@ -162,6 +179,18 @@ def get_ad_config(session: Session) -> dict:
     return cfg
 
 
+def ad_config_corrupt(session: Session) -> bool:
+    """AD 設定那一列存在、但讀不出設定（JSON 壞掉或不是物件）。列不存在＝沒設定過，不算壞。
+    get_ad_config 遇到壞列會回預設值（未啟用），登入閘門要靠這支分辨。"""
+    row = session.execute(select(AppSetting).where(AppSetting.key == "ad")).scalars().first()
+    if row is None:
+        return False
+    try:
+        return not isinstance(json.loads(row.value), dict)
+    except (ValueError, TypeError):
+        return True
+
+
 def set_ad_config(session: Session, patch: dict) -> dict:
     """部分更新 AD 設定；回傳更新後的完整設定。"""
     cfg = get_ad_config(session)
@@ -182,6 +211,17 @@ def get_general_config(session: Session) -> dict:
         cfg.update({k: saved[k] for k in saved if k in GENERAL_DEFAULTS})
     # 合理範圍：session 1~720 小時、送審逾時 1~180 天
     return _clamp_general(cfg)
+
+
+def backup_stall_seconds(session: Session) -> int:
+    """這次備份要用的期限：環境變數優先，其次系統設定；設定讀不到（資料庫忙）就用預設。"""
+    if config.BACKUP_STALL_SECONDS_ENV is not None:
+        return config.BACKUP_STALL_SECONDS_ENV
+    try:
+        return get_general_config(session)["backup_stall_seconds"]
+    except Exception:  # noqa: BLE001
+        session.rollback()
+        return config.BACKUP_STALL_DEFAULT
 
 
 _DOMAIN_RE = __import__("re").compile(r"^(?=.{1,200}$)[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?)+$")
@@ -205,6 +245,8 @@ def clean_domains(v) -> list:
 
 
 def set_general_config(session: Session, patch: dict) -> dict:
+    if _is_negative((patch or {}).get("backup_stall_seconds")):
+        raise ValueError("秒數不能是負數；0 代表不設期限")
     cfg = get_general_config(session)
     for k, v in (patch or {}).items():
         if k == "allowed_email_domains":

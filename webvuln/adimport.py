@@ -30,7 +30,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import appsettings, config, deptmap, mailer, names
+from . import appsettings, config, deptmap, mailer, names, roles
 from .logic import CLOSE_DONE
 from .models import Finding, User
 from .query import latest_batch
@@ -368,6 +368,7 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     rh, tok = token_for(db, rows, confirm_disable, confirm_identity, file_time)
     if apply and token != tok:
         raise ImportError_("STALE")
+    blocked_before = None if apply else roles.role_blocked(db)
     owners = _owners(db)
     before = {k: _recipient_view(db, k) for k, _ in owners}
     depts = _owner_depts(db)
@@ -526,7 +527,8 @@ def run_import(db: Session, rows: list, file_name: Optional[str], who: Optional[
     if over and not confirm_disable:
         rep.setdefault("warnings", []).append("名錄裡有 %d 人這次檔案沒有（上限 %d），可能是部分名單：沒勾「確認停用」就不標停用" % (n_absent, limit))
     rep["token"] = tok
-    if not apply:
+    if not apply:   # 預覽只讀：角色異動在同一個交易裡試算，整筆 rollback
+        rep["role_changes"] = roles.preview_changes(db, blocked_before)
         db.rollback()
         return rep
     hist = appsettings.get_json(db, HIST_KEY, []) or []

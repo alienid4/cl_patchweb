@@ -17,7 +17,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from . import cases, logic, query
+from . import cases, identity, logic, query
 from .models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding, ImportBatch, SheetColumns
 
 MAX_ITEMS = 1000
@@ -28,9 +28,12 @@ YIELD_SECONDS = 0.1    # 就停這麼久（秒），讓排隊中的寫入插進�
 FIELD_LABEL = {"owner": "負責人", "department": "部門", "note": "追蹤備註",
                "target_date": "預計完成日", "progress": "處理進度"}
 
+REASSIGN_GROUPS = ("owner", "department")   # 還原這兩組＝改派，要有改派權
+UNDONE_KEY = "_undone"   # item.after 裡記「上次復原已經還原過的組」：再按一次時不重比、不重做
+
 # 一組一起比、一起還原的欄位（Excel 原值不拿來比：重新匯入本來就會更新它，不算「有人又改過」）
 GROUPS = {
-    "owner": ("owner_override",),
+    "owner": ("owner_override", "owner_emp", "owner_emp_for"),
     "department": ("department_override",),
     "note": ("track_note",),
     "target_date": ("target_date",),
@@ -90,6 +93,8 @@ def state(db: Session, f: Finding, case=_UNSET) -> dict:
         "department_override": c.department_override if c else None,
         "owner_excel": c.owner_excel if c else None,
         "department_excel": c.department_excel if c else None,
+        "owner_emp": c.owner_emp if c else None, "owner_emp_for": c.owner_emp_for if c else None,
+        "owner_pins": c.owner_pins if c else None,
         "track_note": c.track_note if c else None,
         "target_date": iso(c.target_date) if c else None,
         "status": c.status if c else logic.PROGRESS_NONE,
@@ -102,7 +107,7 @@ def state(db: Session, f: Finding, case=_UNSET) -> dict:
 
 def sig(st: dict) -> str:
     """預檢時的指紋：套用時不一樣＝預檢後被別人改過。"""
-    keep = {k: v for k, v in st.items() if k not in ("owner_excel", "department_excel")}
+    keep = {k: v for k, v in st.items() if k not in ("owner_excel", "department_excel", "owner_pins")}   # 記憶不是畫面上的值
     return hashlib.sha1(json.dumps(keep, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
 
@@ -117,7 +122,7 @@ def item_fields(fields: dict, before: dict, note_mode: str) -> dict:
     return out
 
 
-def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
+def simulate(db: Session, f: Finding, before: dict, fields: dict, person=None) -> dict:
     """預檢用：照 cases.set_overlay 的規則算出「套用後」的值，完全不寫資料庫（不鎖住別人）。
     欄位不合格丟 ValueError（同 set_overlay）。改了 set_overlay 的規則，這裡要一起改（有測試比對兩邊）。"""
     after = dict(before)
@@ -140,6 +145,9 @@ def simulate(db: Session, f: Finding, before: dict, fields: dict) -> dict:
         elif before[over]:
             after[name] = cases.src_of(db, f)[name]
         after[over] = value
+        if name == "owner":   # 員編怎麼變跟套用時同一套
+            after["owner_emp"], after["owner_emp_for"] = identity.next_emp(
+                (before["owner_emp"], before["owner_emp_for"]), value, before["owner"], person)
     if "note" in fields:
         after["track_note"] = (fields["note"] or "").strip() or None
     if "target_date" in fields:
@@ -183,8 +191,22 @@ def latest_batch_id(db: Session):
     return db.execute(select(ImportBatch.id).where(ImportBatch.is_latest.is_(True))).scalar()
 
 
-def changes_between(before: dict, after: dict) -> list[dict]:
-    """給人看的「原值 → 新值」。"""
+def _emp_change(before: dict, after: dict, full_emp: bool) -> Optional[dict]:
+    """同名換人只有員編會變，要列出來；非最高管理員比照名錄搜尋遮罩，遮完分不出來就只講有換。"""
+    from .directory import _mask
+    a, b = before.get("owner_emp") or "", after.get("owner_emp") or ""
+    if a == b:
+        return None
+    old, new = _mask(a, full_emp), _mask(b, full_emp)
+    if not full_emp and ((a and not old) or (b and not new) or old == new):
+        old = "（已指定）" if a else ""
+        new = "" if not b else "（已指定）" if not a else \
+            "（同名另一位）" if before.get("owner") == after.get("owner") else "（另一位）"
+    return {"label": "負責人員編", "old": old or "（空白）", "new": new or "（空白）"}
+
+
+def changes_between(before: dict, after: dict, full_emp: bool = False) -> list[dict]:
+    """給人看的「原值 → 新值」。full_emp＝看得到完整員編（只有最高管理員）。"""
     def show_progress(st):
         v = st["status"]
         text = logic.progress_display(v) if v in logic.PROGRESS_VALUES else "（無）"
@@ -198,6 +220,9 @@ def changes_between(before: dict, after: dict) -> list[dict]:
         a, b = get(before), get(after)
         if (a or "") != (b or ""):
             out.append({"label": label, "old": a or "（空白）", "new": b or "（空白）"})
+    emp = _emp_change(before, after, full_emp)
+    if emp:
+        out.insert(sum(1 for c in out if c["label"] in ("負責人", "部門")), emp)
     return out
 
 
@@ -221,8 +246,13 @@ def _is_transferred(db: Session, item: BatchEditItem) -> bool:
     return head is not None and transfers.transferred_after(db, item.vuln_key, head.at)
 
 
-def _status_text(total: int, reverted: int) -> str:
-    if reverted == 0:
+def _partly(item: BatchEditItem) -> bool:
+    """只復原了一部分：還沒整筆復原，但有幾組欄位已經還原（記在 after 的 _undone）。"""
+    return item.status != "reverted" and bool((item.after or {}).get(UNDONE_KEY))
+
+
+def _status_text(total: int, reverted: int, partly: int = 0) -> str:
+    if reverted == 0 and partly == 0:
         return "未復原"
     return "已復原" if reverted >= total else "部分復原"
 
@@ -235,7 +265,7 @@ def batch_row(b: BatchEdit, items: list) -> dict:
     return {"no": b.id, "at": b.at.isoformat(timespec="seconds"), "username": b.username,
             "kind": "批次上傳佐證" if b.kind == "attach" else "批次改狀態", "summary": b.summary,
             "count": len(items), "hosts": len(hosts), "reverted": reverted,
-            "status": _status_text(len(items), reverted),
+            "status": _status_text(len(items), reverted, sum(1 for it in items if _partly(it))),
             "reverted_at": b.reverted_at.isoformat(timespec="seconds") if b.reverted_at else None,
             "reverted_by": b.reverted_by}
 
@@ -261,17 +291,17 @@ def list_batches(db: Session, username: Optional[str], all_users: bool) -> list[
     return [batch_row(b, by.get(b.id, [])) for b in bs]
 
 
-def detail(db: Session, b: BatchEdit) -> dict:
+def detail(db: Session, b: BatchEdit, full_emp: bool = False) -> dict:
     items = items_of(db, b.id)
     out = []
     for n, it in enumerate(items, 1):
         if b.kind == "attach":
             chg = [{"label": "佐證文件", "old": "（無）", "new": (it.after or {}).get("orig_name") or ""}]
         else:
-            chg = changes_between(it.before, it.after)
+            chg = changes_between(it.before, it.after, full_emp)
         out.append({"seq": n, "host": it.host, "name": it.name, "changes": chg,
                     "status": "已復原" if it.status == "reverted" else
-                    ("沒復原：" + (it.reason or "")) if it.status == "kept" else "已套用"})
+                    (("部分復原：" if _partly(it) else "沒復原：") + (it.reason or "")) if it.status == "kept" else "已套用"})
     return dict(batch_row(b, items), items=out)
 
 
@@ -340,9 +370,33 @@ def _restore_person(db: Session, c: Case, rows: list, field: str, before: dict):
     originals = [cases.keep_src(db, f)[field] for f in rows]
     for f, excel in zip(rows, originals):
         setattr(f, field, before[over] or excel)
-    setattr(c, over, before[over])
     setattr(c, field + "_excel", originals[0])
+    if field == "owner":   # 指定的是哪一位（員編）一起還原
+        identity.write_owner(c, before[over], before.get("owner_emp"), before.get("owner_emp_for"))
+        identity.reassign(db, rows)
+    else:
+        c.department_override = before[over]
     return before[over] or originals[0]
+
+
+def _pins_changed(item: BatchEditItem) -> dict:
+    """這筆批次修改動到的記憶：{來源鍵: (改之前, 改之後)}。"""
+    a, b = item.before.get("owner_pins") or {}, item.after.get("owner_pins") or {}
+    return {s: (a.get(s), b.get(s)) for s in set(a) | set(b) if a.get(s) != b.get(s)}
+
+
+def _restore_pins(c: Case, item: BatchEditItem) -> None:
+    """只還原這次批次修改教給系統的那幾筆記憶；別的（之後匯入或別人改的）不動。"""
+    changed = _pins_changed(item)
+    if not changed:
+        return
+    pins = dict(c.owner_pins or {})
+    for s, (old, _new) in changed.items():
+        if old is None:
+            pins.pop(s, None)
+        else:
+            pins[s] = old
+    c.owner_pins = pins if pins or item.before.get("owner_pins") is not None else None
 
 
 def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list) -> dict:
@@ -352,6 +406,7 @@ def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list
     log: dict = {}
     if "owner" in touched:
         log["owner"] = _restore_person(db, c, rows, "owner", before)
+        _restore_pins(c, item)
     if "department" in touched:
         value = _restore_person(db, c, rows, "department", before)
         c.department = value
@@ -376,15 +431,20 @@ def _restore_overlay(db: Session, item: BatchEditItem, rows: list, touched: list
 
 
 def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
-         scope_ok: Callable[[Finding], bool], ip: Optional[str]) -> dict:
+         scope_ok: Callable[[Finding], bool], ip: Optional[str],
+         may_reassign: bool = False, reassign_denied: str = "沒有權限",
+         recheck: Optional[Callable[[], Optional[bool]]] = None) -> dict:
     """整批復原。之後又被改過、沒權限、已不在最新一批的不動，列出來由人處理；逐筆一個交易（含稽核）。
-    同一弱點有多列時，每一列都要在權限內。資料庫忙碌就停下，回報做到哪（partial）。"""
+    同一弱點有多列時，每一列都要在權限內。資料庫忙碌就停下，回報做到哪（partial）。
+    給了 recheck 就以它為準：每筆拿到寫入鎖後問一次，None＝呼叫的人已停用或不能再動這個批次（剩下的全部不動、不改紀錄狀態）；
+    True／False＝現在有沒有改派權。沒有時負責人／部門不還原、該筆列為沒復原，其他欄位照常還原。"""
     batch_id, kind = b.id, b.kind
     todo = [(it.id, it.vuln_key, it.host, it.name) for it in items_of(db, batch_id) if it.status != "reverted"]
     lb_id = latest_batch_id(db)
     # 迴圈前結束查詢用的交易：之後每一筆都是「拿寫入鎖 → 重讀 → 寫 → commit」，鎖之前不碰 ORM 屬性
     db.rollback()
     reverted, kept = 0, []
+    partly = 0   # kept 裡面有幾筆是其他欄位已經還原的
     stopped = 0
     for done, (item_id, key, host, name) in enumerate(todo):
         yield_to_others(done)
@@ -395,8 +455,15 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
             if item.status == "reverted":   # 另一個復原剛做完這筆：不改它的紀錄
                 db.commit()
                 continue
+            if recheck is not None:
+                may_reassign = recheck()
+            if may_reassign is None:
+                db.rollback()
+                kept += [{"host": h, "name": n, "reason": "沒有權限"} for _i, _k, h, n in todo[done:]]
+                break
             rows = rows_by_key.get(key)
-            att, touched, why = None, [], None
+            att, touched, denied, why = None, [], [], None
+            moved = []
             if not rows or latest_batch_id(db) != lb_id:
                 why = "已不在最新一批資料裡"
             else:
@@ -415,16 +482,34 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
                         why = "這份佐證已經被刪除"
                 else:
                     now_st = state(db, rows[0])
-                    touched = [g for g, keys in GROUPS.items() if any(item.before[k] != item.after[k] for k in keys)]
+                    undone = item.after.get(UNDONE_KEY) or []
+                    touched = [g for g, keys in GROUPS.items()
+                               if g not in undone and any(item.before.get(k) != item.after.get(k) for k in keys)]
+                    # 之後匯入依記憶換過負責人／部門（W32-E）＝不算人改過：現值不動，只把這次教的記憶拿掉
+                    wrote = _pins_changed(item)
+                    follow = bool(wrote and lb_id != item.import_batch_id
+                                  and all((now_st["owner_pins"] or {}).get(s) == new for s, (_o, new) in wrote.items()))
+                    moved = [g for g in REASSIGN_GROUPS if follow and g in touched
+                             and now_st[g + "_override"] != item.after.get(g + "_override")]
+                    touched = [g for g in touched if g not in moved]
                     changed = [FIELD_LABEL[g] for g in touched
-                               if any(now_st[k] != item.after[k] for k in GROUPS[g])]
+                               if any(k in item.after and now_st[k] != item.after[k] for k in GROUPS[g])]
                     if changed:
                         why = "之後又被改過（%s）" % "、".join(changed)
+                    elif not may_reassign:
+                        denied = [g for g in touched if g in REASSIGN_GROUPS]
+                        touched = [g for g in touched if g not in REASSIGN_GROUPS]
+                        denied = moved + denied   # 記憶也是改派的一部分：沒有改派權就留著，之後有權的人再按一次
+                        if denied and not touched:
+                            why = reassign_denied
             if why:
                 item.status, item.reason = "kept", why
+                partly += _partly(item)
                 db.commit()
                 kept.append({"host": host, "name": name, "reason": why})
                 continue
+            if kind != "attach" and moved and may_reassign:
+                _restore_pins(cases._get_or_create_case(db, rows[0]), item)
             if kind == "attach":
                 log_name = att.orig_name
                 db.delete(att)   # 只解除關聯，實體檔保留
@@ -435,6 +520,13 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
                 log["batch_undo"] = batch_id
                 db.add(AuditLog(username=username, action="set_overlay", target="vuln:%s" % key,
                                 detail=str(log), ip=ip))
+            if denied:   # 只還原了一部分：仍算沒復原，之後有改派權的人再按一次才收得回負責人／部門
+                item.status, item.reason = "kept", reassign_denied
+                item.after = dict(item.after, **{UNDONE_KEY: (item.after.get(UNDONE_KEY) or []) + touched})
+                db.commit()
+                partly += 1
+                kept.append({"host": host, "name": name, "reason": reassign_denied})
+                continue
             item.status, item.reason = "reverted", None
             db.commit()
             reverted += 1
@@ -444,6 +536,8 @@ def undo(db: Session, b: BatchEdit, username: Optional[str], rows_by_key: dict,
             stopped = len(todo) - done
             break
     out = {"no": batch_id, "reverted": reverted, "kept": kept}
+    if partly:   # 部分復原筆數（含在 kept 裡）；下面的 partial（布林）是「中途停止」，兩回事
+        out["partial_count"] = partly
     if stopped:
         out["partial"] = True
         out["message"] = ("部分復原：已復原 %d 筆，還有 %d 筆沒做到，稍後再按一次「整批復原」" % (reverted, stopped)

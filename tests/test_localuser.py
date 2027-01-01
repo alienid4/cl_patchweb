@@ -39,10 +39,10 @@ def test_create_local_user_rejects_short_password(client):
 
 
 def test_seed_test_skips_existing(client):
-    r1 = client.post("/api/users/seed-test", json={"password": "test-1234"}).json()
+    r1 = client.post("/api/users/seed-test", json={"password": "test-1234", "approval_no": "A-1", "reason": "測試"}).json()
     assert r1["created"] == 3
     # 再按一次：全部已存在 → 不再建立
-    r2 = client.post("/api/users/seed-test", json={"password": "other-9999"}).json()
+    r2 = client.post("/api/users/seed-test", json={"password": "other-9999", "approval_no": "A-1", "reason": "測試"}).json()
     assert r2["created"] == 0
     assert all(a["status"] == "exists" for a in r2["accounts"])
 
@@ -51,8 +51,8 @@ def test_delete_user_guards(client, engine):
     from sqlalchemy.orm import Session, sessionmaker
     fac = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
     # 建兩個 super + 一個 user
-    client.post("/api/users/local", json={"username": "s1", "password": "test-1234", "role": "super_admin"})
-    client.post("/api/users/local", json={"username": "s2", "password": "test-1234", "role": "super_admin"})
+    client.post("/api/users/local", json={"username": "s1", "password": "test-1234", "role": "super_admin", "approval_no": "A-1", "reason": "測試"})
+    client.post("/api/users/local", json={"username": "s2", "password": "test-1234", "role": "super_admin", "approval_no": "A-1", "reason": "測試"})
     client.post("/api/users/local", json={"username": "u1", "password": "test-1234", "role": "user"})
     with fac() as s:
         from webvuln.models import User

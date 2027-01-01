@@ -107,7 +107,8 @@ def test_zero_mails_and_audit_busy_reports_zero_sent(client, engine, session, mo
     sent = _smtp(monkeypatch)
     holders = _busy_at_audit(monkeypatch, engine)
     try:
-        r = client.post("/api/send-reminders", json={"owners": []})
+        r = client.post("/api/send-reminders",
+                        json={"owners": [], "request_id": "r1", "expected_last_run_id": None})
     finally:
         for h in holders:
             _release(h)
@@ -163,10 +164,10 @@ def _cut(src, start, end):
 @pytest.mark.parametrize("what", ["run-now", "test", "test-run", "send-reminders"])
 def test_frontend_mail_busy_message_stays_on_screen(what):
     src = (APP / "frontend" / "js" / "webext.js").read_text(encoding="utf-8")
-    helpers = _cut(src, "  function warnRecordPending(", "  async function jget(")
+    helpers = _cut(src, "  function warnRecordPending(", "  // 讀「左側目前選的部門」")
     if what == "send-reminders":
         js = ("var blocked=false,checks={a:{checked:true}},data={},result=node('div'),box=node('div');"
-              "function qd(){return ''}\n" + helpers +
+              "function qd(){return ''} var global=globalThis;\n" + helpers +
               _cut(src, "    var sending = false;\n    var sendBtn", "    UI.openModal('一鍵發送（催辦信）'") +
               "(async function(){await sendBtn.on.click();"
               "process.stdout.write(JSON.stringify({shown:all(result),btn:sendBtn.textContent,disabled:sendBtn.disabled}))})()")
@@ -174,12 +175,12 @@ def test_frontend_mail_busy_message_stays_on_screen(what):
         press = {"run-now": "await bNow.on.click(); var shown=all(out), btn=bNow;",
                  "test": "bSample.on.click(); await modal.go.on.click(); var shown=all(modal.body), btn=modal.go;",
                  "test-run": "bFull.on.click(); await modal.go.on.click(); var shown=all(modal.body), btn=modal.go;"}[what]
-        js = ("var data={departments:['D1']},tt={},pv={},jobs=[];"
-              "var bSample=node('b'),bFull=node('b'),bNow=node('b'),out=node('div');"
+        js = ("var global=globalThis,data={departments:['D1']},tt={},pv={},jobs=[];"
+              "var bSample=node('b'),bFull=node('b'),bNow=node('b'),out=node('div'),nowReq=null;"
               "function myTestAddr(){return 'me@corp.test'} function showResult(){} function refreshBanner(){}\n" + helpers +
               _cut(src, "  async function amSend(", "  function amTable(") +
               _cut(src, "      // 測試收件人：自己填", "      if (!jobs.length)") +
-              "(async function(){" + press +
+              "(async function(){nowReq=newMailReq(null);" + press +
               "process.stdout.write(JSON.stringify({shown:shown,btn:btn.textContent,disabled:btn.disabled,closed:closed}))})()")
     js = "var DETAIL=" + json.dumps(MAIL_BUSY) + ";\n" + _FAKE_UI + js
     out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, encoding="utf-8", check=True).stdout)

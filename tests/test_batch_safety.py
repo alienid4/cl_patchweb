@@ -16,7 +16,9 @@ from webvuln import batchedit, cases, config, query, security
 from webvuln.models import Attachment, AuditLog, BatchEdit, BatchEditItem, Case, Finding
 
 _JS = Path(__file__).resolve().parents[1] / "frontend" / "js" / "iprange.js"
-TODAY = dt.date.today().isoformat()
+# 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+def _today():
+    return dt.date.today().isoformat()
 
 
 def _node(expr: str, data) -> object:
@@ -142,8 +144,8 @@ def test_bulk_note_append_replace(client):
     ids = _ids(client)
     _bulk(client, ids[:1], set_note=True, note="原本的")
     _bulk(client, ids, set_note=True, note="已送資安")
-    assert _note(client, "h1") == "%s 原本的\n%s 已送資安" % (TODAY, TODAY)
-    assert _note(client, "h2") == "%s 已送資安" % TODAY
+    assert _note(client, "h1") == "%s 原本的\n%s 已送資安" % (_today(), _today())
+    assert _note(client, "h2") == "%s 已送資安" % _today()
     again = _bulk(client, ids, set_note=True, note="已送資安")
     assert again["changed"] == 0 and again["unchanged"] == 2 and again["batch_no"] is None
     empty = _bulk(client, ids, set_note=True, note="")        # 附加空字串＝不改
@@ -232,17 +234,21 @@ def test_permissions_preview_apply_undo(client, engine, monkeypatch):
 
 
 def test_undo_still_checks_row_scope(client, engine, monkeypatch):
-    """本人把負責人換給別人後，那筆已不在自己範圍：自己復原不了，管理員可以。"""
+    """本人改完備註、管理員再把那筆換給別人：已不在本人範圍，本人復原不了，管理員可以。"""
     _import(client, [_row("h1")])
     _users(engine)
     monkeypatch.setattr(config, "NO_AUTH", False)
     _login(client, "u_wang")
-    no = _bulk(client, _findings_all(engine), set_owner=True, owner="李小華")["batch_no"]
+    ids = _findings_all(engine)
+    no = _bulk(client, ids, set_note=True, note="本人備註")["batch_no"]
+    _login(client, "boss")
+    assert client.post("/api/findings/%d/overlay" % ids[0], json={"set_owner": True, "owner": "李小華"}).status_code == 200
+    _login(client, "u_wang")
     r = _undo(client, no)
     assert r["reverted"] == 0 and r["kept"][0]["reason"] == "沒有權限"
     _login(client, "boss")
     assert _undo(client, no)["reverted"] == 1
-    assert _case(engine, "h1")["owner_override"] is None
+    assert not _case(engine, "h1")["track_note"]
 
 
 def _findings_all(engine):
@@ -316,7 +322,8 @@ def test_reimport_keeps_overlay_and_undo_uses_new_excel_value(client, engine):
                set_note=True, note="備註", set_progress=True, progress="處理中")["batch_no"]
     _import(client, [_row("h1", owner="新承辦", dept="新部門")])     # Excel 換人了
     f = _find(client)[0]
-    assert (f["owner"], f["department"], f["progress"]) == ("李小華", "丙部", "處理中") and f["track_note"].endswith("備註")
+    # W32-E：來源換了新名字 → 負責人與當初一起指定的部門跟著來源；其他欄位不動
+    assert (f["owner"], f["department"], f["progress"]) == ("新承辦", "新部門", "處理中") and f["track_note"].endswith("備註")
     assert _undo(client, no)["reverted"] == 1
     f = _find(client)[0]
     assert (f["owner"], f["department"], f["progress"], f["track_note"]) == ("新承辦", "新部門", "", None)

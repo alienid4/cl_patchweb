@@ -13,13 +13,13 @@ from webvuln.db import _make_engine
 from webvuln.models import AuditLog, Base, Case, Finding
 from webvuln.schemas import FindingIn, ImportIn
 
-T = dt.date.today()
 DEPT = "資訊架構部"
 CONF = "資安已確認結案"
 
 
 def d(n):
-    return (T + dt.timedelta(days=n)).isoformat()
+    # 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+    return (dt.date.today() + dt.timedelta(days=n)).isoformat()
 
 
 def _f(i, **kw):
@@ -40,7 +40,8 @@ def _batch():
     ]
 
 
-EV = {"confirm_by": "資安王小明", "confirm_date": d(-1), "confirm_basis": "email：主旨 10/27 弱點複測結果"}
+def EV():
+    return {"confirm_by": "資安王小明", "confirm_date": d(-1), "confirm_basis": "email：主旨 10/27 弱點複測結果"}
 
 
 def _imp(client, fs, name):
@@ -56,7 +57,8 @@ def _hosts(client, **params):
     return {r["host"] for r in client.get("/api/findings", params=params).json()}
 
 
-def _confirm(client, fid, ev=EV, **extra):
+def _confirm(client, fid, ev=..., **extra):
+    ev = EV() if ev is ... else ev  # 沒帶＝預設證據；帶 None＝故意不附證據
     body = dict({"set_progress": True, "progress": CONF}, **(ev or {}))
     body.update(extra)
     return client.post(f"/api/findings/{fid}/overlay", json=body)
@@ -72,9 +74,9 @@ def test_evidence_required(client, session):
     ids = _ids(client)
     a = ids["10.50.0.1"]
     assert _confirm(client, a, ev=None).status_code == 400                                     # 沒證據
-    assert _confirm(client, a, ev={k: v for k, v in EV.items() if k != "confirm_basis"}).status_code == 400
-    assert _confirm(client, a, ev=dict(EV, confirm_date=d(1))).status_code == 400              # 未來日期
-    assert _confirm(client, a, ev=dict(EV, confirm_date="2026/13/40")).status_code == 400
+    assert _confirm(client, a, ev={k: v for k, v in EV().items() if k != "confirm_basis"}).status_code == 400
+    assert _confirm(client, a, ev=dict(EV(), confirm_date=d(1))).status_code == 400              # 未來日期
+    assert _confirm(client, a, ev=dict(EV(), confirm_date="2026/13/40")).status_code == 400
     assert _confirm(client, ids["10.50.0.5"]).status_code == 400                               # Excel 已結案
     # 失敗不留任何東西（含同時帶的備註）
     assert _confirm(client, a, ev=None, set_note=True, note="不該存").status_code == 400
@@ -83,11 +85,11 @@ def test_evidence_required(client, session):
     assert r.status_code == 200, r.text
     c = _case_of(session, "10.50.0.1")
     assert (c.status, c.confirm_by, c.confirm_date.isoformat(), c.confirm_basis) == (
-        CONF, EV["confirm_by"], EV["confirm_date"], EV["confirm_basis"])
+        CONF, EV()["confirm_by"], EV()["confirm_date"], EV()["confirm_basis"])
     # 同狀態重存（編輯視窗只改備註）不帶證據 → 沿用原證據
     assert client.post(f"/api/findings/{a}/overlay", json={"set_progress": True, "progress": CONF,
                                                            "set_note": True, "note": "x"}).status_code == 200
-    assert _case_of(session, "10.50.0.1").confirm_by == EV["confirm_by"]
+    assert _case_of(session, "10.50.0.1").confirm_by == EV()["confirm_by"]
     # 清掉狀態 → 證據一起清
     assert client.post(f"/api/findings/{a}/overlay", json={"set_progress": True, "progress": ""}).status_code == 200
     c = _case_of(session, "10.50.0.1")
@@ -112,7 +114,7 @@ def test_counts_drop_everywhere(client, session):
     assert r["sec_confirmed_count"] == 1 and r["excel_unresolved"] == r0["unresolved"]
     assert [x["host"] for x in r["sec_confirmed_list"]] == ["10.50.0.1"]
     row = r["sec_confirmed_list"][0]
-    assert row["confirm_by"] == EV["confirm_by"] and row["progress_state"] == "已確認待更新"
+    assert row["confirm_by"] == EV()["confirm_by"] and row["progress_state"] == "已確認待更新"
     assert "10.50.0.1" not in {x["host"] for x in r["overdue_list"] + r["need_apply_list"]}
 
     # 下鑽：預設未結案不含；「資安已確認」只列它；全部含
@@ -189,18 +191,18 @@ def test_reimport_keeps_then_excel_close_clears(client, session):
     _confirm(client, ids["10.50.0.1"])
     _imp(client, _batch(), "b.xlsx")                       # 重匯（Excel 還沒更新）→ 保留
     assert _hosts(client, status="資安已確認") == {"10.50.0.1"}
-    assert _case_of(session, "10.50.0.1").confirm_by == EV["confirm_by"]
+    assert _case_of(session, "10.50.0.1").confirm_by == EV()["confirm_by"]
     b3 = _batch()
     b3[0] = _f(1, remediation_due=d(-5), close_status="已結案")
     _imp(client, b3, "c.xlsx")                             # Excel 終於結案 → 自動解除
     c = _case_of(session, "10.50.0.1")
     assert (c.status, c.confirm_by, c.confirm_date, c.confirm_basis) == ("", None, None, None)
     logs = session.execute(select(AuditLog).where(AuditLog.action == "auto_resolve_confirm")).scalars().all()
-    assert len(logs) == 1 and logs[0].username == "系統" and EV["confirm_basis"] in logs[0].detail
+    assert len(logs) == 1 and logs[0].username == "系統" and EV()["confirm_basis"] in logs[0].detail
     fid = _ids(client)["10.50.0.1"]
     txt = " ".join(i["text"] for i in client.get(f"/api/findings/{fid}/history").json()["items"])
     assert "資安 Excel 已結案，自動解除" in txt
-    assert "確認人 → 資安王小明" in txt and "依據 → " + EV["confirm_basis"] in txt     # 設定時的證據也在歷程
+    assert "確認人 → 資安王小明" in txt and "依據 → " + EV()["confirm_basis"] in txt     # 設定時的證據也在歷程
     _imp(client, b3, "d.xlsx")                             # 冪等
     assert len(session.execute(select(AuditLog).where(AuditLog.action == "auto_resolve_confirm")).scalars().all()) == 1
     # 來源消失 → 保留
@@ -212,7 +214,7 @@ def test_reimport_keeps_then_excel_close_clears(client, session):
 def test_stale_and_setting(client, session, super_login):
     _imp(client, _batch(), "a.xlsx")
     ids = _ids(client)
-    assert _confirm(client, ids["10.50.0.1"], ev=dict(EV, confirm_date=d(-20))).status_code == 200
+    assert _confirm(client, ids["10.50.0.1"], ev=dict(EV(), confirm_date=d(-20))).status_code == 200
     r = client.get("/api/report").json()
     assert r["sec_confirmed_stale_count"] == 1 and r["confirm_stale_days"] == 14
     assert r["sec_confirmed_list"][0]["progress_state"] == "確認逾期未更新"
@@ -228,9 +230,9 @@ def test_stale_and_setting(client, session, super_login):
 def test_auto_mail_dunning_and_inventory(client, session):
     _imp(client, _batch(), "a.xlsx")
     ids = _ids(client)
-    _confirm(client, ids["10.50.0.1"], ev=dict(EV, confirm_date=d(-20)))
+    _confirm(client, ids["10.50.0.1"], ev=dict(EV(), confirm_date=d(-20)))
     cfg = automail.get_settings(session)
-    jobs = automail.build_jobs(session, cfg, {"subject_prefix": ""}, T, departments=[DEPT], force=True)
+    jobs = automail.build_jobs(session, cfg, {"subject_prefix": ""}, dt.date.today(), departments=[DEPT], force=True)
     dun = [j for j in jobs if j["kind"] == automail.KIND_DUN]
     hosts = {it["host"] for j in dun for it in j["items"]}
     assert "10.50.0.1" not in hosts and "10.50.0.4" in hosts
@@ -247,10 +249,10 @@ def test_bulk_with_evidence(client, session):
                                                          "set_note": True, "note": "不該存"})
     assert r.json()["applied"] == 0 and len(r.json()["failed"]) == 2
     assert all(not _case_of(session, h).track_note for h in ("10.50.0.2", "10.50.0.3"))
-    r = client.post("/api/findings/bulk-overlay", json=dict({"ids": two, "set_progress": True, "progress": CONF}, **EV))
+    r = client.post("/api/findings/bulk-overlay", json=dict({"ids": two, "set_progress": True, "progress": CONF}, **EV()))
     assert r.json()["applied"] == 2
     assert _hosts(client, status="資安已確認") == {"10.50.0.2", "10.50.0.3"}
-    assert all(_case_of(session, h).confirm_basis == EV["confirm_basis"] for h in ("10.50.0.2", "10.50.0.3"))
+    assert all(_case_of(session, h).confirm_basis == EV()["confirm_basis"] for h in ("10.50.0.2", "10.50.0.3"))
 
 
 def _db(tmp_path, name):
@@ -265,13 +267,13 @@ def _db(tmp_path, name):
 def test_casebackup_carries_evidence(tmp_path):
     a, b = _db(tmp_path, "a.db"), _db(tmp_path, "b.db")
     fa = a.execute(select(Finding).where(Finding.host == "10.50.0.1")).scalars().first()
-    cases.set_overlay(a, fa.id, dict({"progress": CONF}, **EV))
+    cases.set_overlay(a, fa.id, dict({"progress": CONF}, **EV()))
     data = casebackup.export(a)
     it = next(x for x in data["items"] if x["status"] == CONF)
-    assert (it["confirm_by"], it["confirm_date"], it["confirm_basis"]) == (EV["confirm_by"], EV["confirm_date"], EV["confirm_basis"])
+    assert (it["confirm_by"], it["confirm_date"], it["confirm_basis"]) == (EV()["confirm_by"], EV()["confirm_date"], EV()["confirm_basis"])
     # B 機同一筆已有不同證據 → 衝突，預設保留現有，勾覆蓋才換
     fb = b.execute(select(Finding).where(Finding.host == "10.50.0.1")).scalars().first()
-    cases.set_overlay(b, fb.id, dict({"progress": CONF}, **dict(EV, confirm_by="別人")))
+    cases.set_overlay(b, fb.id, dict({"progress": CONF}, **dict(EV(), confirm_by="別人")))
     r = casebackup.restore(b, data, apply=True)
     assert r["skipped_conflict"] == 1
     cb = b.execute(select(Case).where(Case.vuln_key == cases.key_str(fb))).scalars().first()
@@ -280,7 +282,7 @@ def test_casebackup_carries_evidence(tmp_path):
     b.expire_all()
     cb = b.execute(select(Case).where(Case.vuln_key == cases.key_str(fb))).scalars().first()
     assert (cb.status, cb.confirm_by, cb.confirm_date.isoformat(), cb.confirm_basis) == (
-        CONF, EV["confirm_by"], EV["confirm_date"], EV["confirm_basis"])
+        CONF, EV()["confirm_by"], EV()["confirm_date"], EV()["confirm_basis"])
     assert casebackup.restore(b, data, apply=True)["same"] == 1
     assert query.find(b, status="資安已確認")[0]["host"] == "10.50.0.1"
 
@@ -289,7 +291,7 @@ def test_casebackup_skips_confirmed_when_target_closed(tmp_path):
     """還原到的那台這筆 Excel 已結案 → 不還原成資安已確認（備註照搬），預覽列警告。"""
     a = _db(tmp_path, "a.db")
     fa = a.execute(select(Finding).where(Finding.host == "10.50.0.1")).scalars().first()
-    cases.set_overlay(a, fa.id, dict({"progress": CONF, "note": "照搬"}, **EV))
+    cases.set_overlay(a, fa.id, dict({"progress": CONF, "note": "照搬"}, **EV()))
     data = casebackup.export(a)
     eng = _make_engine(f"sqlite:///{(tmp_path / 'b.db').as_posix()}")
     Base.metadata.create_all(eng)

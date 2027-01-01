@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import threading
 from contextvars import ContextVar
 from typing import Optional
 
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from collections import defaultdict
 
+from . import names
 from .config import SLA_POLICY_DAYS, lead_days
 from .logic import (CLOSE_DONE, CLOSE_OPEN, SEVERITIES, STAGE_EXCEPTION,
                     STAGE_EXTENSION, STAGE_ORIGINAL, applied_exc, applied_ext, overdue_days,
@@ -39,26 +41,17 @@ def latest_batch(session: Session) -> Optional[ImportBatch]:
 SHEET_SCOPE: ContextVar[Optional[str]] = ContextVar("SHEET_SCOPE", default=None)
 
 # 「登入者能看的範圍」（使用者 2026-10-06：AD 登入看週報，應該只看到自己的弱點）。由 main 的中介層依登入者設定：
-#   None＝不限（Super Admin／免登入模式／排程等沒有請求的背景工作）
-#   ("owner", 名字)＝一般使用者只看負責人是自己的；("dept", 部門)＝部門窗口只看自己部門；("deny", "")＝看不到（缺名字或部門）
-# 跟寫入權限 _scope_ok 同一套規則：看得到的＝改得了的。
-VIEW_SCOPE: ContextVar[Optional[tuple]] = ContextVar("VIEW_SCOPE", default=None)
+#   None＝不限（Super Admin／免登入模式／排程等沒有請求的背景工作）；其餘是 access.Scope（W23，看與改分開判斷）。
+VIEW_SCOPE: ContextVar[Optional[object]] = ContextVar("VIEW_SCOPE", default=None)
 
 
 def _in_view(f: Finding) -> bool:
     sc = VIEW_SCOPE.get()
-    if not sc:
-        return True
-    kind, val = sc
-    if kind == "owner":
-        return bool(val) and (f.owner or "").strip() == val
-    if kind == "dept":
-        return bool(val) and (f.department or "") == val
-    return False
+    return sc is None or sc.sees(f.owner, f.department, f.owner_emp)
 
 
 def _view_filter(rows):
-    return rows if not VIEW_SCOPE.get() else [f for f in rows if _in_view(f)]
+    return rows if VIEW_SCOPE.get() is None else [f for f in rows if _in_view(f)]
 
 
 def _latest_findings(session: Session, department: Optional[str] = None) -> list[Finding]:
@@ -305,14 +298,8 @@ def departments(session: Session) -> list[str]:
 
 
 def owners(session: Session) -> list[str]:
-    """最新快照的既有負責人清單(去重排序)，供編輯視窗可搜尋下拉。"""
-    b = latest_batch(session)
-    if not b:
-        return []
-    rows = session.execute(
-        select(Finding.owner).where(Finding.batch_id == b.id).distinct()
-    ).scalars().all()
-    return sorted(o.strip() for o in rows if o and o.strip())
+    """最新快照的既有負責人清單(去重排序)，供編輯視窗可搜尋下拉。只列看得到範圍裡的（W23）。"""
+    return sorted({f.owner.strip() for f in _latest_findings(session) if f.owner and f.owner.strip()})
 
 
 def summary(session: Session, department: Optional[str] = None,
@@ -379,7 +366,7 @@ def summary(session: Session, department: Optional[str] = None,
 _PORT_COLS = ("port", "destinationport")   # 1、2 工作表的 Port；3 工作表的 Destination Port
 
 
-def _raw_port(raw: dict) -> str:
+def raw_port(raw: dict) -> str:
     """從原始列取埠號（欄名去空白、不分大小寫）；空、0、非數字都當沒有。"""
     for k, v in (raw or {}).items():
         if re.sub(r"\s+", "", str(k)).lower() in _PORT_COLS and v not in (None, ""):
@@ -395,7 +382,7 @@ def display_host(f) -> Optional[str]:
     raw = f.raw or {}
     if f.host:
         # V3.002：同一台主機同一個弱點開在不同埠會變成兩列，只顯示 IP 使用者分不出來 → 帶上埠號
-        port = _raw_port(raw)
+        port = raw_port(raw)
         if port:
             return ("%s port %s" if ":" in f.host else "%s:%s") % (f.host, port)
         return f.host
@@ -722,6 +709,7 @@ def _drop_heavy_columns(columns: list, rows: list) -> tuple[list, list, list]:
 # 伺服器端快取：同一批資料只算一次（開機後、匯入後先算好），之後開頁直接回傳 bytes。
 # 2026-10-06 測試主機實測：每次重算 0.44 秒；快照只跟匯入批次有關（不含承辦疊加層），批次沒換就不會變。
 _SNAP_CACHE: dict = {}
+_SNAP_LOCK = threading.Lock()   # 清舊鍵＋寫入要一氣呵成（同步端點跑在多執行緒）
 
 
 def _overrides(session: Session) -> tuple[dict, dict]:
@@ -742,11 +730,17 @@ def _confirmed_keys(session: Session) -> set:
 
 
 def override_sig(session: Session) -> str:
-    """換人紀錄＋資安已確認結案的指紋（穩定、跨重啟不變）：伺服器快取與瀏覽器 IndexedDB 快取都用它判斷要不要重抓。"""
+    """換人紀錄＋資安已確認結案＋負責人員編的指紋（穩定、跨重啟不變）：伺服器快取與瀏覽器 IndexedDB 快取都用它判斷要不要重抓。
+    員編決定「誰看得到哪一列」，改綁後指紋一定要跟著變。"""
     import hashlib
     ov_o, ov_d = _overrides(session)
     conf = sorted(_confirmed_keys(session))
     sig = (sorted(ov_o.items()), sorted(ov_d.items())) + ((tuple(conf),) if conf else ())   # 沒確認時指紋跟舊版一樣
+    b = latest_batch(session)
+    emps = session.execute(select(Finding.id, Finding.owner_emp).where(
+        Finding.batch_id == b.id, Finding.owner_emp.isnot(None)).order_by(Finding.id)).all() if b else []
+    if emps:
+        sig += (tuple((i, e) for i, e in emps),)
     return hashlib.sha1(repr(sig).encode("utf-8")).hexdigest()[:12]
 
 
@@ -754,13 +748,20 @@ def snapshot_bytes(session: Session, light: bool = True) -> bytes:
     import json as _json
     b = latest_batch(session)
     ov_sig = override_sig(session)   # 改了負責人／部門也要讓快取失效（總覽要跟週報同一套數字）
-    key = (b.id if b else None, b.imported_at.isoformat() if (b and b.imported_at) else None, light, ov_sig)
+    sc = VIEW_SCOPE.get()
+    key = (b.id if b else None, b.imported_at.isoformat() if (b and b.imported_at) else None, light, ov_sig,
+           None if sc is None else sc.key)
     hit = _SNAP_CACHE.get(key)
     if hit is not None:
         return hit
     data = _json.dumps(snapshot(session, light=light), ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
-    _SNAP_CACHE.clear()          # 只留最新一批，舊的丟掉
-    _SNAP_CACHE[key] = data
+    with _SNAP_LOCK:
+        # list() 先抄一份鍵、pop 不怕已經沒了：別處（刪批）不拿鎖直接 clear() 也不會炸
+        for k in [k for k in list(_SNAP_CACHE) if k[:4] != key[:4]]:   # 只留最新一批；同一批各範圍各一份
+            _SNAP_CACHE.pop(k, None)
+        if len(_SNAP_CACHE) >= 50:
+            _SNAP_CACHE.clear()
+        _SNAP_CACHE[key] = data
     return data
 
 
@@ -855,8 +856,8 @@ def snapshot(session: Session, light: bool = False) -> dict:
         return {"source_file": None, "imported_at": None, "sheets": []}
     scs = {sc.sheet_key: sc.columns for sc in session.execute(
         select(SheetColumns).where(SheetColumns.batch_id == b.id)).scalars().all()}
-    findings = session.execute(
-        select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all()
+    findings = _view_filter(session.execute(
+        select(Finding).where(Finding.batch_id == b.id).order_by(Finding.id)).scalars().all())
     order: list[str] = []
     by: dict[str, list] = {}
     fids: dict[str, list] = {}
@@ -1080,13 +1081,15 @@ def trend(session: Session, department: Optional[str] = None,
         batches = batches[-limit:]        # 只看最近 N 批
     out = []
     pmap = submitted_map(session)
+    from .changes import eff, old_batch_filter   # 延後匯入避免循環
+    old_rows = old_batch_filter(session)
     for b in batches:
         q = select(Finding).where(Finding.batch_id == b.id, Finding.close_status == CLOSE_OPEN)
-        if department and department != "全部":
-            q = q.where(Finding.department == department)
         if SHEET_SCOPE.get():   # 跟著週報選的工作表走（2026-10-27：趨勢線用了全部工作表，逾期 55 對不上卡片 54）
             q = q.where(Finding.sheet_key == SHEET_SCOPE.get())
-        rows = _view_filter(session.execute(q).scalars().all())
+        rows = (_view_filter if b.is_latest else old_rows)(session.execute(q).scalars().all())
+        if department and department != "全部":   # 舊批的部門跟比較表同一套
+            rows = [f for f in rows if (f.department if b.is_latest else eff(f, "department")) == department]
         if b.is_latest:   # 最新批扣掉資安已確認結案（跟卡片同一套，2026-10-28）
             rows = [f for f in rows if effectively_open(f, pmap)]
         else:             # 舊批：用那批被換掉當下拍下的進度（跟「與上次比較」的上次未結同一套）；沒拍到就照 Excel
@@ -1121,8 +1124,10 @@ def close_stats(session: Session, department: Optional[str] = None,
             q = q.where(Finding.department == department)
         if SHEET_SCOPE.get():   # 跟著週報選的工作表走（2026-10-27：趨勢線用了全部工作表，逾期 55 對不上卡片 54）
             q = q.where(Finding.sheet_key == SHEET_SCOPE.get())
-        return {vuln_key(f): f for f in _view_filter(session.execute(q).scalars().all())}
+        return {vuln_key(f): f for f in (_view_filter if b.is_latest else old_rows)(session.execute(q).scalars().all())}
 
+    from .changes import old_batch_filter   # 延後匯入避免循環
+    old_rows = old_batch_filter(session)
     cur = _rows(latest)
     old = _rows(prev)
 
@@ -1251,30 +1256,38 @@ def weekly_report(session: Session, department: Optional[str] = None,
     # 用 Counter 相減算新增/解決，淨變化＝新增−解決 精準兜得起來(重複列也算對)。
     from collections import Counter
     _latest_b, _prev_b = _two_latest_batches(session)
-    def _open_keys(batch):
+    from .changes import eff, old_batch_filter   # 延後匯入避免循環
+    old_rows = old_batch_filter(session)
+    def _open_keys(batch, everyone=False):
+        """everyone＝不看部門／負責人／登入範圍：分得出「真的解決」跟「只是換人、換部門」（W32-E）。"""
         if not batch:
             return Counter()
         q = select(Finding).where(Finding.batch_id == batch.id, Finding.close_status == CLOSE_OPEN)
-        if department and department != "全部":
-            q = q.where(Finding.department == department)
         if SHEET_SCOPE.get():   # 跟著週報選的工作表走（2026-10-27：趨勢線用了全部工作表，逾期 55 對不上卡片 54）
             q = q.where(Finding.sheet_key == SHEET_SCOPE.get())
-        rows = _view_filter(session.execute(q).scalars().all())
-        if owner:
-            rows = [f for f in rows if (f.owner or "").strip() == owner]
+        rows = session.execute(q).scalars().all()
+        if not everyone:
+            latest = batch is _latest_b
+            rows = (_view_filter if latest else old_rows)(rows)
+            val = (lambda f, k: getattr(f, k)) if latest else eff
+            if department and department != "全部":
+                rows = [f for f in rows if val(f, "department") == department]
+            if owner:
+                rows = [f for f in rows if (val(f, "owner") or "").strip() == owner]
         # 資安已確認結案＝已結（2026-10-28）：本批用目前的標記；上批用換批當下拍下的進度（沒拍到就照 Excel）
-        if batch is _latest_b:
-            rows = [f for f in rows if effectively_open(f, _pm)]
-        else:
-            rows = [f for f in rows if effectively_open(f, _batch_snap(session, batch.id))]
+        snap = _pm if batch is _latest_b else _batch_snap(session, batch.id)
+        rows = [f for f in rows if effectively_open(f, snap)]
         return Counter("|".join(vuln_key(f)) for f in rows)   # 多重集合：同鍵重複列各算一次
     if _prev_b:
         _cur_k = _open_keys(_latest_b); _prv_k = _open_keys(_prev_b)
         _now = sum(_cur_k.values()); _prev = sum(_prv_k.values())   # 列數(與未結案同口徑)
-        change = {"has_prev": True, "prev": _prev, "now": _now,
-                  "delta": _now - _prev,
-                  "new": sum((_cur_k - _prv_k).values()),          # 這批多出來的列
-                  "resolved": sum((_prv_k - _cur_k).values())}      # 上批有、這批沒了的列
+        _new = _cur_k - _open_keys(_prev_b, True)        # 這批多出來的列
+        _gone = _prv_k - _open_keys(_latest_b, True)     # 上批有、這批整個沒了的列
+        change = {"has_prev": True, "prev": _prev, "now": _now, "delta": _now - _prev,
+                  "new": sum(_new.values()), "resolved": sum(_gone.values()),
+                  # 弱點還在、只是換進／換出這個範圍（換人、換部門）
+                  "moved_in": sum(((_cur_k - _prv_k) - _new).values()),
+                  "moved_out": sum(((_prv_k - _cur_k) - _gone).values())}
     else:
         change = {"has_prev": False}
 
@@ -1442,14 +1455,10 @@ def weekly_report(session: Session, department: Optional[str] = None,
             # 不在最新一批的歷史案：用承辦紀錄上的部門／負責人（覆蓋優先）判斷看得到看不到（Antigravity 檢核 #1/#2/#17）
             dep = (getattr(c, "department_override", None) or c.department or "")
             own = (getattr(c, "owner_override", None) or c.owner or "").strip()
-            if _sc:
-                kind, val = _sc
-                if kind == "owner" and not (val and own == val):
-                    return False
-                if kind == "dept" and not (val and dep == val):
-                    return False
-                if kind not in ("owner", "dept"):
-                    return False
+            # 案件已清掉的申請事件（W16）沒有員編欄：只能比姓名，同名就不給看
+            emp = getattr(c, "owner_emp", None) if getattr(c, "owner_emp_for", None) == names.owner_key(own) else None
+            if _sc is not None and not _sc.sees(own, dep, emp):
+                return False
             if department and department != "全部" and dep != department:
                 return False
             if owner and own != owner.strip():

@@ -9,6 +9,7 @@
 """
 import datetime as dt
 import email
+import smtplib
 from email.header import decode_header, make_header
 
 import pytest
@@ -90,10 +91,13 @@ def smtp(monkeypatch):
         def sendmail(self, frm, to, msg):
             state["n"] += 1
             if state["fail_on"] and state["n"] == state["fail_on"]:
-                raise OSError("boom")
+                raise smtplib.SMTPRecipientsRefused({list(to)[0]: (550, b"boom")})
             m = email.message_from_string(msg)
             sent.append({"env": list(to), "msg": m})
             return {}
+
+        def noop(self):
+            return (250, b"OK")
 
         def quit(self):
             pass
@@ -451,7 +455,7 @@ def test_health_endpoint_no_personal_data(client, session):
     assert "@" not in r.text and "喬峰" not in r.text and DEPT not in r.text
 
 
-def test_partial_refusal_counts_as_failure_and_alerts(session, smtp, monkeypatch):
+def test_partial_refusal_counts_separately_and_alerts(session, smtp, monkeypatch):
     sent, st = smtp
     _load(session)
     _settings(session, alert_recipients="ops@corp.test")
@@ -469,7 +473,7 @@ def test_partial_refusal_counts_as_failure_and_alerts(session, smtp, monkeypatch
     monkeypatch.setattr(automail.smtplib, "SMTP", _Refuse)
     r = automail.tick(session, MON)
     q = [d for d in r["result"]["details"] if d["label"] == "喬峰"][0]
-    assert q["status"] == "partial" and "chief@corp.test" in q["error"] and r["result"]["failed"] == 1
+    assert q["status"] == "partial" and "chief@corp.test" in q["error"] and (r["result"]["failed"], r["result"]["partial"]) == (0, 1)
     assert session.query(MailLog).filter_by(status="partial").count() >= 1
     (_k, ev), = automail.list_alerts(session)
     assert ev["status"] == "partial"                 # 告警本身也被部分拒收 → 記下、不重寄

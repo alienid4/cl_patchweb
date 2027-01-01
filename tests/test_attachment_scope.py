@@ -280,14 +280,13 @@ def test_history_requires_login(client, engine, monkeypatch, uploads):
 
 
 def test_history_hides_file_names_without_scope(client, engine, monkeypatch, uploads):
+    """W23：看不到這筆（非本人名下、不在可看部門）→ 整份歷程都不給（含備註與附件檔名）。"""
     fid = _history_setup(client, engine, monkeypatch)
     _login(client, "u_li")
-    texts = _history(client, fid)
-    joined = " ".join(texts)
-    for leak in ("a.pdf", "undo.pdf", "6B"):
-        assert leak not in joined
-    assert any(t.endswith("：上傳了佐證") for t in texts) and any(t.endswith("：刪除了佐證") for t in texts)
-    assert "歷程備註" in joined                           # 其他歷程不動
+    r = client.get("/api/findings/%d/history" % fid)
+    _denied(r)
+    for leak in ("a.pdf", "undo.pdf", "歷程備註"):
+        assert leak not in r.text
 
 
 @pytest.mark.parametrize("who", ["u_wang", "w", "boss"])
@@ -381,8 +380,7 @@ def test_single_delete_shows_in_history(client, engine, monkeypatch, uploads):
     assert client.delete("/api/attachments/%d" % att).status_code == 200
     assert any("刪除 其他 a.pdf" in t for t in _history(client, fid))
     _login(client, "u_li")
-    texts = _history(client, fid)
-    assert any(t.endswith("：刪除了佐證") for t in texts) and "a.pdf" not in " ".join(texts)
+    _denied(client.get("/api/findings/%d/history" % fid))   # W23：非本人名下看不到歷程
 
 
 # ── 批次上傳失敗不留孤兒檔 ──

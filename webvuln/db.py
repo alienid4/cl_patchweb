@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from sqlalchemy import create_engine, event
@@ -61,7 +62,9 @@ _ENSURE_COLUMNS = {
                      ("target_date", "DATE"), ("department_override", "VARCHAR(200)"),
                      ("confirm_by", "VARCHAR(100)"), ("confirm_date", "DATE"), ("confirm_basis", "VARCHAR(500)"),
                      ("owner_excel", "VARCHAR(100)"), ("department_excel", "VARCHAR(200)"),   # V2.113 清除覆蓋時還原
-                     ("rescan_sent_at", "DATETIME")],   # W15 已送複掃
+                     ("rescan_sent_at", "DATETIME"),   # W15 已送複掃
+                      ("owner_emp", "VARCHAR(50)"), ("owner_emp_for", "VARCHAR(100)"),   # W18
+                     ("owner_pins", "JSON")],   # W32-E
     # email 後加（AD 登入時由 mail 屬性寫入，供伺服器端一鍵發送）：舊 DB 缺欄時補上
     # weekly_report：#8 每週排程本人開關（SQLite 無 bool，用 INTEGER 0/1）
     "app_user": [("email", "VARCHAR(200)"), ("weekly_report", "INTEGER DEFAULT 0"),
@@ -74,7 +77,7 @@ _ENSURE_COLUMNS = {
                  ("ad_bound_by", "VARCHAR(100)"), ("ad_bound_at", "DATETIME"),
                  ("department_source", "VARCHAR(20)")],   # V2.112 部門自動對應（deptmap.py）
     # row_key：每一列的穩定識別碼（2026-10-05，見 rowkey.py）
-    "finding": [("row_key", "VARCHAR(500)"), ("excel_src", "JSON")],
+    "finding": [("row_key", "VARCHAR(500)"), ("excel_src", "JSON"), ("owner_emp", "VARCHAR(50)")],
     # 員工名錄（V2.113 新表；V2.114 加 AD 登入時間）
     "directory_person": [("last_seen", "DATETIME"), ("created_at", "DATETIME"), ("disabled_reason", "VARCHAR(20)"),
                          ("absent_count", "INTEGER DEFAULT 0"), ("login_conflict", "VARCHAR(300)")],
@@ -106,6 +109,7 @@ def _ensure_columns(eng: Engine) -> None:
                                      "origin_department=excel_department")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='finding'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_row_key ON finding (row_key)")
+            conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_finding_owner_emp ON finding (owner_emp)")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='app_user'").fetchone():
             conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_user_employee_id ON app_user (employee_id)")
         if conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type='table' AND name='mail_log'").fetchone():
@@ -124,6 +128,34 @@ def init_db(target_engine: Engine | None = None) -> None:
     _backfill_changes(eng)
     _backfill_apply_events(eng)
     _cleanup_legacy_departments(eng)
+    _lock_audit_log(eng)
+    _backfill_owner_emp(eng)
+
+
+def _backfill_owner_emp(eng: Engine) -> None:
+    """負責人員編（W18）與既有管理員／窗口的角色紀錄（W23）：冪等；失敗不影響開機（留空＝從嚴）。"""
+    from . import identity, roles
+    s = Session(bind=eng, autoflush=False, expire_on_commit=False)
+    try:
+        roles.ensure_grants(s)
+        roles.clear_stale_weekly(s)
+        identity.backfill_picks(s)
+    except Exception as e:  # noqa: BLE001
+        s.rollback()
+        print(f"[owner_emp] !! 補值失敗：{safe_error(e)}")
+    finally:
+        s.close()
+
+
+def _lock_audit_log(eng: Engine) -> None:
+    """稽核紀錄只能新增（W23）：SQLite 觸發器擋 UPDATE／DELETE。"""
+    if eng.url.get_backend_name() != "sqlite":
+        return
+    with eng.begin() as conn:
+        for op in ("UPDATE", "DELETE"):
+            conn.exec_driver_sql(
+                "CREATE TRIGGER IF NOT EXISTS audit_log_no_%s BEFORE %s ON audit_log "
+                "BEGIN SELECT RAISE(ABORT, 'audit_log 只能新增，不能修改或刪除'); END" % (op.lower(), op))
 
 
 def _cleanup_legacy_departments(eng: Engine) -> None:
@@ -199,10 +231,17 @@ def _migrate_rowkey(eng: Engine) -> None:
     """一次性：既有資料補 row_key、承辦記錄與附件改掛新鍵（rowkey.migrate，冪等）。
     失敗就整段 rollback：資料維持舊鍵、照舊運作（rowkey.migrated 為 False 時一律走舊鍵），不讓服務起不來。"""
     from . import rowkey
+    from .dbbackup import BackupStalled
     s = Session(bind=eng, autoflush=False, expire_on_commit=False)
     try:
         db_path = eng.url.database if eng.url.get_backend_name() == "sqlite" else None
         rowkey.migrate(s, db_path=db_path)
+    except BackupStalled as e:
+        s.rollback()
+        logging.getLogger(__name__).warning("[rowkey] %s，沒有備份就不轉換；維持舊鍵運作，下次重開再試", e)
+        print(f"[rowkey] !! {e}，略過這次轉換（沒動資料），下次重開再試")
+        from . import backupalert
+        backupalert.report(eng, "rowkey", e.seconds)
     except Exception as e:  # noqa: BLE001
         s.rollback()
         print(f"[rowkey] !! 轉換失敗，維持舊鍵運作：{e!r}")

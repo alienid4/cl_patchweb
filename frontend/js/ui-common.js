@@ -17,6 +17,40 @@
     toast._t = setTimeout(function () { box.className = 'toast'; }, 2600);
   }
 
+  /* -------- 匯出／列印紀錄與浮水印（W23） -------- */
+  var markUser = '';
+  function setWatermarkUser(name) { markUser = name || ''; }
+  function watermarkHtml() {
+    if (!markUser) return '';
+    var d = new Date();
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    var text = (markUser + ' ' + d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()))
+      .replace(/[&<>]/g, '');
+    var cells = '';
+    for (var i = 0; i < 24; i++) cells += '<span style="display:inline-block;width:33%;height:12vh;text-align:center;transform:rotate(-25deg)">' + text + '</span>';
+    return '<div class="wm-print" style="position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:9999;color:#000;opacity:.09;font-size:15px">' + cells + '</div>';
+  }
+  function logExport(kind, condition, count) {
+    if (!markUser) return;
+    fetch('/api/export/log', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: kind, condition: String(condition || ''), count: count || 0 }) }).catch(function () {});
+  }
+  // 直接按瀏覽器列印（Ctrl+P）也要有浮水印與紀錄
+  global.addEventListener('beforeprint', function () {
+    var old = document.getElementById('wm-page');
+    if (old) old.parentNode.removeChild(old);
+    if (!markUser) return;
+    var box = document.createElement('div');
+    box.id = 'wm-page';
+    box.innerHTML = watermarkHtml();
+    document.body.appendChild(box);
+    logExport('print', document.title + '（瀏覽器列印）', 0);
+  });
+  global.addEventListener('afterprint', function () {
+    var old = document.getElementById('wm-page');
+    if (old) old.parentNode.removeChild(old);
+  });
+
   /* -------- Modal --------
    * 全站共用同一個 overlay。若在 modal 內再開 modal（例如 Email 設定 → 發信紀錄），
    * 直接覆寫會把原本的表單與勾選狀態整個清掉，關閉後回不去。
@@ -416,6 +450,7 @@
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+    logExport('csv', title || '弱點清單', rows.length);
     toast('已匯出 CSV', 'success');
   }
 
@@ -436,6 +471,9 @@
   }
 
   global.UI = {
+    setWatermarkUser: setWatermarkUser,
+    watermarkHtml: watermarkHtml,
+    logExport: logExport,
     toast: toast,
     openModal: openModal,
     closeModal: closeModal,

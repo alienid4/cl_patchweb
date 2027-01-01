@@ -112,6 +112,9 @@ def test_send_plan_sends_via_smtp(session, monkeypatch):
         def __init__(self, host, port, timeout=0):
             sent.append(("connect", host, port))
 
+        def noop(self):
+            return (250, b"OK")
+
         def starttls(self):
             sent.append(("starttls",))
 
@@ -160,7 +163,7 @@ def test_send_preview_and_send_gate(client):
     assert any(p["owner"] == "喬峰" for p in pv["plan"])
     # 未啟用 → 送出擋下 400
     client.post("/api/email-settings", json={"enabled": False, "smtp_host": "relay.test"})
-    r = client.post("/api/send-reminders", json={})
+    r = client.post("/api/send-reminders", json={"request_id": "r1", "expected_last_run_id": None})
     assert r.status_code == 400 and "啟用" in r.json()["detail"]
 
 

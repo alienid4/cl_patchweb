@@ -159,6 +159,7 @@ def test_alembic_stamp_up_down_up_keeps_rows(tmp_path, need_alembic):
     before = _sql(url, OLD_ROWS_SQL)
     # head 之後的版本（已送複掃 3ce860a8fb70）會對 case_overlay 加欄；真正的舊庫一定有這張表
     _sql(url, "CREATE TABLE case_overlay (id INTEGER NOT NULL PRIMARY KEY)")
+    _sql(url, "CREATE TABLE finding (id INTEGER NOT NULL PRIMARY KEY)")   # W18（3f1706160ae8）對它加欄
     _alembic(url, "stamp", "e1f2a3b4c5d6")
     _alembic(url, "upgrade", "head")
     _assert_new(url)

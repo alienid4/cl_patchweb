@@ -21,6 +21,12 @@ from webvuln.db import _make_engine
 from webvuln.models import Base
 
 
+def _prod_like(engine):
+    """跟正式的 db.SessionLocal 同一組連線設定（autoflush=False）。不一致時，靠自動 flush 才會對的程式
+    在測試是綠的、正式機是錯的（2026-12-30：兩位管理員同時被暫停沒被測到）。"""
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False, class_=Session)
+
+
 @pytest.fixture
 def engine(tmp_path):
     eng = _make_engine(f"sqlite:///{(tmp_path / 't.db').as_posix()}")
@@ -31,7 +37,7 @@ def engine(tmp_path):
 
 @pytest.fixture
 def session(engine) -> Session:
-    factory = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
+    factory = _prod_like(engine)
     s = factory()
     try:
         yield s
@@ -59,7 +65,7 @@ def client(engine):
 
     from webvuln import main as m
 
-    factory = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
+    factory = _prod_like(engine)
 
     def _get_db():
         db = factory()

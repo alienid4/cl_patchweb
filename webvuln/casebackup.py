@@ -20,15 +20,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import applyevents, rowkey
+from . import appsettings
 from .dbbackup import backup_sqlite
 from .logic import CLOSE_OPEN, PROGRESS_RESCAN, PROGRESS_SEC_CONFIRMED, PROGRESS_VALUES
+from . import identity
 from .models import Case, Finding
 from .query import latest_batch, vuln_key
 
 FORMAT = "webvuln-case-backup"
 # confirm_*：資安已確認結案的證據（2026-10-28），跟處理進度一起搬；衝突規則同其他欄
 FIELDS = ("status", "track_note", "note", "target_date", "owner_override", "department_override",
-          "confirm_by", "confirm_date", "confirm_basis", "rescan_sent_at")
+          "confirm_by", "confirm_date", "confirm_basis", "rescan_sent_at", "owner_emp", "owner_emp_for",
+          "owner_pins")   # 記憶放最後：寫入指定值之後再蓋上備份的記憶
+_OWNER = ("owner_override", "owner_emp", "owner_emp_for")   # 一起寫，走 identity.write_owner
 _TEXT = ("track_note", "note", "owner_override", "department_override", "confirm_by", "confirm_basis")
 
 
@@ -66,6 +70,7 @@ def _norm_item(it: dict) -> dict:
     out = {k: it.get(k) for k in FIELDS}
     if out["status"] not in PROGRESS_VALUES:
         out["status"] = ""                       # 舊預設「未申請」之類不搬
+    out["owner_pins"] = out.get("owner_pins") or None
     td = out.get("target_date")
     out["target_date"] = dt.date.fromisoformat(td[:10]) if td else None
     cd = out.get("confirm_date")
@@ -105,6 +110,8 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
     if data.get("key_scheme") != here:
         raise ValueError(f"兩台的識別碼版本不同（備份檔 {data.get('key_scheme')}，這台 {here}），"
                          "請兩台都升到同一版再做")
+    # 秒數要在拿寫入鎖之前讀好：讀失敗時裡面會 rollback，拿鎖後才讀會把鎖放掉
+    stall = appsettings.backup_stall_seconds(session) if apply else None
     if apply:   # 寫入：先結束讀取交易、拿寫入鎖，比對與寫入在同一交易
         from . import batchedit
         session.rollback()
@@ -128,6 +135,12 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
         k = it.get("vuln_key")
         new = _norm_item(it)
         c = cases.get(k)
+        if "owner_emp" not in it:   # 舊備份檔沒有員編：負責人沒換就留著本機的，換了就清掉
+            same = c is not None and (c.owner_override or None) == new["owner_override"]
+            new["owner_emp"], new["owner_emp_for"] = (c.owner_emp, c.owner_emp_for) if same else (None, None)
+        if "owner_pins" not in it:   # 舊備份檔沒有記憶：指定值沒換就留本機的，換了就下次匯入重建
+            same = c is not None and (c.owner_override or None) == new["owner_override"]
+            new["owner_pins"] = c.owner_pins if same else None
         desc = f"{(it.get('sheet_key') or '')[:12]} {it.get('host') or ''} {it.get('plugin_id') or ''}".strip()
         # 資安已確認結案要有完整證據、且這台的這筆 Excel 仍未結案，才照搬（2026-10-28）；
         # 不合格就略過「處理進度＋證據」這幾欄（其他欄照常），預覽列出原因
@@ -169,7 +182,7 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
     if db_path and Path(db_path).exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         dst = f"{db_path}.bak-before-case-restore-{ts}"
-        backup_sqlite(db_path, dst)
+        backup_sqlite(db_path, dst, stall_seconds=stall)
         rep["db_backup"] = dst
     now = datetime.now()
     for k, c, it, new in plan:
@@ -179,8 +192,10 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
                      department=it.get("department"), owner=it.get("owner"), status="", is_orphan=False)
             session.add(c)
         old_status = c.status if c.status in PROGRESS_VALUES else ""
+        identity.write_owner(c, *(new[f] for f in _OWNER))
         for f, v in new.items():
-            setattr(c, f, v if f != "status" else (v or ""))
+            if f not in _OWNER:
+                setattr(c, f, v if f != "status" else (v or ""))
         # 沿用來源機的推進時間（可疑聲稱判定要比對它跟匯入時間）；沒有才用現在
         c.status_changed_at = datetime.fromisoformat(sca) if sca else now
         if "status" in new and (new["status"] or "") != old_status:   # 申請事件跟案件同一交易（W16）
@@ -192,6 +207,8 @@ def restore(session: Session, data: dict, overwrite: bool = False, apply: bool =
         from . import cases as _cases
         session.flush()   # autoflush 關著：先寫出案件，下面的查詢才看得到
         rep["overrides_applied"] = _cases.apply_owner_overrides(session, b, commit=False)
+        session.flush()
+        identity.refresh(session, commit=False)
     session.commit()
     rep["applied"] = True
     return rep

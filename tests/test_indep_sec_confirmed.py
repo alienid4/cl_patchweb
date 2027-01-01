@@ -14,14 +14,14 @@ from webvuln.db import _make_engine
 from webvuln.models import AuditLog, Base, Case, Finding
 from webvuln.schemas import FindingIn, ImportIn
 
-T = dt.date.today()
 CONF = "資安已確認結案"
 A, B = "資訊架構部", "網路部"
 S1, S2 = "1-主機弱點", "2-網站弱點"
 
 
 def d(n):
-    return (T + dt.timedelta(days=n)).isoformat()
+    # 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+    return (dt.date.today() + dt.timedelta(days=n)).isoformat()
 
 
 def EV(days_ago=1, by="資安 陳大文", basis="email 10/27 複測結果"):
@@ -499,7 +499,7 @@ def test_automail_jobs(client, session, monkeypatch):
     monkeypatch.setattr(smtplib, "SMTP_SSL", _boom)
     _setup(client)
     cfg = automail.get_settings(session)
-    jobs = automail.build_jobs(session, cfg, {"subject_prefix": ""}, T, departments=[A, B], force=True)
+    jobs = automail.build_jobs(session, cfg, {"subject_prefix": ""}, dt.date.today(), departments=[A, B], force=True)
     dun_hosts = {it["host"] for j in jobs if j["kind"] == automail.KIND_DUN for it in j["items"]}
     assert not (dun_hosts & set(CONFIRMED))
     assert {"h02", "h10"} <= dun_hosts

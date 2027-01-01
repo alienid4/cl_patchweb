@@ -28,6 +28,26 @@ UPLOAD_ALLOWED_EXT = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".png", ".jpg", 
 UPLOAD_MAX_BYTES: int = int(os.environ.get("WEBVULN_UPLOAD_MAX_MB", "20")) * 1024 * 1024
 
 
+# 線上備份「連續幾秒沒有進度就中斷」（P15-A）。0＝不設期限。120 是建議值；
+# 實際值以環境變數優先，沒設就用系統設定畫面的值（appsettings.backup_stall_seconds）。
+BACKUP_STALL_DEFAULT: int = 120
+# 開機資料轉換另外的上限（0＝不限也照套用，開機不能無限等）：套版腳本啟動後只等 180 秒（HEALTH_WAIT），
+# 超過會判失敗並自動退回；取 120，保留 60 秒給其餘啟動工作。
+BACKUP_STALL_BOOT_MAX: int = 120
+
+
+def _parse_seconds(raw):
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+BACKUP_STALL_SECONDS_ENV_RAW = os.environ.get("WEBVULN_BACKUP_STALL_SECONDS")
+BACKUP_STALL_SECONDS_ENV = _parse_seconds(BACKUP_STALL_SECONDS_ENV_RAW)   # 不合法＝None，改用畫面上的值
+
+
 # 申請作業提前期（天）：到期前多久就該進入申請程序。過了「行動線」還沒動＝註定逾期。
 # 預設全域 30 天，可用 env 覆寫；可依嚴重度覆寫（短 SLA 的 Critical 會早早觸發＝立即行動）。
 APPLICATION_LEAD_DAYS: int = int(os.environ.get("WEBVULN_LEAD_DAYS", "30"))
@@ -76,6 +96,8 @@ NO_AUTH: bool = _truthy(os.environ.get("WEBVULN_NO_AUTH", ""))
 # 緊急救援：強制免登入(＝Super Admin)，覆蓋一切(含已啟用的 AD)。只在被鎖在外面時用：
 #   sudo systemctl stop webvuln; WEBVULN_FORCE_OPEN=1 ...run... 進設定改好再關掉。
 FORCE_OPEN: bool = _truthy(os.environ.get("WEBVULN_FORCE_OPEN", ""))
+# 正式機標記（W23）：設了就不准免登入——啟動時直接拒絕，執行中也不放行（含緊急救援開關）。
+PRODUCTION: bool = os.environ.get("WEBVULN_ENV", "").strip().lower() in ("prod", "production", "正式")
 
 # 驗證後端：local=本地帳號(pbkdf2)。日後 ad=AD/LDAP(架構已留 seam，見 security.authenticate)。
 AUTH_BACKEND: str = os.environ.get("WEBVULN_AUTH_BACKEND", "local").strip().lower()

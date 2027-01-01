@@ -4,11 +4,9 @@ import datetime as dt
 from webvuln import changes, rowkey
 from webvuln.models import ChangeRun, FindingChange
 
-T = dt.date.today()
-
-
 def d(n):
-    return (T + dt.timedelta(days=n)).isoformat()
+    # 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+    return (dt.date.today() + dt.timedelta(days=n)).isoformat()
 
 
 def _f(i, **kw):

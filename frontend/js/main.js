@@ -268,6 +268,17 @@
     showDashboard();
     showSummary();                                   // 主管首頁：預設看總覽
   }
+  /* 登入者看得到的範圍裡一筆都沒有（W23）：照樣進主畫面，左側沒有工作表，只剩承辦作業 */
+  function showNoData(fileName) {
+    state.sheets = [];
+    state.fileName = fileName || '';
+    renderSheetNav();
+    showDashboard();
+    state.mode = 'summary';
+    $('summary-view').classList.remove('hidden');
+    $('sheet-view').classList.add('hidden');
+    $('summary-view').innerHTML = '<p class="empty-hint">目前沒有你名下（或你可看部門）的弱點。要幫同事查落點，請用左側「查同部門落點」。</p>';
+  }
   /* buf → 建各表 result（手動/自動匯入用，走 XLSX.read） */
   function loadWorkbook(buf, fileName) {
     applySheets(global.Multi.buildAll(buf), fileName);
@@ -751,5 +762,5 @@
     init();
   }
 
-  global.App = { getState: function () { return state; }, setSubtabVisible: setSubtabVisible, importArrayBuffer: importArrayBuffer, importWorkbookObj: loadWorkbookObj };
+  global.App = { getState: function () { return state; }, setSubtabVisible: setSubtabVisible, importArrayBuffer: importArrayBuffer, importWorkbookObj: loadWorkbookObj, showNoData: showNoData };
 })(window);

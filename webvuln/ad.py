@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import appsettings, config, deptmap
@@ -178,7 +178,7 @@ def authenticate_ad(session: Session, cfg: dict, login: str, password: str) -> O
     return authenticate_ad_ex(session, cfg, login, password)[0]
 
 
-def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
+def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str, ip: Optional[str] = None):
     """回 (User|None, 原因字串)。綁定成功 → get-or-create 本地 User；失敗帶明確原因。
     角色：員編在 super_admins 清單→super_admin，否則 user。"""
     ok, conn, err = _bind(cfg, login, password)
@@ -192,9 +192,18 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
     owner_name = (cfg.get("emp_to_owner") or {}).get(login) or attrs.get("name") or login
     department = deptmap.clean(attrs.get("department")) or None
     email = (attrs.get("email") or "").strip() or None
-    is_super = login in (cfg.get("super_admins") or [])
+    is_super = login.strip().casefold() in {str(x).strip().casefold() for x in (cfg.get("super_admins") or [])}
 
-    u = session.execute(select(User).where(User.username == login)).scalars().first()
+    # AD 帳號不分大小寫：同一個人換個大小寫登入要對到同一個帳號（撤銷、停用才擋得住）
+    same = session.execute(select(User).where(func.lower(User.username) == login.strip().lower())
+                           .order_by(User.id)).scalars().all()
+    u = next((x for x in same if x.username == login), same[0] if same else None)
+    if u is not None and is_super:   # 角色設定頁撤銷／暫停過的，不靠 AD 設定清單自動升回去（W23）
+        from .models import RoleGrant
+        last = session.execute(select(RoleGrant.status).where(
+            RoleGrant.user_id == u.id, RoleGrant.role == config.ROLE_SUPER
+        ).order_by(RoleGrant.id.desc()).limit(1)).scalar()
+        is_super = last in (None, "active")
     if u is None:
         # 首次登入：帶入 AD 名字／信箱；部門自動對應成 Excel 短名（V2.112，對不到就留空，原始值存 ad_department）
         u = User(username=login, password_hash=None, display_name=owner_name,
@@ -216,6 +225,13 @@ def authenticate_ad_ex(session: Session, cfg: dict, login: str, password: str):
                                      trigger="login", who=login)
         if is_super and config.canon_role(u.role) != config.ROLE_SUPER:
             u.role = config.ROLE_SUPER
+    emp = (attrs.get("employee_id") or "").strip()
+    if emp and attrs.get("_matches") == 1 and not u.employee_id and not u.ad_conflict:
+        u.employee_id = emp   # 權限與名錄異動都靠員編比對
+    from . import roles, security   # security 也匯入本模組，延後匯入
+    session.flush()
+    if not security.admit_ad_login(session, u, attrs, ip):   # 擋下時整筆 rollback，所以要在 commit 之前
+        return None, roles.DIRECTORY_BLOCKED
     session.commit()
     session.refresh(u)
     u._ad_attrs = dict(attrs)   # 名錄同步在 api_login 做（有 IP 可記稽核；失敗不影響登入）

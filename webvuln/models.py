@@ -152,6 +152,12 @@ class Case(Base):
     owner: Mapped[str | None] = mapped_column(String(100), index=True)  # 去正規化：最新快照的承辦
     # 管理員在系統內改的負責人（覆蓋 Excel 來的值）；重匯時套回 finding，不會被洗掉
     owner_override: Mapped[str | None] = mapped_column(String(100))
+    # 有人從名錄挑過的員編（W18）；owner_emp_for＝挑的時候的姓名鍵，負責人名字換了就不沿用
+    owner_emp: Mapped[str | None] = mapped_column(String(50))
+    owner_emp_for: Mapped[str | None] = mapped_column(String(100))
+    # 記住「來源是誰時，管理員改成誰」（W32-E）：{來源姓名鍵: {owner, emp, emp_for, department}}；
+    # 空（NULL）＝還沒記過（升版前的指定值在下次匯入時用最新一批的來源建立）
+    owner_pins: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     # 管理員在系統內改的部門（負責人可能是別單位的人）；重匯時套回 finding，不會被洗掉
     department_override: Mapped[str | None] = mapped_column(String(200))
     # 被覆蓋前的 Excel 原值（V2.113）：清除覆蓋時立刻還原；每次匯入套回覆蓋前會更新成最新 Excel 值
@@ -211,6 +217,27 @@ class AppSetting(Base):
     key: Mapped[str] = mapped_column(String(100), unique=True, index=True)
     value: Mapped[str | None] = mapped_column(Text)   # JSON
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime, default=dt.datetime.now, onupdate=dt.datetime.now)
+
+
+class RoleGrant(Base):
+    """角色指派紀錄（W23，見 roles.py）。撤銷／暫停只改 status，不刪。"""
+    __tablename__ = "role_grant"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("app_user.id", ondelete="CASCADE"), index=True)
+    role: Mapped[str] = mapped_column(String(20), index=True)      # super_admin／company_ro／manager／dept_admin
+    departments: Mapped[list | None] = mapped_column(JSON)          # 主管：可看部門；窗口：所屬部門
+    status: Mapped[str] = mapped_column(String(10), default="active", index=True)   # active／suspended／revoked
+    approval_no: Mapped[str | None] = mapped_column(String(100))    # R1／R2 必填
+    reason: Mapped[str | None] = mapped_column(String(300))
+    granted_by: Mapped[str | None] = mapped_column(String(100))
+    granted_at: Mapped[dt.datetime | None] = mapped_column(DateTime, default=dt.datetime.now)
+    suspended_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    suspend_reason: Mapped[str | None] = mapped_column(String(300))
+    revoked_by: Mapped[str | None] = mapped_column(String(100))
+    revoked_at: Mapped[dt.datetime | None] = mapped_column(DateTime)
+    snapshot: Mapped[dict | None] = mapped_column(JSON)             # 指派當下名錄上的部門／主管／在職
+    review_note: Mapped[str | None] = mapped_column(String(500))    # 沒暫停但要管理員看（最後一位管理員）
 
 
 class Attachment(Base):
@@ -305,6 +332,7 @@ class Finding(Base):
     severity_raw: Mapped[str | None] = mapped_column(String(100))
     department: Mapped[str | None] = mapped_column(String(200), index=True)
     owner: Mapped[str | None] = mapped_column(String(100), index=True)
+    owner_emp: Mapped[str | None] = mapped_column(String(50), index=True)   # 負責人員編（W18，見 identity.py）
     # 三個原始期限（前端已解析成 ISO date）
     remediation_due: Mapped[dt.date | None] = mapped_column(Date)      # 修補期限
     first_extension_due: Mapped[dt.date | None] = mapped_column(Date)  # 首次展延上限

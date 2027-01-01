@@ -63,6 +63,9 @@ def smtp(monkeypatch):
             to = to_addrs or [x for h in ("To", "Cc", "Bcc") for x in (msg.get_all(h) or [])]
             self._rec(from_addr, list(to), msg.as_string())
 
+        def noop(self):
+            return (250, b"OK")
+
         def quit(self):
             pass
 
@@ -238,7 +241,8 @@ def test_real_run_recipients_exact(session, smtp):
         to = set(_addrs_in_headers(m)) - allowed_cc
         assert set(m["env"]) - allowed_cc == to
     envs = [set(m["env"]) for m in smtp]
-    assert {"boss@corp.test", "weekly@corp.test", "lead@corp.test", "mgr@corp.test", "archive@corp.test"} in envs
+    assert {"boss@corp.test", "lead@corp.test", "mgr@corp.test", "archive@corp.test"} in envs
+    assert all("weekly@corp.test" not in e for e in envs)   # W23-F4：一般使用者的週報開關不算數
     assert all("gone@corp.test" not in e for e in envs)   # 停用帳號不收
 
 
@@ -529,7 +533,8 @@ def test_department_override_survives_reimport(session):
 EPS = [("get", "/api/auto-mail", None), ("put", "/api/auto-mail", {"enabled": True}),
        ("post", "/api/auto-mail/preview", {}), ("post", "/api/auto-mail/test", {"to": "t1@corp.test", "department": DEPT}),
        ("post", "/api/auto-mail/test-run", {"to": "t1@corp.test"}),
-       ("post", "/api/auto-mail/run-now", {"confirm": True, "force": True}),
+       ("post", "/api/auto-mail/run-now", {"confirm": True, "force": True, "request_id": "perm",
+                                          "expected_last_run_id": None}),
        ("post", "/api/auto-mail/pause-week", {})]
 
 
@@ -593,7 +598,8 @@ def test_audit_logged_for_all_actions(client, session, smtp):
     client.put("/api/auto-mail", json={"dunning_days": 30})
     client.post("/api/auto-mail/test", json={"to": "t1@corp.test", "department": DEPT})
     client.post("/api/auto-mail/test-run", json={"to": "t1@corp.test"})
-    client.post("/api/auto-mail/run-now", json={"confirm": True})
+    client.post("/api/auto-mail/run-now", json={"confirm": True, "request_id": "audit",
+                                                 "expected_last_run_id": None})
     client.post("/api/auto-mail/pause-week", json={})
     acts = {a.action for a in session.query(AuditLog).all()}
     assert {"auto_mail_settings", "auto_mail_test", "auto_mail_test_run", "auto_mail_run_now",

@@ -8,34 +8,35 @@ from sqlalchemy import select
 from webvuln import cases, query
 from webvuln.models import AuditLog, Case
 
-T = dt.date.today()
 PROGS = ["", "處理中", "要申請展延", "要申請例外", "等複掃", "展延送審中", "例外送審中"]
 
 
 def d(n):
-    return (T + dt.timedelta(days=n)).isoformat()
+    # 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+    return (dt.date.today() + dt.timedelta(days=n)).isoformat()
 
 
 # 各種「桶」：名稱 → finding 欄位
-BUCKETS = {
-    "ovd": dict(remediation_due=d(-5)),                       # 原始、已逾期
-    "near": dict(remediation_due=d(10)),                      # 原始、已過行動線
-    "mid": dict(remediation_due=d(60)),                       # 原始、30~90 天後才過行動線
-    "far": dict(remediation_due=d(200)),                      # 原始、遠
-    "vfar": dict(remediation_due=d(500)),                     # 原始、365 天也還沒到
-    "nodue": dict(remediation_due=None),                      # 無到期日
-    "extv": dict(remediation_due=d(-30), first_extension_due=d(40), remark="首次展延(iForm_1)"),
-    "extx": dict(remediation_due=d(-60), first_extension_due=d(-3), remark="首次展延(iForm_2)"),
-    "excv": dict(remediation_due=d(-90), exception_due=d(100), remark="例外管理(iForm_3)"),
-    "excx": dict(remediation_due=d(-90), exception_due=d(-2), remark="例外管理(iForm_4)"),
-    "excf": dict(remediation_due=d(-90), exception_due=d(400), remark="例外管理(iForm_5)"),
-    "closed": dict(remediation_due=d(-5), close_status="已結案"),
-}
+def _buckets():
+    return {
+        "ovd": dict(remediation_due=d(-5)),                       # 原始、已逾期
+        "near": dict(remediation_due=d(10)),                      # 原始、已過行動線
+        "mid": dict(remediation_due=d(60)),                       # 原始、30~90 天後才過行動線
+        "far": dict(remediation_due=d(200)),                      # 原始、遠
+        "vfar": dict(remediation_due=d(500)),                     # 原始、365 天也還沒到
+        "nodue": dict(remediation_due=None),                      # 無到期日
+        "extv": dict(remediation_due=d(-30), first_extension_due=d(40), remark="首次展延(iForm_1)"),
+        "extx": dict(remediation_due=d(-60), first_extension_due=d(-3), remark="首次展延(iForm_2)"),
+        "excv": dict(remediation_due=d(-90), exception_due=d(100), remark="例外管理(iForm_3)"),
+        "excx": dict(remediation_due=d(-90), exception_due=d(-2), remark="例外管理(iForm_4)"),
+        "excf": dict(remediation_due=d(-90), exception_due=d(400), remark="例外管理(iForm_5)"),
+        "closed": dict(remediation_due=d(-5), close_status="已結案"),
+    }
 
 
 def _rows():
     out = []
-    for i, ((bk, kw), p) in enumerate(itertools.product(BUCKETS.items(), PROGS)):
+    for i, ((bk, kw), p) in enumerate(itertools.product(_buckets().items(), PROGS)):
         host = f"10.9.{i // 200}.{i % 200}"
         base = dict(sheet_key="s1", plugin_id=str(9000 + i), name=f"v{i}", host=host,
                     severity=["Critical", "High", "Medium", "Low"][i % 4], department="D", owner="o",
@@ -80,7 +81,7 @@ def _js_calc(rows, H):
     sets = {"sa": set(), "app": set(), "sub": set(), "not": set(), "nodue": set()}
     for r in rows:
         ap = r["stage"] in ("例外管理中", "首次展延中")
-        dd = (dt.date.fromisoformat(r["effective_due"]) - T).days if r["effective_due"] else None
+        dd = (dt.date.fromisoformat(r["effective_due"]) - dt.date.today()).days if r["effective_due"] else None
         sa = apv = False
         if ap:
             if dd is not None and dd < H:

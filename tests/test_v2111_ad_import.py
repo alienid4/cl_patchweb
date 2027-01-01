@@ -379,6 +379,9 @@ def smtp(monkeypatch):
             sent.append({"env": list(to), "msg": email.message_from_string(msg)})
             return {}
 
+        def noop(self):
+            return (250, b"OK")
+
         def quit(self):
             pass
 

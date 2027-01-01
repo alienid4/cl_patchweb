@@ -437,8 +437,22 @@ def test_post_send_busy_never_released(session, lock):
     lock.release()
     assert len(srv.calls) == 1 and srv.closed
     assert rows(session, o.run_id) == {"a": "sending", "b": "pending", "c": "pending"}
+    mailrun._UNSAVED.clear()   # 程序重啟：記憶體的寄後結果沒了（沒重啟的情況見下一個測試）
     mailrun.reconcile(session, LATE)
     assert run_of(session, o.run_id).status == "interrupted" and claim(session) == "error"
+
+
+def test_post_send_busy_reconcile_writes_known_result(session, lock):
+    """F3：程序還在時，對帳先補寫已知的寄後結果（503 已說寄出 1，之後不可變少）。"""
+    o = open_auto(session)
+    srv = Smtp(lambda: lock.hold())
+    with pytest.raises(OperationalError):
+        send(session, o, srv)
+    lock.release()
+    mailrun.reconcile(session, LATE)
+    assert rows(session, o.run_id) == {"a": "ok", "b": "pending", "c": "pending"}
+    assert run_of(session, o.run_id).status == "interrupted" and claim(session) == "interrupted"
+    assert not mailrun._UNSAVED.get(o.owner_token)
 
 
 def test_finish_busy_then_reconcile(session, lock, monkeypatch):

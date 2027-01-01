@@ -1,5 +1,6 @@
 """每週自動寄信排程（2026-10-27）：設定驗證、組信內容、排程時間判斷、防重寄、立即寄出、測試寄送。"""
 import datetime as dt
+import uuid
 
 import pytest
 
@@ -10,6 +11,11 @@ from webvuln.schemas import FindingIn, ImportIn
 MON = dt.datetime(2026, 10, 26, 8, 0)   # 2026-W44 週一
 TODAY = MON.date()
 DEPT = "資訊架構部"
+
+
+def _run_body(**kw):
+    """立即寄出的請求本體（P18 起要帶 request_id 與 expected_last_run_id）。"""
+    return dict({"confirm": True, "request_id": uuid.uuid4().hex, "expected_last_run_id": None}, **kw)
 
 
 def _d(base, n):
@@ -75,6 +81,9 @@ def smtp(monkeypatch):
 
         def sendmail(self, frm, to, msg):
             sent.append({"from": frm, "to": list(to), "msg": msg})
+
+        def noop(self):
+            return (250, b"OK")
 
         def quit(self):
             pass
@@ -219,12 +228,12 @@ def test_run_now_confirm_and_force(client, session, smtp):
     _load(session, dt.date.today())
     _settings(session)
     assert client.post("/api/auto-mail/run-now", json={}).status_code == 400
-    r = client.post("/api/auto-mail/run-now", json={"confirm": True})
+    r = client.post("/api/auto-mail/run-now", json=_run_body())
     assert r.status_code == 200 and r.json()["sent"] == 3
     # 本週已寄 → 再按要 force
-    r2 = client.post("/api/auto-mail/run-now", json={"confirm": True})
+    r2 = client.post("/api/auto-mail/run-now", json=_run_body(expected_last_run_id=r.json()["run_id"]))
     assert r2.status_code == 409
-    r3 = client.post("/api/auto-mail/run-now", json={"confirm": True, "force": True})
+    r3 = client.post("/api/auto-mail/run-now", json=_run_body(force=True, expected_last_run_id=r.json()["run_id"]))
     assert r3.status_code == 200 and len(smtp) == 6
     # 立即寄出佔用本週 → 排程本週不再寄
     week = automail.iso_week(dt.date.today())
@@ -311,6 +320,9 @@ def test_smtp_down_retries_until_window_then_error(session, monkeypatch):
 
         def sendmail(self, *a, **k):
             state["sent"] += 1
+
+        def noop(self):
+            return (250, b"OK")
 
         def quit(self):
             pass

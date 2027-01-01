@@ -308,15 +308,52 @@ def acked_lines(groups: list) -> list[str]:
     return list(out.values())
 
 
-def aborted_detail(entries: list, done_ids) -> dict:
-    """套用中途出錯時的指紋欄位（W25-F5）。一列的每一筆都寫進去了才放 rows（重貼時才算匯入過）；
-    其餘放 attempted_rows，只留紀錄、不參與重貼比對。"""
+def fingerprint_detail(entries: list, done_ids, unfinished, aborted: bool = False) -> dict:
+    """套用稽核的指紋欄位（W25-F5／F6／F7）：正常結束與中途出錯共用。一列的每一筆都寫進去了才放 rows
+    （重貼時才算匯入過）；其餘放 attempted_rows，只留紀錄、不參與重貼比對。
+    unfinished：預覽時就有部分被擋的列指紋（那些筆不在 entries 裡）。"""
     done = set(done_ids)
-    left = {e["hash"] for e in entries if e["fid"] not in done}
+    left = {e["hash"] for e in entries if e["fid"] not in done} | set(unfinished)
     full = sorted({e["hash"] for e in entries} - left)
-    out = {"aborted": True, "attempted_rows": sorted(left)}
+    out: dict = {}
     if full:
         out["rows"] = full
+    if left:
+        out["attempted_rows"] = sorted(left)
+    if aborted:
+        out["aborted"] = True
+    elif left:
+        out["partial"] = True
+    return out
+
+
+def row_blocks(group: dict) -> list[tuple]:
+    """這一列被暫停或擋下的部分 → [(原因, 筆數或 None＝整列)]。回應訊息與指紋切分都只看這裡（W25-F7）。
+    每一筆的結果在 build 裡標好（item["outcome"]）：write 寫入、blocked 被擋、elsewhere 改派他列、skip 不改；
+    只有 blocked 算被擋。"""
+    out: list = []
+    if group["blocked"]:
+        out.append((group["blocked"], None))
+    else:
+        errors: dict = {}
+        for item in group["items"]:
+            if item["outcome"] == "blocked":
+                errors[item["error"]] = errors.get(item["error"], 0) + 1
+        out += errors.items()
+    if group["no_permission"]:
+        out.append(("沒有權限", group["no_permission"]))
+    return out
+
+
+def blocked_rows(groups: list) -> list[dict]:
+    """預覽結果裡被暫停或擋下、套用時不會寫入的部分 → [{row, message}]（W25-F6，回應與畫面用）。"""
+    out: list = []
+    for g in groups:
+        row = g["row"]
+        for reason, count in row_blocks(g):
+            reason = reason.replace("表格第 %d 列：" % row, "")
+            out.append({"row": row, "message": "第 %d 列%s被擋（%s），沒有寫入" % (
+                row, "" if count is None else "有 %d 筆" % count, reason)})
     return out
 
 
@@ -386,8 +423,9 @@ def _resolve_owner(db: Session, r: dict, pick: Optional[str], full: bool) -> dic
 
 
 def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Callable[[list], bool],
-          can_transfer: bool, full: bool) -> dict:
-    """算出整份預覽（只讀）。回傳裡 _plan 開頭的欄位給套用端用，不回給瀏覽器。"""
+          can_transfer: bool, full: bool, reassign_denied: Optional[str] = None, my_emp: str = "") -> dict:
+    """算出整份預覽（只讀）。回傳裡 _plan 開頭的欄位給套用端用，不回給瀏覽器。
+    reassign_denied＝這個人不能改派時給的說明（W23）；my_emp＝他自己的員編（指定成自己不算改派）。"""
     p = parse(text)
     ch = choices or {}
     out = {"errors": p["errors"], "unknown_columns": p["unknown_columns"], "todo": p["todo"],
@@ -396,7 +434,7 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
            "same_name": [], "no_mail": [], "expect": {}, "can_apply": False,
            "totals": {"selected": 0, "will_change": 0, "unchanged": 0, "transfers": 0, "no_permission": 0,
                       "hosts": 0},
-           "_plan": []}
+           "_plan": [], "_unfinished": []}
     if p["errors"]:
         out["blockers"] = ["表格有 %d 個錯誤，整份都不會寫入" % len(p["errors"])]
         return out
@@ -491,7 +529,11 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                 names.collapse(state(k)["department"]) != r["department"] for k in m["keys"]):
             blocked.append("表格第 %d 列：系統沒有「%s」這個部門" % (n, r["department"]))
         who = {"person": None, "group": False, "error": "", "candidates": []}
-        renamed = bool(r["owner"]) and any(names.collapse(state(k)["owner"]) != r["owner"] for k in m["keys"])
+        # 寫了員編而且跟這筆現在認定的人不同＝同名換人（W23），姓名沒變也要查名錄、套權限
+        swapped = {k for k in m["keys"] if checking_names and r["emp"] and r["owner"]
+                   and names.collapse(state(k)["owner"]) == r["owner"] and rows_by_key[k][0].owner_emp != r["emp"]}
+        renamed = bool(r["owner"]) and (bool(swapped) or any(
+            names.collapse(state(k)["owner"]) != r["owner"] for k in m["keys"]))
         moved = bool(r["owner"] and r["department"]) and any(
             names.collapse(state(k)["department"]) != r["department"] for k in m["keys"])
         if renamed or moved:   # 換人，或轉單（同名要能挑、員編要生效）
@@ -525,10 +567,12 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                     "plugin_id": f.plugin_id, "changes": [], "transfer": False, "error": "", "hints": [],
                     "last_at": (last.get(key) or ("", ""))[0], "last_by": (last.get(key) or ("", ""))[1],
                     "conflict_rows": where[key] if len(where[key]) > 1 else [],
-                    "ticked": tick.get(fid, bool(r["plugins"])), "selected": False}
+                    "ticked": tick.get(fid, bool(r["plugins"])), "selected": False, "outcome": "skip"}
             group["items"].append(item)
+            # 使用者已指定這筆用別列（或都不改）：這一列不寫它是他的選擇，不算被擋
+            elsewhere = bool(item["conflict_rows"]) and assign.get(fid) not in (None, n)
 
-            owner = r["owner"] if r["owner"] and names.collapse(before["owner"]) != r["owner"] else ""
+            owner = r["owner"] if r["owner"] and (key in swapped or names.collapse(before["owner"]) != r["owner"]) else ""
             dept = r["department"] if r["department"] and names.collapse(before["department"]) != r["department"] else ""
             if owner and not checking_names:
                 item["hints"].append(UNCHECKED_OWNER)
@@ -565,6 +609,8 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                     if owner:
                         fields["owner"] = owner
                         person = who["person"]
+                        if reassign_denied and (names.collapse(before["owner"]) != owner or r["emp"] not in (f.owner_emp, my_emp)):
+                            raise ValueError(reassign_denied)
                         pd = names.collapse(getattr(person, "department", None))
                         if pd and pd != names.collapse(before["department"]):
                             item["hints"].append("新負責人的名錄部門是 %s，這筆弱點的部門是 %s；要一起換請在表格加「部門」欄（轉單）" % (
@@ -576,11 +622,12 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                     if r["reason"] and not _has_note(before["track_note"], r["reason"]):
                         fields["note"] = r["reason"]
                     mine = batchedit.item_fields(fields, before, "append")
-                    after = batchedit.simulate(db, f, before, mine) if mine else before
+                    after = batchedit.simulate(db, f, before, mine, who["person"] if "owner" in mine else None) if mine else before
             except ValueError as e:
                 item["error"] = str(e)
+                item["outcome"] = "elsewhere" if elsewhere else "blocked"
                 continue
-            item["changes"] = batchedit.changes_between(before, after)
+            item["changes"] = batchedit.changes_between(before, after, full)   # 員編遮罩同批次預檢
             if item["changes"]:
                 changed_in_row += 1
 
@@ -595,14 +642,17 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                                              "rows": where[key], "pick": pick})
                 conflict_seen.add(key)
                 if pick != n:
+                    item["outcome"] = "elsewhere" if elsewhere else "skip"
                     continue
             if blocked or not item["ticked"]:
+                item["outcome"] = "blocked" if blocked else "skip"
                 continue
             item["selected"] = True
             out["totals"]["selected"] += 1
             if not item["changes"]:
                 out["totals"]["unchanged"] += 1
                 continue
+            item["outcome"] = "write"
             out["totals"]["will_change"] += 1
             hosts.update(batchedit.host_names(item["host"]))
             out["expect"][fid] = batchedit.sig(before)
@@ -623,6 +673,8 @@ def build(db: Session, text: str, choices: dict, rows_by_key: dict, scope_ok: Ca
                     if no_mail and no_mail not in out["no_mail"]:
                         out["no_mail"].append(no_mail)
         out["groups"].append(group)
+        if row_blocks(group):
+            out["_unfinished"].append(h)
 
     out["totals"]["hosts"] = len(hosts)
     blockers = out["blockers"]

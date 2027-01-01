@@ -380,10 +380,12 @@ def test_no_permission_rows_are_counted_not_shown(data, engine, monkeypatch):
     # 一般使用者不能轉單；權限看「改之前」的負責人；整筆都不改
     pv = _preview(data, T("10.0.0.2\tp1\t處理中\t陳小美\t乙部\t換人", head=XFER_HEAD))
     assert "轉單限" in _items(pv)[0]["error"] and not pv["can_apply"]
-    # 換掉自己名下的負責人＋改進度：以改之前判斷，一起成功
-    res = _run(data, "IP\t弱點編號\t處理進度\t負責人\n10.0.0.2\tp1\t處理中\t李小華")
+    # W23：一般使用者不能換負責人（連自己名下的也一樣），整筆都不改；只改進度照舊可以
+    pv = _preview(data, "IP\t弱點編號\t處理進度\t負責人\n10.0.0.2\tp1\t處理中\t李小華")
+    assert "部門窗口" in _items(pv)[0]["error"] and not pv["can_apply"]
+    res = _run(data, T("10.0.0.2\tp1\t處理中"))
     assert res["changed"] == 1 and not res["failed"]
-    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("李小華", "甲部", "處理中")
+    assert _state(engine)[("10.0.0.2", "p1")][:3] == ("王大明", "甲部", "處理中")
 
 
 def test_not_logged_in_cannot_use(data, engine, monkeypatch):
@@ -921,6 +923,7 @@ global.document = { body: node(), getElementById: id => els[id] || null, addEven
     f.appendChild = c => { for (const k of ['modal-body', 'modal-footer']) { const a = els[k].children, i = a.indexOf(c); if (i >= 0) a.splice(i, 1); } f.children.push(c); return c; };
     return f; } };
 global.window = global;
+global.addEventListener = () => {};   // ui-common.js 掛列印浮水印（W23）
 eval(fs.readFileSync(process.argv[1], 'utf8'));
 const UI = global.UI, out = [];
 UI.openModal('登入', node(), { narrow: true }); out.push(modal.style.maxWidth); UI.closeModal();
@@ -942,3 +945,151 @@ def test_f2_stacked_modal_does_not_keep_login_width():
                        capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == ["420px", "", "", "420px"]
+
+
+# ── W25-F6：沒拋錯的部分套用、被擋的列要講清楚 ──
+def _touch_before(monkeypatch, engine, nth, ip):
+    """第 nth 次拿寫入鎖之前，別人先改了 ip 那一筆（套用會跳過它，不拋錯）。回傳還原函式。"""
+    from webvuln import batchedit, cases
+    real, calls = batchedit.lock_for_write, []
+
+    def flaky(db):
+        calls.append(1)
+        if len(calls) == nth:
+            with _fac(engine)() as s:
+                fid = s.query(Finding).filter(Finding.host == ip, Finding.plugin_id == "p1").one().id
+                cases.set_overlay(s, fid, {"note": "別人改的"})
+        return real(db)
+    monkeypatch.setattr(batchedit, "lock_for_write", flaky)
+    return lambda: monkeypatch.setattr(batchedit, "lock_for_write", real)
+
+
+@pytest.mark.parametrize("text", [
+    T("10.0.0.2-3\tp1\t處理中"),
+    T("10.0.0.2-3\tp1\t\t陳小美\t乙部\t組織調整", head="IP\t弱點編號\t處理進度\t負責人\t部門\t原因"),
+], ids=["bulk", "transfer"])
+def test_f6_skipped_item_row_is_not_seen(data, engine, monkeypatch, text):
+    restore = _touch_before(monkeypatch, engine, 2, "10.0.0.3")
+    res = _run(data, text)
+    assert res["changed"] == 1 and len(res["failed"]) == 1, res
+    d = _import_audit(engine)
+    assert d.get("partial") is True and "rows" not in d and len(d["attempted_rows"]) == 1, d
+    assert "aborted" not in d and "寫入 1 筆、沒寫入 1 筆" in d["summary"]
+    restore()
+    pv = _preview(data, text)
+    assert _not_seen(pv) and pv["totals"]["will_change"] == 1, pv
+    assert res["failed"][0]["row"] == 1
+
+
+def test_f6_only_fully_written_rows_are_recorded(data, engine, monkeypatch):
+    text = T("10.0.0.1\tp1\t處理中", "10.0.0.2-3\tp1\t要申請展延")
+    _touch_before(monkeypatch, engine, 3, "10.0.0.3")
+    assert _run(data, text)["changed"] == 2
+    d = _import_audit(engine)
+    assert d.get("partial") is True and len(d["rows"]) == 1 and len(d["attempted_rows"]) == 1, d
+
+
+def test_f6_full_apply_is_not_marked_partial(data, engine):
+    res = _run(data, T("10.0.0.2-3\tp1\t處理中"))
+    d = _import_audit(engine)
+    assert "partial" not in d and "attempted_rows" not in d and len(d["rows"]) == 1
+    assert res["blocked"] == [] and res["message"] == ""
+
+
+def test_f6_all_rows_paused_says_blocked(data, engine):
+    text = T("10.0.0.1-2\tp1\t3\t處理中", head=GROUP_HEAD.replace("組別\t", ""))
+    r = _apply(data, text, _preview(data, text))
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["changed"] == 0 and "第 1 列被擋（台數不符" in res["message"] and "沒有寫入" in res["message"], res
+    assert "沒有差異" not in res["message"]
+    assert [b["row"] for b in res["blocked"]] == [1]
+    assert _state(engine)[("10.0.0.1", "p1")][2] == ""
+
+
+def test_f6_paused_row_reported_beside_written_row(data, engine):
+    res = _run(data, T("10.0.0.2\tp1\t\t處理中", "10.0.0.3\tp1\t9\t處理中", head=GROUP_HEAD.replace("組別\t", "")))
+    assert res["changed"] == 1
+    assert len(res["blocked"]) == 1 and res["blocked"][0]["message"].startswith("第 2 列被擋（台數不符")
+
+
+def test_f6_item_error_is_reported_with_row(data, engine):
+    text = T("10.0.0.2\tp1\t\t陳小美\t乙部\t", head="IP\t弱點編號\t處理進度\t負責人\t部門\t原因")
+    r = _apply(data, text, _preview(data, text))
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert "第 1 列有 1 筆被擋（轉單原因必填" in res["message"], res
+    assert _state(engine)[("10.0.0.2", "p1")][:2] == ("王大明", "甲部")
+
+
+def test_f6_unchanged_only_keeps_old_message(data):
+    _run(data, T("10.0.0.2\tp1\t處理中"))
+    text = T("10.0.0.2\tp1\t處理中")
+    res = _apply(data, text, _preview(data, text)).json()
+    assert res["message"] == "沒有差異，這次沒有寫入任何資料" and res["blocked"] == []
+
+
+# ── W25-F7：預覽時就被擋的筆，整列不算匯入過；改派他列的不算被擋 ──
+F7_HEAD = "IP\t弱點編號\t處理進度\t負責人\t部門\t原因"
+
+
+def _login(client, engine, monkeypatch, name, role, display, dept):
+    cred = _user(engine, name, role, display, dept)
+    monkeypatch.setattr(config, "NO_AUTH", False)
+    assert client.post("/api/login", json=cred).status_code == 200
+
+
+def _f7_first_user_then_window(client, engine, monkeypatch, second_dept):
+    """一列兩台：王大明只寫得進第一台，第二台被擋；之後甲部窗口重貼同一份要能補寫。回傳第一次的套用結果。"""
+    _import(client, [_row("10.0.1.1", owner="陳小美", dept="乙部"), _row("10.0.1.2", **second_dept)])
+    _people(engine)
+    text = T("10.0.1.1-2\tp1\t處理中\t陳小美\t乙部\t移交", head=F7_HEAD)
+    _login(client, engine, monkeypatch, "u_f7", "user", "陳小美", "乙部")
+    res = _run(client, text)
+    assert res["changed"] == 1 and [b["row"] for b in res["blocked"]] == [1], res
+    d = _import_audit(engine)
+    assert d.get("partial") is True and "rows" not in d and len(d["attempted_rows"]) == 1, d
+    assert client.post("/api/logout").status_code == 200
+    _login(client, engine, monkeypatch, "win_f7", "dept_admin", "甲窗口", "甲部")
+    pv = _preview(client, text)
+    assert _not_seen(pv) and pv["totals"]["will_change"] == 1, pv
+    assert _apply(client, text, pv).json()["changed"] == 1
+    return res
+
+
+def test_f7_cross_department_item_blocked_then_window_repastes(client, engine, monkeypatch):
+    res = _f7_first_user_then_window(client, engine, monkeypatch, {"dept": "甲部", "owner": "陳小美"})
+    assert "轉單限" in res["blocked"][0]["message"], res
+
+
+def test_f7_no_permission_item_blocked_then_window_repastes(client, engine, monkeypatch):
+    res = _f7_first_user_then_window(client, engine, monkeypatch, {"dept": "甲部", "owner": "王大明"})
+    assert "沒有權限" in res["blocked"][0]["message"], res
+
+
+def _f7_conflict(pick):
+    """第 1 列正常、第 2 列同一筆轉單漏原因、第 3 列正常；衝突筆選 pick。"""
+    return T("10.0.0.2\tp1\t處理中\t\t\t", "10.0.0.2\tp1\t\t陳小美\t乙部\t", "10.0.0.3\tp1\t處理中\t\t\t", head=F7_HEAD)
+
+
+@pytest.mark.parametrize("pick, changed, rows", [(1, 2, 2), (0, 1, 1)], ids=["pick-row-1", "pick-none"])
+def test_f7_reassigned_conflict_is_not_blocked(data, engine, pick, changed, rows):
+    text = _f7_conflict(pick)
+    fid = str(_items(_preview(data, text))[0]["id"])
+    res = _run(data, text, assign={fid: pick})
+    assert res["changed"] == changed and res["blocked"] == [], res
+    d = _import_audit(engine)
+    assert "partial" not in d and "attempted_rows" not in d and len(d["rows"]) == rows, d
+
+
+def test_f7_conflict_with_both_rows_in_error_reports_both(data, engine):
+    text = T("10.0.0.2\tp1\t\t陳小美\t乙部\t", "10.0.0.2\tp1\t處理中\t陳小美\t乙部\t", "10.0.0.3\tp1\t處理中\t\t\t",
+             head=F7_HEAD)
+    res = _run(data, text)
+    assert res["changed"] == 1 and [b["row"] for b in res["blocked"]] == [1, 2], res
+    d = _import_audit(engine)
+    assert d.get("partial") is True and len(d["rows"]) == 1 and len(d["attempted_rows"]) == 2, d
+
+
+def test_f7_preview_does_not_leak_internal_fields(data):
+    assert not [k for k in _preview(data, T("10.0.0.2\tp1\t處理中")) if k.startswith("_")]

@@ -15,7 +15,9 @@ from webvuln import appsettings, config, mailer, query, security
 from webvuln.models import Attachment, Case, DirectoryEntry, MailLog
 
 APP = Path(__file__).resolve().parents[1]
-TODAY = dt.date.today().isoformat()
+# 今天一律在用到的當下才取：載入時就固定的話，跨過午夜會跟程式執行時的日期對不上
+def _today():
+    return dt.date.today().isoformat()
 A, B, C = "甲部", "乙部", "丙部"
 
 
@@ -105,7 +107,7 @@ def test_window_transfers_and_scope_moves(client, engine, world):
     new = _as(client, "winB")
     assert set(new) == {"h1", "h2"} and new["h1"]["owner"] == "李小華" and new["h1"]["department"] == B
     assert set(_as(client, "u_li")) == {"h1", "h2"}
-    assert new["h1"]["track_note"] == "%s 轉單第1號：業務移交" % TODAY
+    assert new["h1"]["track_note"] == "%s 轉單第1號：業務移交" % _today()
 
 
 def test_preview_lists_from_to_and_excel_notice(client, engine, world):
@@ -171,7 +173,7 @@ def test_undo_by_transferor_restores_everything(client, engine, world):
         c = s.query(Case).filter(Case.host == "h1").one()
         assert c.owner_override is None and c.department_override is None
     d = client.get("/api/transfers/%d" % no).json()
-    assert d["status"] == "已收回" and d["reverted_by"] == "winA"
+    assert d["status"] == "已收回" and d["reverted_by"] == "甲窗口"   # W30：非最高管理員只看姓名
 
 
 @pytest.mark.parametrize("who", ["winA2", "winB", "u_wang", "u_li"])
@@ -591,15 +593,15 @@ def test_blank_excel_department_cannot_be_half_cleared(client, engine, world, pa
     assert _h1(client) == (B, "李小華")
 
 
-def test_current_behavior_owner_can_reassign_own_row_until_w23(client, engine, world):
-    """F5：現況，W23 收緊——名錄沒啟用時，負責人本人可把自己名下的負責人欄改成別部門的人；部門欄擋。"""
+def test_owner_cannot_reassign_own_row(client, engine, world):
+    """W23-F3（M10）：改負責人／部門限部門窗口與弱點管理員，一般使用者改不了自己名下的。"""
     _login(client, "u_wang")
     u = "/api/findings/%d/overlay" % world["h1"]
-    assert client.post(u, json={"set_department": True, "department": B}).status_code == 400
-    assert client.post(u, json={"set_owner": True, "owner": "李小華"}).status_code == 200
+    assert client.post(u, json={"set_department": True, "department": B}).status_code == 403
+    assert client.post(u, json={"set_owner": True, "owner": "李小華"}).status_code == 403
     with _db(engine) as s:
         c = s.query(Case).filter(Case.host == "h1").first()
-        assert c.owner_override == "李小華" and not c.department_override
+        assert c is None or not (c.owner_override or c.department_override)
 
 
 def test_new_owner_without_mail_is_announced(client, engine, world):

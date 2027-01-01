@@ -6,7 +6,8 @@ owner_token／認領完整原值），寫入交易一律 BEGIN IMMEDIATE。
 逐封 mail_log.status：pending → sending → ok／partial／failed／uncertain；uncertain、sending 可人工改 confirmed。
 輪 mail_run.status：sending → done／aborted／interrupted；aborted、interrupted 結清後可轉 done。
 
-本模組尚未接到任何端點或排程（工作單 C、D 接線）。對帳造成本週中斷時，漏寄清單與操作紀錄由 reconcile 自己寫；
+呼叫端：automail（排程、立即寄出、測試寄送）、mailer（手動催辦、週報，含命令列週報）。
+對帳造成本週中斷時，漏寄清單與操作紀錄由 reconcile 自己寫；
 告警由呼叫端處理（可由資料補建）。
 """
 from __future__ import annotations
@@ -81,6 +82,8 @@ class Mail:
     from_addr: str
     rcpts: list
     message: Union[str, Callable[[], str]]
+    # 寄出前最後確認（W32-E）：回原因＝這封改記略過、不寄
+    skip: Optional[Callable[[Session], Optional[str]]] = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,20 @@ class OpenedRun:
     owner_token: str
     item_ids: dict = field(default_factory=dict)   # item_key → mail_log.id
     pending: list = field(default_factory=list)    # 要寄的 item_key（照開輪順序）
+
+
+# ── 已知但還沒寫進資料庫的寄後結果（只在本程序記憶體）──
+# SMTP 已回覆、寫資料庫卻遇忙時，503 已經把這個結果告訴使用者；查詢要讀得到同一個數字，對帳時補寫。
+# 以輪的 owner_token 分組。程序重啟或別的程序（命令列週報）查不到：那一封照「寄送中／不確定」顯示。
+_UNSAVED: dict = {}
+
+
+def unsaved(db: Session, run_id: int) -> dict:
+    """{mail_log.id: Result}。只套在資料庫裡仍是 sending 的列。"""
+    if not _UNSAVED:
+        return {}
+    token = db.execute(select(MailRun.owner_token).where(MailRun.id == run_id)).scalar()
+    return dict(_UNSAVED.get(token) or {})
 
 
 # ── 寫入交易 ──
@@ -293,18 +310,26 @@ def open_run(db: Session, *, kind: str, items: list, request_id: str, trigger: s
 
 # ── 寄前（L3）、寄後（L5～L8）──
 def before_send(db: Session, run_id: int, owner_token: str, item_id: int, now: dt.datetime,
-                carried: Iterable[Result] = ()) -> bool:
+                carried: Iterable[Result] = (), skip: Optional[Callable] = None):
     """心跳＋pending → sending，順手帶寫前面沒寫成的結果。回 False＝不可寄（已被接手或列不是 pending）；
-    帶寫的結果仍會提交。資料庫寫不進去往外拋（呼叫端不得寄這封）。"""
+    帶寫的結果仍會提交。資料庫寫不進去往外拋（呼叫端不得寄這封）。
+    skip：在同一個寫入交易裡再確認收件人；回原因就把這列記成略過，本函式回那個原因。"""
     with write_tx(db):
         _apply_results(db, run_id, carried, now)
         beat = db.execute(update(MailRun).where(MailRun.id == run_id, MailRun.owner_token == owner_token,
                                                 MailRun.status == "sending").values(heartbeat_at=now))
         if beat.rowcount != 1:
             return False
+        why = None
+        if skip is not None:
+            db.expire_all()
+            why = skip(db)
         r = db.execute(update(MailLog).where(MailLog.id == item_id, MailLog.run_id == run_id,
                                              MailLog.status == "pending")
-                       .values(status="sending", attempted_at=now))
+                       .values(**({"status": "skip", "error": why} if why else
+                                  {"status": "sending", "attempted_at": now})))
+        if why and r.rowcount == 1:
+            return why
         return r.rowcount == 1
 
 
@@ -443,9 +468,11 @@ def reconcile(db: Session, now: dt.datetime) -> dict:
         if _move_claim(db, run.week, raw, status, now) and status == "interrupted" and run.week == this_week:
             out["week_interrupted"], out["week_run_id"] = True, run.id
 
+    taken = []
     with write_tx(db):
         stale, orphans, legacy = _scan(db, now)
         for run in stale:
+            _apply_results(db, run.id, list(_UNSAVED.get(run.owner_token, {}).values()), now)   # 先補寫再判結清
             status = "interrupted" if _is_open(db, run.id) else "done"
             took = db.execute(update(MailRun).where(
                 MailRun.id == run.id, MailRun.status == "sending", MailRun.owner_token == run.owner_token,
@@ -454,6 +481,7 @@ def reconcile(db: Session, now: dt.datetime) -> dict:
             if took.rowcount != 1:
                 continue
             out["runs"].append((run.id, status))
+            taken.append(run.owner_token)
             if run.kind == "auto" and run.claim_raw and automail._claim_raw(db, run.week) == run.claim_raw:
                 _claim_moved(run, run.claim_raw)
         for _week, raw, run in orphans:
@@ -462,6 +490,8 @@ def reconcile(db: Session, now: dt.datetime) -> dict:
             out["legacy"] = out["week_interrupted"] = True
         if out["week_interrupted"]:
             _record_interrupted(db, this_week, now)
+    for token in taken:   # 交易提交了才丟
+        _UNSAVED.pop(token, None)
     return out
 
 
@@ -500,17 +530,22 @@ def send_run(db: Session, opened: OpenedRun, mails: dict, connect: Optional[Call
     on_send_start：第一次 sendmail 之前呼叫一次。progress：記憶體筆數（sent／failed／uncertain／pending），
     供遇忙訊息用。回 finish_run 的結果；收尾寫不進去往外拋 OperationalError。"""
     progress = {} if progress is None else progress
+
+    def _finish(*args, **kw) -> bool:
+        done = finish_run(db, opened.run_id, opened.owner_token, clock(), *args, **kw)
+        _UNSAVED.pop(opened.owner_token, None)   # 收尾交易提交了，帶寫的結果都在資料庫
+        return done
+
     progress.update(sent=0, failed=0, uncertain=0, pending=len(opened.pending))
     carried: list = []
     if not opened.pending:
-        return finish_run(db, opened.run_id, opened.owner_token, clock())
+        return _finish()
     if config_error:
-        return finish_run(db, opened.run_id, opened.owner_token, clock(), fail_pending=("config", config_error))
+        return _finish(fail_pending=("config", config_error))
     try:
         srv = connect()
     except Exception as e:  # noqa: BLE001
-        return finish_run(db, opened.run_id, opened.owner_token, clock(),
-                          fail_pending=("smtp", "連不到 SMTP 主機：%s" % str(e)[:200]))
+        return _finish(fail_pending=("smtp", "連不到 SMTP 主機：%s" % str(e)[:200]))
     broken = started = False
     try:
         try:
@@ -520,18 +555,23 @@ def send_run(db: Session, opened: OpenedRun, mails: dict, connect: Optional[Call
                     broken = True
                     break
                 try:
-                    if not before_send(db, opened.run_id, opened.owner_token, item_id, clock(), carried):
+                    ready = before_send(db, opened.run_id, opened.owner_token, item_id, clock(), carried, mail.skip)
+                    if not ready:
                         carried = []   # 回 False 時帶寫的結果已提交
                         break
                 except SQLAlchemyError as e:
                     log.warning("寄前寫入失敗，停止本輪（run %s）：%s", opened.run_id, safe_error(e))
                     break
                 carried = []
+                if ready is not True:   # 寄出前發現收件人不能收了：已記略過
+                    progress["pending"] -= 1
+                    continue
                 if not started:
                     started = True
                     if on_send_start:
                         on_send_start()
                 res = _send_one(srv, item_id, mail)
+                _UNSAVED.setdefault(opened.owner_token, {})[item_id] = res
                 progress["pending"] -= 1
                 progress["sent" if res.status in SENT_STATUSES else res.status] += 1
                 try:
@@ -544,11 +584,11 @@ def send_run(db: Session, opened: OpenedRun, mails: dict, connect: Optional[Call
                     break
         except Exception:
             try:   # 未預期的例外：盡力收尾，例外照舊往外丟
-                finish_run(db, opened.run_id, opened.owner_token, clock(), carried)
+                _finish(carried)
             except Exception as e:  # noqa: BLE001 - 收不掉就交給對帳
                 log.error("盡力收尾失敗（run %s）：%s", opened.run_id, safe_error(e))
             raise
-        return finish_run(db, opened.run_id, opened.owner_token, clock(), carried)
+        return _finish(carried)
     finally:
         try:
             (getattr(srv, "close", None) or srv.quit)() if broken else srv.quit()

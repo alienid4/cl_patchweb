@@ -18,7 +18,7 @@ from openpyxl.styles import Font, PatternFill
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import query
+from . import changes, query
 from .models import Finding, ImportBatch, SheetColumns
 
 MISSING = "無原始資料"
@@ -72,6 +72,17 @@ def _cols_for(session: Session, batch_id: int, sheet_key: str, findings: list[Fi
     return seen or _FALLBACK_COLS
 
 
+def visible_rows(session: Session, batch_id: int, rows: list) -> list:
+    """匯出不超過看得到的範圍（W23）；舊批跟比較畫面同一套歸屬判斷。"""
+    if query.VIEW_SCOPE.get() is None:
+        return rows
+    b = query.latest_batch(session)
+    if b is not None and b.id == batch_id:
+        return query._view_filter(rows)
+    changes.load_ownership(session)
+    return [f for f in rows if changes.old_row_access(f) is not None]
+
+
 def build_workbook(session: Session, batch_id: Optional[int] = None,
                    today: Optional[dt.date] = None,
                    department: Optional[str] = None) -> tuple[Workbook, str]:
@@ -90,7 +101,7 @@ def build_workbook(session: Session, batch_id: Optional[int] = None,
         q = select(Finding).where(Finding.batch_id == batch.id)
         if department and department != "全部":
             q = q.where(Finding.department == department)
-        fs = session.execute(q).scalars().all()
+        fs = visible_rows(session, batch.id, session.execute(q).scalars().all())
         by_sheet: dict[str, list[Finding]] = {}
         for f in fs:
             by_sheet.setdefault(f.sheet_key or "未分類", []).append(f)

@@ -25,7 +25,7 @@ import sys
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
-from . import config, security
+from . import config, roles, security
 from .db import SessionLocal, init_db
 from .models import User
 
@@ -99,7 +99,19 @@ def main() -> int:
                 created += 1
                 print("  建立     %-11s 角色=%s" % (username, config.canon_role(role)))
             elif reset:
-                u.role = role; u.is_active = True
+                u.is_active = True
+                old = config.canon_role(u.role)
+                if old != config.canon_role(role) and old in roles.GRANTABLE:   # 降級要走撤銷：鎖＋最後一位管理員保護
+                    try:
+                        roles.revoke(db, "指令列", u, old)
+                        u.role = role
+                    except ValueError as e:
+                        db.rollback()
+                        u = db.execute(select(User).where(User.username == username)).scalars().one()
+                        u.is_active = True
+                        print("  保留     %-11s 原角色不動：%s" % (username, e))
+                else:
+                    u.role = role
                 if not u.display_name:
                     u.display_name = disp
                 u.password_hash = security.hash_password(pw)

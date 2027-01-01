@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import logging
 from typing import Optional
 
@@ -16,6 +17,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import config, deptmap, names
+from .db import safe_error
+from .logic import CLOSE_DONE
 from .models import DirectoryEntry, User
 
 KIND_PERSON = "person"
@@ -192,6 +195,36 @@ def record_login_failure(db: Session, err: str) -> None:
         db.rollback()
 
 
+def restore_blocker(attrs: dict, p: DirectoryEntry) -> Optional[str]:
+    """「AD 名單停用」的人這次 AD 登入能不能自動恢復在職：不能就回原因（sync_login 不會恢復的那些條件）。"""
+    matches = int(attrs.get("_matches") or 0)
+    if matches != 1:
+        return "AD 查到 %d 筆（不是剛好一筆）" % matches
+    if names.collapse(attrs.get("employee_id")) != p.employee_id:
+        return "AD 給的員編跟名錄不符"
+    if not names.norm_name(attrs.get("name")):
+        return "AD 顯示名不是中文"
+    if p.source == SRC_MANUAL and p.chinese_name != names.owner_key(attrs.get("name")):
+        return "AD 登入名字跟手動新增的名錄不同"
+    return None
+
+
+def note_login_conflict(db: Session, emp: str, text: str, login: str, ip: Optional[str]) -> None:
+    """登入時的「請確認」：名錄留字＋稽核。只是提示，寫不進去記 log 與失敗計數，不影響放行與否。commit。"""
+    from . import security
+    try:
+        e = person_by_emp(db, emp)
+        if e is None:
+            return
+        e.login_conflict = text[:300]
+        security.log_audit(db, username=login, action="directory_login_sync", target="person:%s" % emp,
+                           detail=text, ip=ip)
+    except Exception as ex:  # noqa: BLE001
+        db.rollback()
+        log.exception("名錄「請確認」寫入失敗：%s", login)
+        record_login_failure(db, "%s：%s" % (login, safe_error(ex)))
+
+
 def sync_login(db: Session, attrs: dict, login: str, ip: Optional[str], now: Optional[dt.datetime] = None) -> str:
     """AD 登入成功後寫名錄（在 api_login 裡呼叫，有 IP 可記稽核）。回動作說明（測試／稽核用）。
     條件：AD 恰好找到一筆、而且讀得到員編屬性；否則不寫（記 warning）。"""
@@ -359,12 +392,10 @@ def check_email_domain(db: Session, em: str) -> Optional[str]:
 
 # ── 查詢 ──
 def disabled_reason(db: Session, u) -> Optional[str]:
-    """帳號有綁員編、名錄說這個人已停用 → 回原因（所有 To／CC 都要排除）；沒綁員編或名錄沒這人 → None。"""
-    emp = (getattr(u, "employee_id", None) or "").strip()
-    if not emp:
-        return None
-    p = person_by_emp(db, emp)
-    if p is not None and not p.enabled:
+    """帳號因名錄停用而不能登入 → 回原因（所有 To／CC 都要排除）；否則 None。
+    跟登入檢查同一個判斷（roles.directory_blocked：含沒綁員編、帳號名就是員編的；W32-E）。"""
+    from . import roles
+    if roles.directory_blocked(db, u):
         return "%s 名錄顯示已停用" % (getattr(u, "display_name", None) or getattr(u, "username", ""))
     return None
 
@@ -419,6 +450,46 @@ def _mask(emp: Optional[str], full: bool) -> str:
     if full:
         return emp
     return "" if len(emp) <= 4 else "*" * (len(emp) - 4) + emp[-4:]
+
+
+_ATOM_RE = re.compile(r"[A-Za-z0-9]+")
+# 稽核格式裡會直接黏在員編前面的 ASCII 字串（舊的寄信設定寫成 /CC<員編>）；中文前綴（窗口、主管…）本來就切得開
+_GLUED_PREFIXES = ("cc",)
+
+
+def emp_scrubber(db: Session):
+    """回一個函式：把一段文字裡出現的員編換成遮罩（名錄與帳號上的員編，加上寫明「員編＝」的）。
+    先把文字切成英數小段，再查表：耗時只跟文字長度有關，跟名錄人數無關。"""
+    emps = {e.lower() for (e,) in db.execute(select(DirectoryEntry.employee_id)).all() if e}
+    emps |= {e.lower() for (e,) in db.execute(select(User.employee_id)).all() if e}
+    # 含 - _ 等符號的員編會被切成好幾段 → 一次最多往後接這麼多段
+    span = max((len(_ATOM_RE.findall(e)) for e in emps), default=0)
+    labelled = re.compile(r"((?:員編|employee_id)['\"]?\s*[=＝:：]?\s*['\"]?)([A-Za-z0-9]+(?:[_-]+[A-Za-z0-9]+)*)")
+
+    def mask(v: str) -> str:
+        return _mask(v, False) or "（已遮）"
+
+    def known(text: str) -> str:
+        atoms = [m.span() for m in _ATOM_RE.finditer(text)]
+        out, done, i = [], 0, 0
+        while i < len(atoms):
+            start = atoms[i][0]
+            starts = [start] + [start + len(p) for p in _GLUED_PREFIXES
+                                if text[start:start + len(p)].lower() == p]
+            hit = next(((s, j) for s in starts for j in range(min(i + span, len(atoms)) - 1, i - 1, -1)
+                        if text[s:atoms[j][1]].lower() in emps), None)   # 長的優先
+            if hit:
+                s, j = hit
+                out += [text[done:s], mask(text[s:atoms[j][1]])]
+                done, i = atoms[j][1], j
+            i += 1
+        return "".join(out) + text[done:]
+
+    def scrub(text):
+        if not text:
+            return text
+        return labelled.sub(lambda m: m[1] + mask(m[2]), known(text))
+    return scrub
 
 
 def search(db: Session, q: str, full: bool) -> list[dict]:
@@ -523,12 +594,20 @@ def save_group(db: Session, gid: Optional[int], name: str, email: str, departmen
 
 # ── 負責人／部門驗證與帳號連結 ──
 def check_owner(db: Session, new_owner: Optional[str], current: Optional[str], pick_id: Optional[str]) -> dict:
-    """回 {ok, error, kind, person}。空字串（回到 Excel 值）與不變一律放行；名錄未啟用也放行（舊行為）。"""
+    """回 {ok, error, kind, person}。空字串（回到 Excel 值）與不變一律放行；名錄未啟用也放行（舊行為）。
+    姓名不變但挑了同名的某一位也帶出 person（同名換人要靠員編看得出來）；停用的那位不能挑。"""
     out = {"ok": True, "error": "", "kind": "", "person": None}
     v = names.collapse(new_owner)
-    if not v or v == names.collapse(current) or not active(db):
+    if not v:
         return out
     picked = by_pick(db, pick_id) if pick_id else None
+    if v == names.collapse(current) or not active(db):
+        if picked is not None and picked.kind == KIND_PERSON and picked.chinese_name == names.owner_key(v):
+            if not picked.enabled:
+                return {"ok": False, "error": "「%s」這一位在名錄上已停用，不能指定" % v, "kind": "", "person": None}
+            # identity_only：只用來認是哪一位（寫員編、擋跨部門），不因此建／綁帳號
+            out.update(kind=KIND_PERSON, person=picked, identity_only=True)
+        return out
     g = group_by_name(db, v)
     if g is not None and (picked is None or picked.id == g.id):   # 群組優先（群組名不會跟名錄的人同名）
         out["kind"] = KIND_GROUP
@@ -570,6 +649,31 @@ def link_account(db: Session, p: DirectoryEntry, who: Optional[str], now: Option
     db.add(u)
     db.flush()   # 不 commit：跟疊加層、稽核同一個交易
     return "已建只收信帳號"
+
+
+def disabled_owner_rows(db: Session) -> list:
+    """最新一批的未結案列：指定的負責人已停用、但還有同名的在職者 → 催辦不直寄，要管理員重新指定（W32-B）。
+    回 [(finding, 姓名鍵)]。"""
+    from .models import Finding, ImportBatch
+    gone = {e for (e,) in db.execute(select(DirectoryEntry.employee_id).where(
+        DirectoryEntry.kind == KIND_PERSON, DirectoryEntry.enabled.is_(False),
+        DirectoryEntry.employee_id.isnot(None))).all()}
+    if not gone:
+        return []
+    rows = db.execute(select(Finding).join(ImportBatch, ImportBatch.id == Finding.batch_id).where(
+        ImportBatch.is_latest.is_(True), Finding.owner_emp.isnot(None), Finding.close_status != CLOSE_DONE)
+        .order_by(Finding.id)).scalars().all()
+    active_names: dict = {}
+    out = []
+    for f in rows:
+        if f.owner_emp not in gone:
+            continue
+        k = names.owner_key(f.owner)
+        if k not in active_names:
+            active_names[k] = bool(persons_by_name(db, k))
+        if active_names[k]:
+            out.append((f, k))
+    return out
 
 
 # ── 部門窗口（收件人）──

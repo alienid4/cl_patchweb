@@ -14,12 +14,13 @@ from __future__ import annotations
 import datetime as dt
 import re
 from collections import defaultdict
+from contextvars import ContextVar
 from typing import Optional
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from . import query
+from . import identity, names, query
 from .logic import (CLOSE_OPEN, PROGRESS_VALUES, STAGE_EXCEPTION, STAGE_EXTENSION, STAGE_ORIGINAL,
                     progress_display)
 from .models import ChangeRun, Finding, FindingChange, ImportBatch, ProgressSnap
@@ -53,18 +54,50 @@ def retest_fixed(f: Finding) -> bool:
     return bool(t) and bool(_FIXED_RE.search(t)) and not _NOT_FIXED_RE.search(t)
 
 
-_OV: dict = {}   # 這次比較用的換人紀錄 {"owner": {key: 值}, "department": {...}}（compute_run／_context 開頭載入）
+# 這次比較用的換人紀錄與現行歸屬（compute_run／_context 開頭載入）。每個請求各自一份，不互相清掉。
+_OV: ContextVar[dict] = ContextVar("changes_ov", default={})
 
 
 def _load_ov(session: Session) -> None:
     o, d = query._overrides(session)
-    _OV.clear(); _OV.update({"owner": o, "department": d})
+    now = _current_owners(session) if query.VIEW_SCOPE.get() is not None else {}
+    _OV.set({"owner": o, "department": d, "now": now, "memo": _memory(session)})
+
+
+def _memory(session: Session) -> dict:
+    """{弱點鍵: 記得的「來源→指定的人」}（W32-E）。轉單中的照轉單規則，不算。"""
+    from . import transfers
+    from .models import Case
+    moved = {k for k, it in transfers._latest_active(session).items() if it.status == "applied"}
+    return {c.vuln_key: c.owner_pins for c in session.execute(
+        select(Case).where(Case.owner_pins.isnot(None))).scalars() if c.owner_pins and c.vuln_key not in moved}
+
+
+def _remembered(f: Finding, field: str, pins: dict):
+    """記過人的弱點：那一批的來源是誰，就照記憶算那一批畫面上是誰（不能拿現在的指定值套到舊批）。"""
+    from . import cases
+    src = f.excel_src if f.excel_src is not None else {"owner": f.owner, "department": f.department}
+    name = src.get("owner")
+    s = cases.source_key(name)
+    if not s:
+        return getattr(f, field)   # 來源空白的那批：照當時顯示的
+    pin = pins.get(s)
+    if field == "owner":
+        return pin["owner"] if pin else name
+    if pin and pin.get("department"):
+        return pin["department"]
+    now = (_OV.get().get("department") or {}).get(key(f))
+    tied = bool(now) and any(p.get("department") == now for p in pins.values())
+    return now if now and not tied else src.get("department")
 
 
 def eff(f: Finding, field: str):
     """負責人／部門以系統上的換人為準（兩批都套同一份，比出來的才是 Excel 真的變了什麼）。"""
     if field in ("owner", "department"):
-        v = (_OV.get(field) or {}).get(key(f))
+        pins = (_OV.get().get("memo") or {}).get(key(f))
+        if pins:
+            return _remembered(f, field, pins)
+        v = (_OV.get().get(field) or {}).get(key(f))
         if v:
             return v
         if f.excel_src is not None:   # 沒有換人紀錄＝當批 Excel 原值（不看舊批可能殘留的顯示值）
@@ -196,7 +229,11 @@ def delete_batch(session: Session, batch_id: int) -> dict:
             cases.apply_owner_overrides(session, latest, commit=False)
             cases.reconcile(session, latest, commit=False)
             transfers.judge_excel(session, latest)
+            session.flush()
+            cases.follow_source(session, latest)   # 回到的這批依記憶重新決定負責人（W32-E）
         cases.apply_owner_overrides(session, latest, commit=False)
+        session.flush()
+        identity.refresh(session, commit=False)   # 還原回來的指定員編要套到最新一批
     session.commit()
     query._SNAP_CACHE.clear()
     return {"deleted": batch_id, "latest": (prev.id if was_latest and prev else None),
@@ -210,15 +247,78 @@ def _in_scope(f: Finding, department: Optional[str]) -> bool:
     sh = query.SHEET_SCOPE.get()
     if sh and f.sheet_key != sh:
         return False
+    return _owns_then(f)
+
+
+# ── 舊批列的歸屬判斷：比較畫面、清單匯出、舊批整份匯出共用這一組（先 load_ownership）──
+def load_ownership(session: Session) -> None:
+    _load_ov(session)
+
+
+def _owns_then(f: Finding) -> bool:
+    """看不看得到這一列：照當批歸屬（套系統換人）算。"""
     sc = query.VIEW_SCOPE.get()   # 登入範圍（同 query._in_view，但負責人／部門用套過換人的值）
-    if not sc:
+    if sc is None:
         return True
-    kind, val = sc
-    if kind == "owner":
-        return bool(val) and (eff(f, "owner") or "").strip() == val
-    if kind == "dept":
-        return bool(val) and (eff(f, "department") or "") == val
-    return False
+    owner = eff(f, "owner")   # 舊批照當批歸屬算（期初數不能事後改寫）；員編只在負責人沒換時才算數
+    return sc.sees(owner, eff(f, "department"), _emp_then(f, owner, _OV.get().get("now") or {}))
+
+
+def _emp_then(f: Finding, owner, now: dict):
+    """舊批一列的負責人員編；比較表、趨勢、結案統計、週變化共用。now＝_current_owners。"""
+    emp = getattr(f, "owner_emp", None) if names.owner_key(f.owner) == names.owner_key(owner) else None
+    if emp is None:   # 同名、那批還認不出是誰：現在指定了同名的那位就沿用
+        cur = now.get(key(f))
+        if cur and names.owner_key(cur[0]) == names.owner_key(owner):
+            emp = cur[2]
+    return emp
+
+
+def old_batch_filter(session: Session):
+    """給直接讀舊批的統計（趨勢、結案統計、週變化）用：回傳「列清單 → 看得到的列」。
+    跟比較表同一套歸屬（eff＋員編補正），同一人在各處的「上次」數字才會一樣（W32-E）。"""
+    _load_ov(session)
+    if query.VIEW_SCOPE.get() is None:
+        return lambda rows: rows
+    return lambda rows: [f for f in rows if _owns_then(f)]
+
+
+# 舊批的列附帶的「現在的」承辦欄：現在歸屬看不到就不帶出
+_CURRENT_BLANK = dict(track_note=None, target_date=None, confirm_by=None, confirm_date=None, confirm_basis=None,
+                      confirm_days=None, att_count=0, submit_days=None, progress_state=None, sec_confirmed=False)
+
+
+def sees_now(f: Finding) -> bool:
+    """這個弱點現在的歸屬看不看得到；看不到＝舊列只能給當批內容，現行承辦欄要清空。"""
+    sc, cur = query.VIEW_SCOPE.get(), (_OV.get().get("now") or {}).get(key(f))
+    return sc is None or cur is None or sc.sees(*cur)
+
+
+def old_row_access(f: Finding) -> Optional[str]:
+    """舊批的一列：None＝看不到；"history"＝只給當批內容；"full"＝現行承辦欄也能給。"""
+    if not _owns_then(f):
+        return None
+    return "full" if sees_now(f) else "history"
+
+
+def snap_progress_of(session: Session, batch_id: int, f: Finding) -> str:
+    """那一批當時拍下的承辦進度（歷史值）；沒拍到＝空。"""
+    return (_snap_progress(session, batch_id) or {}).get(key(f), "")
+
+
+def _current_owners(session: Session) -> dict:
+    """{弱點鍵: (負責人, 部門, 員編)}：最新一批的；已不在的用承辦記錄最後知道的。"""
+    from .models import Case
+    now: dict = {}
+    for c in session.execute(select(Case)).scalars().all():
+        own = c.owner_override or c.owner
+        now[c.vuln_key] = (own, c.department_override or c.department,
+                           c.owner_emp if c.owner_emp_for == names.owner_key(own) else None)
+    latest = query.latest_batch(session)
+    if latest is not None:
+        for f in session.execute(select(Finding).where(Finding.batch_id == latest.id)).scalars().all():
+            now[key(f)] = (f.owner, f.department, f.owner_emp)
+    return now
 
 
 def _progress_cat(prog: str) -> str:
@@ -471,7 +571,13 @@ def compare_rows(session: Session, prev_id: Optional[int] = None, department: Op
         d = cur_row(c); d["change_note"] = note; return d
 
     def as_prev(p, note):
-        d = prev_row(p); d["change_note"] = note; d["readonly"] = True; return d
+        d = prev_row(p); d["change_note"] = note; d["readonly"] = True
+        if not sees_now(p):
+            d.update(_CURRENT_BLANK)
+            d["eff_close_status"] = p.close_status
+            d["apply_bucket"] = bk = query.apply_bucket(p, ctx["prev_asof"], {})
+            d["should_apply"], d["submitted"] = bk == query.BUCKET_NEED, bk == query.BUCKET_SUB
+        return d
 
     if event:
         ev = _events(session, ctx, today).get(event, [])
@@ -524,7 +630,7 @@ def attach_mask(a, *, me: Optional[str], see_all: bool, sees) -> Optional[str]:
     return plain
 
 
-def history(session: Session, finding_id: int, show_files: bool = True) -> dict:
+def history(session: Session, finding_id: int, show_files: bool = True, actor=None) -> dict:
     """一筆弱點的歷程：第一次出現、每次匯入的欄位變化、系統上的操作紀錄，依時間排。"""
     from .models import AuditLog
     f = session.get(Finding, finding_id)
@@ -533,6 +639,10 @@ def history(session: Session, finding_id: int, show_files: bool = True) -> dict:
     k = key(f)
     items = []
     first = None
+    scrub = None
+    if actor is not None and not actor.full:   # 內文跟操作紀錄同一套員編遮罩
+        from . import directory
+        scrub = directory.emp_scrubber(session)
     q = select(ImportBatch).join(Finding, Finding.batch_id == ImportBatch.id)
     if f.row_key:
         q = q.where(Finding.row_key == f.row_key)
@@ -552,8 +662,10 @@ def history(session: Session, finding_id: int, show_files: bool = True) -> dict:
     for a in session.execute(select(AuditLog).where(AuditLog.target == f"vuln:{k}")
                              .order_by(AuditLog.at)).scalars().all():
         what = attach_mask(a, me=None, see_all=show_files, sees=lambda _k: False)
+        by = actor.name(a.username) if actor is not None else a.username
+        text = what or _audit_text(a.detail)
         items.append({"at": a.at.isoformat(timespec="minutes"), "src": "系統",
-                      "text": f"{a.username or ''}：{what or _audit_text(a.detail)}"})
+                      "text": f"{by or ''}：{scrub(text) if scrub else text}"})
     items.sort(key=lambda x: x["at"])
     return {"key": k, "items": items}
 

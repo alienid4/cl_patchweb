@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
+import unicodedata
+from collections import Counter
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from . import applyevents, logic, query  # noqa: F401  applyevents：掛上操作紀錄→事件
+from . import applyevents, identity, logic, names, query, rowkey  # noqa: F401  applyevents：掛上操作紀錄→事件
 from .models import Case, Finding, ImportBatch
 
 
@@ -103,11 +106,13 @@ def reconcile(session: Session, batch: ImportBatch, commit: bool = True) -> dict
 def apply_owner_overrides(session: Session, batch: ImportBatch, fresh: bool = False, commit: bool = True) -> int:
     """讓本批 finding 的負責人/部門＝當批 Excel 原值＋系統指定值(Case.owner_override/department_override)。
     重匯後指定值不被 Excel 洗掉；指定值收回／清掉後，回到舊批（刪批）也不會殘留。回傳改到的筆數(欄位計)。
-    fresh＝剛匯入：轉過單的弱點先跟 Excel 比對（W26，見 transfers.judge_excel）。"""
+    fresh＝剛匯入：轉過單的弱點先跟 Excel 比對（W26，見 transfers.judge_excel），
+    再依記憶決定改過負責人的弱點現在是誰（W32-E，見 follow_source）。"""
     if fresh:
         from . import transfers
         transfers.judge_excel(session, batch)
         session.flush()
+        follow_source(session, batch)   # 一定要在下面覆寫 finding 之前
     cs = session.execute(select(Case).where(
         (Case.owner_override.isnot(None)) | (Case.department_override.isnot(None)))).scalars().all()
     by_key = {c.vuln_key: c for c in cs}
@@ -132,6 +137,195 @@ def apply_owner_overrides(session: Session, batch: ImportBatch, fresh: bool = Fa
     else:
         session.flush()
     return n
+
+
+# ── 記住「來源是誰時，管理員改成誰」（W32-E）──
+# 來源名字記得 → 用記得的那位；沒記過的新名字 → 用來源；來源空白 → 維持目前指定。記憶不會因為換人而清掉。
+FOLLOW_SOURCE_ACTION = "owner_follow_source"    # 來源換人，負責人跟著換
+FOLLOW_UNDO_ACTION = "owner_follow_restored"    # 來源回到記得的名字，恢復指定的人
+
+
+def source_key(name) -> str:
+    """比「是不是同一個來源」用：空白、全半形、大小寫寫法不同都算同一個。"""
+    return names.owner_key(unicodedata.normalize("NFKC", str(name or ""))).casefold()
+
+
+def group_of(vuln_key: str) -> str:
+    """同鍵多列（…#2、#3）的共同鍵。"""
+    return re.sub(r"#\d+$", "", vuln_key or "")
+
+
+def pin_of(c: Case) -> dict:
+    return {"owner": c.owner_override, "emp": c.owner_emp, "emp_for": c.owner_emp_for,
+            "department": c.department_override}
+
+
+def _first_by_key(session: Session, batch_id: int, keys=None) -> dict:
+    out: dict = {}
+    for f in session.execute(select(Finding).where(Finding.batch_id == batch_id).order_by(Finding.id)).scalars():
+        k = key_str(f)
+        if keys is None or k in keys:
+            out.setdefault(k, f)
+    return out
+
+
+def _in_group(column, base: str):
+    """資料庫端先篩出 base 與 base#…（"$" 是 "#" 的下一個字元，範圍查詢吃得到索引；LIKE 吃不到）。
+    只是初篩，呼叫端仍要用 group_of 比對。"""
+    return or_(column == base, and_(column >= base + "#", column < base + "$"))
+
+
+def _group_by_key(session: Session, f0: Finding, base: str) -> dict:
+    """同 _first_by_key(f0 那一批) 裡屬於 base 這組的部分，但只讀那幾列。
+    逐筆批次改負責人會每筆呼叫一次，整批重讀會慢到十倍以上。"""
+    q = select(Finding).where(Finding.batch_id == f0.batch_id)
+    if base.startswith(rowkey.PREFIX):
+        q = q.where(_in_group(Finding.row_key, base))
+    else:   # 舊制鍵（沒有 row_key）：鍵是 Python 端組的，用工作表＋Plugin 初篩
+        q = q.where(func.coalesce(Finding.sheet_key, "") == (f0.sheet_key or ""),
+                    func.coalesce(Finding.plugin_id, "") == (f0.plugin_id or ""))
+    out: dict = {}
+    for f in session.execute(q.order_by(Finding.id)).scalars():
+        k = key_str(f)
+        if group_of(k) == base:
+            out.setdefault(k, f)
+    return out
+
+
+def _other_batches(session: Session, batch_id: int) -> list:
+    return session.execute(select(ImportBatch.id).where(ImportBatch.id != batch_id)
+                           .order_by(ImportBatch.imported_at.desc(), ImportBatch.id.desc())).scalars().all()
+
+
+def _last_source_owner(session: Session, batch_id: int, keys: set) -> dict:
+    """{vuln_key: 之前各批最後一次非空白的來源負責人}；出現過但一直空白＝""；沒出現過＝不在結果裡。"""
+    out: dict = {}
+    pending = set(keys)
+    for bid in _other_batches(session, batch_id):
+        if not pending:
+            break
+        for k, f in _first_by_key(session, bid, pending).items():
+            name = src_of(session, f).get("owner")
+            out[k] = name if source_key(name) else ""
+            if out[k]:
+                pending.discard(k)
+    return out
+
+
+def _backfill_pins(session: Session, batch_id: int, cs: dict, now: dict) -> None:
+    """升版前就有的指定值沒有記憶：用之前最新一批的來源原值建立；沒有舊批就用記下的 Excel 原值，
+    再沒有就當作這批的來源就是當初那一個。"""
+    todo = {k for k, c in cs.items() if c.owner_override and c.owner_pins is None}
+    if not todo:
+        return
+    last = _last_source_owner(session, batch_id, todo)
+    for k in todo:
+        c = cs[k]
+        if k in last:
+            name = last[k]
+        elif source_key(c.owner_excel):
+            name = c.owner_excel
+        elif k in now:
+            name = now[k]
+        else:
+            continue
+        c.owner_pins = {source_key(name): pin_of(c)}
+
+
+def follow_source(session: Session, batch: ImportBatch) -> int:
+    """最新一批換了（匯入、刪批）之後，依記憶決定有指定過負責人的弱點現在是誰。回傳改變的弱點數。
+    轉單中的不動（transfers 自己的規則）；只指定過部門的不動。不 commit。"""
+    from . import transfers
+    from .models import AuditLog
+    moved = {k for k, it in transfers._latest_active(session).items() if it.status == "applied"}
+    cs = {c.vuln_key: c for c in session.execute(select(Case).where(
+        (Case.owner_override.isnot(None)) | (Case.owner_pins.isnot(None)))).scalars() if c.vuln_key not in moved}
+    if not cs:
+        return 0
+    groups = {group_of(k) for k in cs}
+    rows = {k: f for k, f in _first_by_key(session, batch.id).items() if group_of(k) in groups and k not in moved}
+    now = {k: src_of(session, f).get("owner") for k, f in rows.items()}
+    _backfill_pins(session, batch.id, cs, now)
+    before = {k: dict(c.owner_pins or {}) for k, c in cs.items()}
+
+    # 同鍵多列列序對調：自己沒記過這個來源、而同組在這批只有這一列是它 → 把別列的記憶搬過來
+    same = Counter((group_of(k), source_key(v)) for k, v in now.items())
+    for k, name in now.items():
+        s = source_key(name)
+        if not s or s in before.get(k, {}) or same[(group_of(k), s)] != 1:
+            continue
+        donor = next((j for j in sorted(before) if j != k and group_of(j) == group_of(k) and s in before[j]), None)
+        if donor is None:
+            continue
+        c = cs.get(k) or _get_or_create_case(session, rows[k])
+        cs[k] = c
+        c.owner_pins = dict(c.owner_pins or {}, **{s: before[donor][s]})
+        cs[donor].owner_pins = {x: v for x, v in (cs[donor].owner_pins or {}).items() if x != s}
+
+    changes = []   # (key, case, 原指定, 原部門指定, 來源名字, 有沒有記憶)
+    for k, name in now.items():
+        c, s = cs.get(k), source_key(name)
+        if c is None or not s or c.owner_pins is None:
+            continue   # 來源空白＝維持目前指定
+        pin = c.owner_pins.get(s)
+        was, was_dept = c.owner_override, c.department_override
+        if pin is None and was and source_key(was) == s:
+            continue   # 來源改成的正是系統上指定的那位：畫面沒有換人，指定值與員編留著
+        tied = bool(was_dept) and any(p.get("department") == was_dept for p in before.get(k, {}).values())
+        if pin is None:
+            identity.write_owner(c, None)
+            if tied:
+                c.department_override = None
+        else:
+            identity.write_owner(c, pin["owner"], pin.get("emp"), pin.get("emp_for"))
+            if pin.get("department"):
+                c.department_override = pin["department"]
+            elif tied:
+                c.department_override = None
+        src = src_of(session, rows[k])
+        c.owner = c.owner_override or name
+        c.department = c.department_override or src.get("department")
+        if c.owner_override is None:
+            c.owner_excel = name
+        if c.department_override is None:
+            c.department_excel = None
+        if (was, was_dept) != (c.owner_override, c.department_override):
+            changes.append((k, c, was, was_dept, name, pin is not None))
+
+    if changes:
+        prev = next(iter(_other_batches(session, batch.id)), None)
+        shown = _first_by_key(session, prev, {x[0] for x in changes}) if prev is not None else {}
+        for k, c, was, was_dept, name, remembered in changes:
+            old = was or (shown[k].owner if k in shown else None) or "空白"
+            text = ("來源是 %s（系統記得改過），負責人從 %s 改回 %s" % (name, old, c.owner) if remembered
+                    else "來源換成 %s，負責人從 %s 改成 %s" % (name, old, c.owner))
+            if was_dept != c.department_override:
+                text += "，部門改成 %s" % (c.department or "空白")
+            session.add(AuditLog(username="系統", action=FOLLOW_UNDO_ACTION if remembered else FOLLOW_SOURCE_ACTION,
+                                 target="vuln:%s" % k, detail=text + "（匯入批次 %d）" % batch.id))
+    session.flush()
+    return len(changes)
+
+
+def remember(session: Session, c: Case, f0: Finding) -> None:
+    """人工改了負責人（或部門）之後呼叫：記下「這批的來源名字 → 現在指定的人」；清空指定就忘掉這個來源。
+    同鍵多列裡只有這一列是這個來源時，別列留著的同一筆記憶一起拿掉（清掉之後不會又從別列冒回來）。"""
+    s = source_key(src_of(session, f0).get("owner"))
+    pins = dict(c.owner_pins or {})
+    if c.owner_override:
+        pins[s] = pin_of(c)
+    else:
+        pins.pop(s, None)
+    c.owner_pins = pins
+    base = group_of(c.vuln_key)
+    others = [o for o in session.execute(select(Case).where(_in_group(Case.vuln_key, base))).scalars()
+              if o is not c and o.vuln_key != c.vuln_key and group_of(o.vuln_key) == base and s in (o.owner_pins or {})]
+    if not others:
+        return
+    first = _group_by_key(session, f0, base)
+    if sum(1 for f in first.values() if source_key(src_of(session, f).get("owner")) == s) == 1:
+        for o in others:
+            o.owner_pins = {x: v for x, v in o.owner_pins.items() if x != s}
 
 
 AUTO_RESOLVE_ACTION = "auto_resolve_submit"
@@ -248,12 +442,15 @@ def _get_or_create_case(session: Session, f0: Finding) -> Case:
 
 
 def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = True,
-                rows_by_key: Optional[dict] = None) -> dict:
+                rows_by_key: Optional[dict] = None, person=None, reassigned: bool = False,
+                memo: bool = True) -> dict:
     """管理員在系統內改一筆弱點的可寫欄位（存疊加層、重匯不洗掉、不動 Excel）。
     fields 只改有給的鍵：
       - 'owner' → Case.owner_override，並即時套到最新快照同鍵 finding 的 owner
       - 'note'  → Case.track_note（管理追蹤備註，純系統、不碰 Excel 原備註）
     空字串＝清除該覆蓋。
+    person＝從名錄挑到的那一筆；reassigned＝轉單這種明講換人的（沒員編也要清掉舊的）。員編跟著負責人一起寫。
+    memo＝False（轉單）不記進「來源→指定的人」。
     rows_by_key（批次用）：{vuln_key: 最新一批的各列}，呼叫端每個請求建一次，免得每筆都整批重讀。"""
     f0 = session.get(Finding, finding_id)
     if f0 is None:
@@ -290,6 +487,7 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
     if "owner" in fields:
         ov = (fields["owner"] or "").strip() or None
         targets = latest_rows()
+        before_name = targets[0].owner if targets else (c.owner_override or c.owner)
         if ov and not c.owner_override and targets:
             c.owner_excel = src_of(session, targets[0])["owner"]   # 第一次覆蓋：記下 Excel 原值
         for f in targets:
@@ -300,7 +498,8 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
             elif c.owner_override:   # 清除覆蓋 → 立刻還原 Excel 原值
                 f.owner = keep_src(session, f)["owner"]
                 out["updated"] += 1
-        c.owner_override = ov
+        if identity.assign_owner(c, ov, before_name, person, reassigned):
+            identity.reassign(session, targets)
         out["owner"] = ov
     if "department" in fields:
         dv = (fields["department"] or "").strip() or None
@@ -318,6 +517,14 @@ def set_overlay(session: Session, finding_id: int, fields: dict, commit: bool = 
         c.department_override = dv
         c.department = dv or c.department
         out["department"] = dv
+    if memo and ("owner" in fields or "department" in fields):
+        rows = latest_rows()
+        if rows:
+            s0 = source_key(src_of(session, rows[0]).get("owner"))
+            pinned = (c.owner_pins or {}).get(s0)
+            # 改負責人一定記；只改部門時，這個來源本來就記著同一位才一起更新
+            if "owner" in fields or (pinned and pinned.get("owner") == c.owner_override):
+                remember(session, c, rows[0])
     if "note" in fields:
         c.track_note = (fields["note"] or "").strip() or None
         out["note"] = c.track_note
@@ -404,11 +611,22 @@ def _row(c: Case, latest: Optional[ImportBatch]) -> dict:
     }
 
 
+def _visible(session: Session) -> list:
+    """看得到範圍內的案件（用覆蓋後的負責人／部門判斷，W23）。"""
+    cs = session.execute(select(Case)).scalars().all()
+    sc = query.VIEW_SCOPE.get()
+    if sc is None:
+        return cs
+    def emp(c):   # 只有挑的那個名字還是現任負責人才算數
+        return c.owner_emp if c.owner_emp and c.owner_emp_for == names.owner_key(c.owner_override or c.owner) else None
+
+    return [c for c in cs if sc.sees(c.owner_override or c.owner, c.department_override or c.department, emp(c))]
+
+
 def list_cases(session: Session, status: Optional[str] = None, department: Optional[str] = None,
                orphan: Optional[bool] = None, suspect: Optional[bool] = None) -> list[dict]:
     latest = query.latest_batch(session)
-    cs = session.execute(select(Case)).scalars().all()
-    rows = [_row(c, latest) for c in cs]
+    rows = [_row(c, latest) for c in _visible(session)]
     if status:
         rows = [r for r in rows if r["status"] == status]
     if department and department != "全部":
@@ -438,5 +656,4 @@ def purge_orphans(session: Session) -> int:
 
 def suspect_count(session: Session) -> int:
     latest = query.latest_batch(session)
-    return sum(1 for c in session.execute(select(Case)).scalars().all()
-               if _is_suspect(c, latest))
+    return sum(1 for c in _visible(session) if _is_suspect(c, latest))

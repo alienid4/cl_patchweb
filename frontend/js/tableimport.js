@@ -230,7 +230,10 @@
       input.disabled = true; bCheck.disabled = true; bApply.disabled = true; bApply.textContent = '已套用';
       line(result, '已寫入 ' + res.changed + ' 筆（' + res.hosts + ' 台）。', '#1a7f4b', true);
       if (res.message) line(result, res.message, '#c0392b', true);
-      res.failed.forEach(function (f) { line(result, '沒寫入：' + (f.host || '') + ' ' + f.error, '#c0392b'); });
+      res.blocked.forEach(function (b) {   // 暫停或擋下的列（全部都擋時 message 已經寫了）
+        if ((res.message || '').indexOf(b.message) < 0) line(result, b.message, '#c0392b');
+      });
+      res.failed.forEach(function (f) { line(result, '第 ' + f.row + ' 列被擋（' + f.error + '），沒有寫入' + (f.host ? '：' + f.host : ''), '#c0392b'); });
       if (res.batch_no) line(result, '改錯可到「批次修改紀錄」整批復原。');
       if (res.transfer_nos.length) line(result, '要收回轉單到「轉單紀錄」。轉單那幾筆若也改了進度或日期，先收回轉單，再做批次復原。');
       if (res.batch_no || res.transfer_nos.length) {

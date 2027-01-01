@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
 
+from . import appsettings, config
 from .dbbackup import backup_sqlite
 
 PREFIX = "v2|"
@@ -102,7 +103,8 @@ def has_manual(c) -> bool:
     """這筆承辦記錄有沒有人動過（處理進度、備註、預計完成日、改過負責人/部門）。舊預設狀態「未申請」不算。"""
     from .logic import PROGRESS_VALUES
     return bool((c.status in PROGRESS_VALUES) or (c.track_note or "").strip() or (c.note or "").strip()
-                or c.target_date or (c.owner_override or "").strip() or (c.department_override or "").strip())
+                or c.target_date or (c.owner_override or "").strip() or (c.department_override or "").strip()
+                or c.owner_emp or c.owner_pins)
 
 
 def legacy_key(f) -> str:
@@ -130,7 +132,10 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
     if db_path and Path(db_path).exists():
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup = str(Path(f"{db_path}.bak-before-rowkey-{ts}"))
-        backup_sqlite(db_path, backup)
+        # 備份卡住會丟 BackupStalled：沒有備份就絕不轉換（db._migrate_rowkey 接住、下次開機再試）
+        # 這裡是開機路徑：再套開機上限（設定 0＝不限時也用上限）
+        cap = config.BACKUP_STALL_BOOT_MAX
+        backup_sqlite(db_path, backup, stall_seconds=min(appsettings.backup_stall_seconds(session) or cap, cap))
 
     # 1) 每一批都補 row_key（趨勢／本期新結案要比對前後兩批，舊批也要有）
     batches = session.execute(select(ImportBatch).order_by(ImportBatch.id)).scalars().all()
@@ -150,7 +155,8 @@ def migrate(session, db_path: Optional[str] = None, log=print) -> Optional[dict]
               "backup": backup, "at": datetime.now().isoformat(timespec="seconds")}
     COPY_FIELDS = ("sheet_key", "plugin_id", "host", "department", "owner", "owner_override",
                    "department_override", "track_note", "target_date", "status", "note",
-                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at", "rescan_sent_at")
+                   "last_seen_batch_id", "is_orphan", "source_closed", "created_at", "status_changed_at", "rescan_sent_at",
+                   "owner_emp", "owner_emp_for", "owner_pins")
 
     # 2) 承辦記錄
     for c in session.execute(select(Case)).scalars().all():

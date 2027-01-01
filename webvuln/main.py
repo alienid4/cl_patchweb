@@ -8,7 +8,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 import datetime as dt
+import io
 import json
+from types import SimpleNamespace
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -21,20 +23,35 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from starlette._utils import get_route_path
 
-from . import names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, tableimport, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
+from . import access, actors, backupalert, names, transfers, ad, adimport, appsettings, batchedit, deptmap, directory, identity, roles, tableimport, attachments, automail, cases, changes, config, export, importcheck, importer, logic, mailer, query, security
 from .db import SessionLocal, init_db, safe_error
 from .db import is_busy as _is_busy
-from .dbbackup import backup_sqlite
-from .models import Attachment, AuditLog, BatchEdit, DirectoryEntry, Finding, MailLog, SheetColumns, Transfer, User, UserSession
+from .dbbackup import BackupStalled, backup_sqlite
+from .models import Attachment, AuditLog, BatchEdit, Case, DirectoryEntry, Finding, MailLog, MailRun, RoleGrant, SheetColumns, Transfer, User, UserSession
 from .schemas import ImportIn, ImportResult, RecomputeIn
 
 _FRONTEND = Path(__file__).resolve().parents[1] / "frontend"
 
 
+def _refuse_open_production() -> None:
+    """正式機設定成免登入就不啟動（W23）。"""
+    if not config.PRODUCTION or not (config.NO_AUTH or config.FORCE_OPEN):
+        return
+    with SessionLocal() as db:
+        if config.FORCE_OPEN or not appsettings.get_ad_config(db).get("enabled"):
+            raise RuntimeError("正式機不允許免登入模式：請移除 WEBVULN_NO_AUTH／WEBVULN_FORCE_OPEN（或啟用 AD 登入）後再啟動")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    raw = config.BACKUP_STALL_SECONDS_ENV_RAW
+    if raw and config.BACKUP_STALL_SECONDS_ENV is None:
+        logging.getLogger(__name__).warning(
+            "環境變數 WEBVULN_BACKUP_STALL_SECONDS=%r 不合法（要 0 以上的整數），忽略它，改用系統設定畫面的值", raw)
     init_db()
+    _refuse_open_production()
     import threading
     threading.Thread(target=query.warm_snapshot_cache, daemon=True).start()   # 開機先算好開頁快照
     # 每週自動寄信排程（2026-10-27）：app 內建執行緒；WEBVULN_AUTO_MAIL_THREAD=0 可關（測試用）
@@ -49,7 +66,8 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # 會寄信的端點：遇忙時信可能已經寄出，不能叫人「稍候再試」。新增寄信端點要加進來
 _MAIL_PATHS = frozenset({"/api/email-test", "/api/send-reminders", "/api/send-weekly",
-                         "/api/auto-mail/test", "/api/auto-mail/test-run", "/api/auto-mail/run-now"})
+                         "/api/auto-mail/test", "/api/auto-mail/test-run", "/api/auto-mail/run-now",
+                         "/api/mail-runs/{id}/resume"})
 
 
 @app.exception_handler(OperationalError)
@@ -60,9 +78,47 @@ async def _db_busy(request: Request, exc: OperationalError):
     # 只記路由樣板與原始訊息，不記 SQL 參數（可能有帳號、IP 等個資）
     path = getattr(request.scope.get("route"), "path", "?")
     logging.getLogger(__name__).warning("資料庫忙碌，回 503：%s %s（%s）", request.method, path, exc.orig)
+    if getattr(request.state, "run_opened", None) is not None:   # 已接上寄送旗標的請求
+        return _mail_busy(request.state)
     detail = ("系統忙碌：信件可能已經寄出，請先到寄送紀錄確認，不要直接重寄" if path in _MAIL_PATHS
               else "系統忙碌，請稍候再試")
     return JSONResponse(status_code=503, content={"detail": detail})
+
+
+_MAIL_BUSY_SENT = mailer.MAIL_BUSY_SENT        # 與命令列週報共用同一組訊息
+_MAIL_BUSY_LOCKED = mailer.MAIL_BUSY_LOCKED
+_MAIL_BUSY_BEFORE = mailer.MAIL_BUSY_BEFORE
+
+
+def _mail_busy(state) -> JSONResponse:
+    """寄信請求遇忙的三種 503（P18 設計 2.3）。只用本次請求記在記憶體的旗標與筆數，不查資料庫。"""
+    p = state.send_progress
+    counts = {k: p.get(k, 0) for k in ("sent", "pending", "uncertain", "failed", "in_flight")}
+    if state.send_started:
+        code = "busy_after_send"
+        detail = _MAIL_BUSY_SENT + "（已寄 %d、未寄 %d、不確定 %d%s）" % (
+            counts["sent"], counts["pending"] + counts["failed"], counts["uncertain"],
+            "、寄送中 %d" % counts["in_flight"] if counts["in_flight"] else "")
+    elif state.run_opened:
+        code, detail = "busy_locked", _MAIL_BUSY_LOCKED
+    else:
+        code, detail = "busy_before_send", _MAIL_BUSY_BEFORE
+    return JSONResponse(status_code=503, content={"detail": detail, "code": code,
+                                                  "run_id": getattr(state, "run_id", None), "counts": counts})
+
+
+def _send_hooks(request: Request) -> automail.SendHooks:
+    """在本次請求上掛寄送旗標，回傳給寄信函式回報進度。"""
+    st = request.state
+    st.run_opened, st.send_started, st.run_id, st.send_progress = False, False, None, {}
+
+    def _opened(run_id: int) -> None:
+        st.run_opened, st.run_id = True, run_id
+
+    def _started() -> None:
+        st.send_started = True
+
+    return automail.SendHooks(on_opened=_opened, on_send_start=_started, progress=st.send_progress)
 
 
 @app.middleware("http")
@@ -75,40 +131,36 @@ async def _sheet_scope(request: Request, call_next):
         query.SHEET_SCOPE.reset(tok)
 
 
+# 非免登入模式下，只有這幾支不用登入就能呼叫；其餘 /api/ 一律要登入（中介層擋，新端點預設就擋住）
+_PUBLIC_API = frozenset({"/api/health", "/api/login", "/api/logout", "/api/me"})
+# FastAPI 內建的 API 說明頁：非免登入模式一律 404。不用 docs_url=None，因為 AD 登入是啟動後在設定畫面開的
+_API_DOCS = frozenset({app.docs_url, app.redoc_url, app.openapi_url, app.swagger_ui_oauth2_redirect_url})
+
+
 @app.middleware("http")
 async def _view_scope(request: Request, call_next):
-    """登入者能看的範圍（見 query.VIEW_SCOPE）：一般使用者只看自己負責、部門窗口只看自己部門、Super Admin 全部。
-    只套在 /api/；免登入模式、未登入不限（未登入本來就由各端點自己擋）。"""
+    """登入者能看的範圍（見 access.Scope／query.VIEW_SCOPE）；沒登入又不是免登入模式 → 401。只套在 /api/；非免登入模式另外關掉說明頁。"""
     sc = None
-    if request.url.path.startswith("/api/"):
-        token = request.cookies.get(config.SESSION_COOKIE)
-        if token:
-            gen = app.dependency_overrides.get(get_db, get_db)()   # 走同一個 get_db（測試覆寫也吃得到）
-            db = next(gen)
-            try:
-                if not _open_mode(db):
-                    sc = _view_scope_for(security.get_session_user(db, token))
-            finally:
-                gen.close()
+    path = get_route_path(request.scope)   # 跟路由比對同一個路徑；request.url.path 會帶子路徑前綴（--root-path）
+    is_docs = path in _API_DOCS
+    if is_docs or path.startswith("/api/"):
+        gen = app.dependency_overrides.get(get_db, get_db)()   # 走同一個 get_db（測試覆寫也吃得到）
+        db = next(gen)
+        try:
+            if not _open_mode(db):
+                if is_docs:
+                    return JSONResponse(status_code=404, content={"detail": "Not Found"})
+                user = security.get_session_user(db, request.cookies.get(config.SESSION_COOKIE))
+                if user is None and path not in _PUBLIC_API:
+                    return JSONResponse(status_code=401, content={"detail": "請先登入"})
+                sc = access.scope_for(db, user)
+        finally:
+            gen.close()
     tok = query.VIEW_SCOPE.set(sc)
     try:
         return await call_next(request)
     finally:
         query.VIEW_SCOPE.reset(tok)
-
-
-def _view_scope_for(user):
-    """跟 _scope_ok 同一套規則（看得到＝改得了）。"""
-    if user is None:
-        return None
-    role = config.canon_role(getattr(user, "role", ""))
-    if role == config.ROLE_SUPER:
-        return None
-    if role == config.ROLE_DEPT_ADMIN:
-        d = (getattr(user, "department", None) or "").strip()
-        return ("dept", d) if d else ("deny", "")
-    n = (getattr(user, "display_name", None) or "").strip()
-    return ("owner", n) if n else ("deny", "")
 
 
 def get_db():
@@ -144,18 +196,32 @@ class _AnonUser:
     email = None
 
 
+_last_open: bool | None = None   # 上一次成功讀 AD 設定得到的 _open_mode 結果；只放記憶體，None＝還沒讀到過
+
+
 def _open_mode(db: Session) -> bool:
     """是否『免登入』：env NO_AUTH 開、且『未啟用 AD 登入』。
     啟用 AD 登入(設定畫面) → 一律需登入（DB 開關為主，覆蓋 env 的過渡設定）。
-    WEBVULN_FORCE_OPEN=1 為緊急救援，強制免登入、覆蓋一切(含 AD)。"""
+    WEBVULN_FORCE_OPEN=1 為緊急救援，強制免登入、覆蓋一切(含 AD)。正式機（WEBVULN_ENV=production）一律不免登入。"""
+    if config.PRODUCTION:
+        return False
     if config.FORCE_OPEN:
         return True
     if not config.NO_AUTH:
         return False
+    global _last_open
     try:
-        return not appsettings.get_ad_config(db).get("enabled")
-    except Exception:  # noqa: BLE001
-        return True
+        if appsettings.ad_config_corrupt(db):
+            logging.getLogger(__name__).warning("AD 設定內容損壞，要求登入；請用最高管理員登入後重新儲存")
+            is_open = False
+        else:
+            is_open = not appsettings.get_ad_config(db).get("enabled")
+    except Exception:  # noqa: BLE001 - 沿用上一次讀到的值；從沒讀到過就要求登入
+        logging.getLogger(__name__).warning("讀不到 AD 設定，%s", "沿用上一次的值" if _last_open is not None
+                                            else "從沒讀到過，要求登入", exc_info=True)
+        return bool(_last_open)
+    _last_open = is_open
+    return is_open
 
 
 def require_view(user: User | None = Depends(current_user), db: Session = Depends(get_db)) -> User:
@@ -168,13 +234,16 @@ def require_view(user: User | None = Depends(current_user), db: Session = Depend
 
 
 def require_write_role(user: User | None = Depends(current_user), db: Session = Depends(get_db)) -> User:
-    """可寫入端點：需登入或免登入模式。能改哪些由各端點的「範圍檢查」決定。"""
+    """可寫入端點：需登入或免登入模式。能改哪些由各端點的「範圍檢查」決定。唯讀角色（R2／R3）直接擋。"""
     if config.DISABLE_WRITE:
         raise HTTPException(status_code=503, detail="寫入維護中（暫停）")
     if _open_mode(db):
         return user or _AnonUser()
     if user is None:
         raise HTTPException(status_code=401, detail="請先登入")
+    if not access.perm_for(db, user).can_write:
+        raise HTTPException(status_code=403, detail=_NO_DEPT_DENIED if _window_without_dept(user)
+                            else "權限不足：你的角色只能看、不能修改資料")
     return user
 
 
@@ -206,16 +275,39 @@ def require_real_super(user: User = Depends(require_real_user)) -> User:
     return user
 
 
+_REASSIGN_DENIED = "負責人和部門只有部門窗口或弱點管理員能改"
+_NO_DEPT_DENIED = "你的帳號沒有設定部門，請找管理員設定"
+_NOT_WRITTEN_DENIED = "沒有權限，這筆沒有寫入"
+
+
+def _window_without_dept(user) -> bool:
+    """部門窗口但帳號沒有部門：沒有任何部門範圍可言，不能當成「全部」（P20）。"""
+    return config.canon_role(user.role) == config.ROLE_DEPT_ADMIN and not (user.department or "").strip()
+
+
+def _may_reassign(db: Session, user) -> bool:
+    return _open_mode(db) or access.perm_cached(db, user).can_send
+
+
+def _reassigns(db: Session, user, body, f) -> bool:
+    """這次存檔會不會換掉負責人（含同名換人）或部門；原樣送回不算。"""
+    if body.set_owner:
+        if names.collapse(body.owner) != names.collapse(f.owner):
+            return True
+        p = directory.by_pick(db, body.owner_pick)
+        if p is not None and p.employee_id and p.employee_id not in (f.owner_emp, access.user_emp(db, user)):
+            return True
+    return bool(body.set_department) and names.collapse(body.department) != names.collapse(f.department)
+
+
+def _picked_person(chk):
+    """這次存檔指定了名錄上的哪一位（W18）：directory.check_owner 驗過（同名、啟用中）的那一位。"""
+    return chk.get("person") if chk else None
+
+
 def _scope_ok(user, finding, db) -> bool:
-    """此使用者可否改這筆弱點：super 全部；dept_admin 限同部門；user 限自己(owner＝display_name)。"""
-    if _open_mode(db):
-        return True
-    role = config.canon_role(getattr(user, "role", ""))
-    if role == config.ROLE_SUPER:
-        return True
-    if role == config.ROLE_DEPT_ADMIN:
-        return bool(getattr(user, "department", None)) and finding.department == user.department
-    return bool(getattr(user, "display_name", None)) and (finding.owner or "") == user.display_name
+    """此使用者可否改這筆弱點（見 access.Perm.writes）。"""
+    return _open_mode(db) or access.perm_cached(db, user).writes(finding.owner, finding.department, finding.owner_emp)
 
 
 def _rows_scope_ok(user, rows, db) -> bool:
@@ -234,6 +326,37 @@ def _key_ok(user, rows, db) -> bool:
 def _require_key(user, rows, db):
     if not _key_ok(user, rows, db):
         raise HTTPException(status_code=403, detail="權限不足：只能處理你負責（或你部門）的弱點")
+
+
+def _can_read(user, rows, db) -> bool:
+    """看歷程／附件：最新一批同身分的每一列都在「看得到」的範圍；最新一批已沒有 → 只有全公司範圍的人。"""
+    if _open_mode(db):
+        return True
+    perm = access.perm_cached(db, user)
+    if perm.view_all:
+        return True
+    return bool(rows) and all(perm.reads(f.owner, f.department, f.owner_emp) for f in rows)
+
+
+def _require_read(user, rows, db):
+    if not _can_read(user, rows, db):
+        raise HTTPException(status_code=403, detail="權限不足：只能查看你看得到範圍內的弱點")
+
+
+def _actor_now(db: Session, user):
+    """逐筆寫入中途的操作者現況（access.live_user）；None＝已停用，剩下的都不能寫。免登入模式不變。"""
+    return user if user is None or _open_mode(db) else access.live_user(db, user)
+
+
+def _scope_ok_now(db: Session, user, finding) -> bool:
+    actor = _actor_now(db, user)
+    return actor is not None and _scope_ok(actor, finding, db)
+
+
+def _transfer_ok_now(db: Session, user, finding) -> bool:
+    """轉單／處理轉單的那一筆：除了範圍，現在還要有轉單（改派）權。"""
+    actor = _actor_now(db, user)
+    return actor is not None and _may_reassign(db, actor) and _scope_ok(actor, finding, db)
 
 
 def _locked_rows(db: Session, key: str) -> list:
@@ -307,7 +430,7 @@ class LoginIn(BaseModel):
 
 @app.post("/api/login")
 def api_login(body: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
-    user, reason = security.authenticate_detail(db, body.username, body.password)
+    user, reason = security.authenticate_detail(db, body.username, body.password, _client_ip(request))
     if user is None:
         security.log_audit(db, username=body.username, action="login_failed",
                            detail=reason, ip=_client_ip(request))
@@ -322,6 +445,7 @@ def api_login(body: LoginIn, request: Request, response: Response, db: Session =
     if attrs is not None:   # AD 登入 → 員工名錄同步（V2.114）；失敗記 log＋計數，不擋登入
         try:
             directory.sync_login(db, attrs, user.username, _client_ip(request))
+            _check_role_changes(db)
         except Exception as e:  # noqa: BLE001
             db.rollback()
             import logging
@@ -358,7 +482,16 @@ def api_me(user: User | None = Depends(current_user), db: Session = Depends(get_
     if user is None:
         return {"authenticated": False, "open_write": open_mode, "is_super": open_mode, "online": online}
     role = config.canon_role(user.role)
+    perm = access.perm_for(db, user)
+    alerts = len(roles.pending(db)) if perm.write_all else 0
     return {"authenticated": True, "username": user.username,
+            "role_alerts": alerts,
+            "todo": {"roles": alerts, "unresolved": len(identity.unresolved(db)) + len(directory.disabled_owner_rows(db))}
+            if perm.write_all else None,
+            "roles": list(perm.roles), "home": perm.home,
+            "can_write": open_mode or perm.can_write, "can_send": open_mode or perm.can_send,
+            "can_export_all": open_mode or perm.can_export_all,
+            "read_departments": None if (open_mode or perm.view_all) else sorted(perm.read_depts),
             "display_name": user.display_name, "role": role,
             "department": user.department, "open_write": open_mode,
             "is_super": open_mode or role == config.ROLE_SUPER, "online": online,
@@ -548,6 +681,40 @@ def api_findings(
                       due_min=due_min, due_max=due_max, lead=lead)
 
 
+# ── 查同部門落點（W23，U5：同事互相幫查）──
+# 只回下面這幾欄（白名單）：描述／Plugin Output／Solution／See Also／備註／附件一律不在這裡；沒有匯出。
+_DEPT_QUERY_FIELDS = ("name", "severity", "department", "owner", "effective_due", "progress")
+
+
+@app.get("/api/dept-query")
+def api_dept_query(request: Request, q: str = "", db: Session = Depends(get_db),
+                   user: User = Depends(require_real_user)):
+    """自己部門（含別人名下）的弱點落點。一定要先給查詢條件（至少 2 個字，同名錄搜尋）；每次查詢留紀錄。"""
+    terms = names.collapse(q).lower().split()
+    if len("".join(terms)) < 2:
+        raise HTTPException(status_code=400, detail="請先輸入查詢條件（IP、弱點名稱、負責人…至少 2 個字）")
+    dept = (user.department or "").strip()
+    if not dept:
+        raise HTTPException(status_code=403, detail="你的帳號沒有部門，請管理員設定後再查")
+    tok = query.VIEW_SCOPE.set(access.Scope(depts=frozenset([dept])))
+    try:
+        rows = query.find(db, department=dept, status="全部")
+    finally:
+        query.VIEW_SCOPE.reset(tok)
+    hit = [r for r in rows if all(t in " ".join(str(r.get(k) or "").lower()
+                                               for k in ("host", "name", "owner", "plugin_id")) for t in terms)]
+    found = {f.id: f for f in db.execute(select(Finding).where(Finding.id.in_([r["id"] for r in hit]))).scalars()}
+    out = []
+    for r in hit:
+        f = found[r["id"]]
+        port = query.raw_port(f.raw)
+        out.append(dict({k: r.get(k) for k in _DEPT_QUERY_FIELDS}, host=f.host if (port and f.host) else r.get("host"),
+                        port=port, close_status=r.get("eff_close_status")))
+    _audit_after_commit(db, swallow_all=True, username=user.username, action="dept_query",
+                        target=f"count:{len(out)}", detail="q=%s dept=%s" % (q[:100], dept), ip=_client_ip(request))
+    return {"department": dept, "count": len(out), "items": out}
+
+
 @app.get("/api/ranking")
 def api_ranking(by: str = "owner", department: str | None = None, db: Session = Depends(get_db)):
     """負責人/部門排行榜（依逾期多寡）。by=owner|department。"""
@@ -608,11 +775,13 @@ def api_finding_history(finding_id: int, db: Session = Depends(get_db),
     f = db.get(Finding, finding_id)
     if f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
-    return changes.history(db, finding_id, show_files=_key_ok(user, _latest_rows(db).get(cases.key_str(f)), db))
+    rows = _latest_rows(db).get(cases.key_str(f))
+    _require_read(user, rows, db)
+    return changes.history(db, finding_id, show_files=_can_read(user, rows, db), actor=_actor_namer(db, user))
 
 
-# 【目前沒有接線】W23（角色重整）做好查詢紀錄與告警後，才開放一般使用者讀同部門別人名下的列，屆時用這份欄位遮罩
-# （角色設計建議「一般使用者看同部門別人名下」）。在那之前端點一律 403。
+# 【目前沒有接線】W23 的規則：一般使用者看同部門別人名下只能走「查同部門落點」（固定欄位），原始資料端點一律 403。
+# 之後若要開放遮罩版原始列，用這份欄位清單（角色設計建議「一般使用者看同部門別人名下」）。
 # 用「可給的欄名」而不是「要遮的欄名」：掃描報告換欄名、多出新欄時預設不給。比對前去空白、不分大小寫。
 _RAW_PEER_COLS = {
     "host", "內部hostip", "標的ip", "ip", "網址", "資產名稱", "主機", "port", "destinationport",
@@ -625,21 +794,21 @@ _RAW_PEER_COLS = {
 
 
 def _raw_peer_cols(cols: list) -> list:
-    """同部門別人名下可給的欄（保留給 W23，目前沒有呼叫端）。"""
+    """同部門別人名下可給的欄（目前沒有呼叫端）。"""
     return [c for c in cols if "".join(str(c).split()).lower() in _RAW_PEER_COLS]
 
 
 @app.get("/api/findings/{finding_id}/raw")
 def api_finding_raw(finding_id: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
-    """清單點一列看 Excel 原始整列。改得了這筆（本人／部門窗口／管理員）看全部；其他一律 403。"""
+    """清單點一列看 Excel 原始整列。可讀範圍同歷程／附件（W23 的 _can_read：本人、部門窗口／主管、全公司唯讀、管理員）；其他 403。"""
     f = db.get(Finding, finding_id)
     if f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
     b = query.latest_batch(db)
     if b is None or f.batch_id != b.id:
         raise HTTPException(status_code=409, detail="資料已換批，請重新整理頁面")
-    if not _scope_ok(user, f, db):
-        raise HTTPException(status_code=403, detail="權限不足：只能看你名下（部門窗口為本部門）弱點的原始資料")
+    if not _can_read(user, _latest_rows(db).get(cases.key_str(f)), db):
+        raise HTTPException(status_code=403, detail="權限不足：只能看你看得到範圍內弱點的原始資料")
     raw = f.raw or {}
     sc = db.execute(select(SheetColumns).where(SheetColumns.batch_id == b.id,
                                                SheetColumns.sheet_key == f.sheet_key)).scalars().first()
@@ -650,6 +819,14 @@ def api_finding_raw(finding_id: int, db: Session = Depends(get_db), user: User =
             "fields": [[c, raw[c]] for c in cols], "masked": []}
 
 
+def _backup_stalled(db: Session, where: str, e: BackupStalled) -> HTTPException:
+    """動資料前的備份卡住：這次不做、記告警並通知（通知在背景，寄不出不影響這個回應）。"""
+    db.rollback()
+    logging.getLogger(__name__).warning("%s：%s，沒有動資料", where, e)
+    backupalert.report(db.get_bind(), where, e.seconds)
+    return HTTPException(status_code=503, detail="%s，這次沒有動資料，請稍後再試" % e)
+
+
 @app.delete("/api/batches/{batch_id}")
 def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_db),
                      user: User = Depends(require_super)):
@@ -658,7 +835,10 @@ def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_
     backup = None
     if db_path and Path(db_path).exists():
         backup = f"{db_path}.bak-before-delete-batch{batch_id}-{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        backup_sqlite(db_path, backup)
+        try:
+            backup_sqlite(db_path, backup, stall_seconds=appsettings.backup_stall_seconds(db))
+        except BackupStalled as e:
+            raise _backup_stalled(db, "delete_batch", e)
     uname = user.username   # delete_batch 會結束目前交易，之後不靠 ORM 物件
     try:
         r = changes.delete_batch(db, batch_id)
@@ -691,7 +871,9 @@ def api_snapshot_meta(db: Session = Depends(get_db)):
             "data_date": dd.isoformat() if dd else None,
             # 規則版本（V2.110）：兩個不同＝最新一批是舊規則算的，管理者開頁時前端會就地重算
             "rules_version": logic.RULES_VERSION, "batch_rules_version": b.rules_version,
-            "ov_sig": query.override_sig(db)}   # 換了負責人／部門→瀏覽器快取也要重抓
+            "ov_sig": query.override_sig(db),   # 換了負責人／部門→瀏覽器快取也要重抓
+            # 看得到的範圍：換人登入同一台瀏覽器時，不能吃到別人範圍的快取（W23）
+            "scope_sig": "" if query.VIEW_SCOPE.get() is None else query.VIEW_SCOPE.get().key}
 
 
 @app.get("/api/matrix")
@@ -749,6 +931,8 @@ def api_cases_restore(body: CaseRestoreIn, request: Request, db: Session = Depen
     uname = getattr(user, "username", None)   # 套用時會結束目前交易，之後不靠 ORM 物件
     try:
         rep = casebackup.restore(db, body.data, overwrite=body.overwrite, apply=body.apply, db_path=db_path)
+    except BackupStalled as e:
+        raise _backup_stalled(db, "case_restore", e)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     if rep["applied"]:
@@ -841,6 +1025,8 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
             raise not_latest
         _require_key(user, rows, db)
         tgt = rows[0]
+        if not _may_reassign(db, user) and _reassigns(db, user, body, tgt):
+            raise HTTPException(status_code=403, detail=_REASSIGN_DENIED)
         chk = None
         if body.set_owner:   # 名錄啟用後：負責人須從名錄選（不變／清除放行；V2.113）
             chk = directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)
@@ -853,8 +1039,9 @@ def api_set_overlay(finding_id: int, body: OverlayIn, request: Request,
         err = transfers.cross_department_error(db, rows, fields, chk)   # 換部門一律走轉單（W26）
         if err:
             raise HTTPException(status_code=400, detail=err)
-        r = cases.set_overlay(db, tgt.id, fields, commit=False, rows_by_key={key: rows})
-        if chk and chk.get("person") is not None:
+        person = _picked_person(chk)
+        r = cases.set_overlay(db, tgt.id, fields, commit=False, rows_by_key={key: rows}, person=person)
+        if chk and chk.get("person") is not None and not chk.get("identity_only"):
             r["owner_link"] = directory.link_account(db, chk["person"], getattr(user, "username", None))
         security.log_audit(db, username=user.username, action="set_overlay",   # log_audit 的 commit＝整筆一起進
                            target=f"vuln:{r['vuln_key']}", detail=str({k: v for k, v in r.items() if (k in fields or k.startswith("confirm_"))
@@ -905,6 +1092,7 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
     rows_by_key = _latest_rows(db)
     ok, skipped, failed = [], [], []
     seen: set = set()
+    may_reassign = _may_reassign(db, user)
     for fid in body.ids:
         f = db.get(Finding, fid)
         if f is None:
@@ -918,6 +1106,8 @@ def _bulk_plan(db: Session, user, body: BulkOverlayIn) -> dict:
             failed.append({"id": fid, "error": "不在最新一批資料裡"}); continue
         if not _rows_scope_ok(user, rows_by_key[k], db):
             skipped.append({"id": fid, "error": "無權限"}); continue
+        if not may_reassign and _reassigns(db, user, body, tgt):
+            skipped.append({"id": fid, "error": _REASSIGN_DENIED}); continue
         if chk is not None and not chk["ok"] and not directory.check_owner(db, body.owner, tgt.owner, body.owner_pick)["ok"]:
             failed.append({"id": fid, "error": chk["error"]}); continue
         if derr and directory.check_department(db, body.department, tgt.department):
@@ -947,14 +1137,15 @@ def api_bulk_preview(body: BulkOverlayIn, db: Session = Depends(get_db),
         host, name = query.display_host(tgt), tgt.name or tgt.plugin_id
         fields = batchedit.item_fields(plan["fields"], before, body.note_mode)
         try:
-            after = batchedit.simulate(db, tgt, before, fields) if fields else before
+            mine_chk = directory.check_owner(db, body.owner, tgt.owner, body.owner_pick) if body.set_owner else None
+            after = batchedit.simulate(db, tgt, before, fields, _picked_person(mine_chk)) if fields else before
         except ValueError as e:
             failed.append({"id": fid, "error": str(e)}); continue
         differs = batchedit.sig(before) != batchedit.sig(after)
         will_change += differs
         unchanged += not differs
         hosts.update(batchedit.host_names(host))
-        items.append({"id": fid, "host": host, "name": name, "changes": batchedit.changes_between(before, after)})
+        items.append({"id": fid, "host": host, "name": name, "changes": batchedit.changes_between(before, after, _is_super(user))})
     summary: dict = {}
     for it in items:
         for c in it["changes"]:
@@ -992,11 +1183,23 @@ def _run_bulk(db: Session, user, todo: list, rows_by_key: dict, summary: str, no
                 db.rollback()
                 failed.append({"id": fid, "error": "套用途中資料換了一批，這筆沒有寫入"})
                 continue
+            actor = _actor_now(db, user)
+            if actor is None:   # 帳號或名錄途中停用：這筆跟剩下的都不寫
+                db.rollback()
+                failed += [{"id": x["fid"], "error": _NOT_WRITTEN_DENIED} for x in todo[done:]]
+                break
             for f in rows:
                 db.refresh(f)
-            if not _rows_scope_ok(user, rows, db):
+            if not _rows_scope_ok(actor, rows, db):
                 db.rollback()
-                failed.append({"id": fid, "error": "沒有權限，這筆沒有寫入"})
+                failed.append({"id": fid, "error": _NOT_WRITTEN_DENIED})
+                continue
+            if ("owner" in fields or "department" in fields) and not _may_reassign(db, actor) and _reassigns(
+                    db, actor, SimpleNamespace(set_owner="owner" in fields, owner=fields.get("owner"),
+                                               owner_pick=t["pick"], set_department="department" in fields,
+                                               department=fields.get("department")), tgt):
+                db.rollback()   # 途中被收回改派權：自己名下的仍可改別的欄位，換人／換部門不行
+                failed.append({"id": fid, "error": _REASSIGN_DENIED})
                 continue
             mine_chk = None if chk is None else directory.check_owner(db, t["owner"], tgt.owner, t["pick"])
             cross = transfers.cross_department_error(db, rows, fields, mine_chk)
@@ -1011,9 +1214,10 @@ def _run_bulk(db: Session, user, todo: list, rows_by_key: dict, summary: str, no
                 failed.append({"id": fid, "host": host, "error": "套用途中被別人改過，這筆沒有寫入"})
                 continue
             mine = batchedit.item_fields(fields, before, note_mode)
-            r1 = cases.set_overlay(db, t["tgt_id"], mine, commit=False, rows_by_key=rows_by_key) if mine else None
+            person = _picked_person(mine_chk)   # 指定的是名錄上哪一位（W18）
+            r1 = cases.set_overlay(db, t["tgt_id"], mine, commit=False, rows_by_key=rows_by_key, person=person) if mine else None
             linked, person_id = "", None
-            if chk and chk.get("person") is not None and chk["person"].id not in linked_ids:
+            if chk and chk.get("person") is not None and not chk.get("identity_only") and chk["person"].id not in linked_ids:
                 person_id = chk["person"].id
                 linked = directory.link_account(db, chk["person"], uname)
             db.flush()
@@ -1112,6 +1316,18 @@ def api_bulk_overlay(body: BulkOverlayIn, request: Request, db: Session = Depend
 
 
 # ── 批次修改紀錄與整批復原（W24）──
+def _actor_namer(db: Session, user) -> actors.Namer:
+    """「誰做的」欄位（W30）：最高管理員／免登入給帳號，其他人只給姓名。"""
+    return actors.namer(db, _open_mode(db) or _is_super(user))
+
+
+def _named(n: actors.Namer, row: dict, *fields: str) -> dict:
+    for k in fields:
+        if k in row:
+            row[k] = n.name(row[k])
+    return row
+
+
 def _see_all_batches(user, db) -> bool:
     return _open_mode(db) or config.canon_role(getattr(user, "role", "")) == config.ROLE_SUPER
 
@@ -1129,13 +1345,16 @@ def _own_batch(db: Session, user, batch_no: int) -> BatchEdit:
 @app.get("/api/batch-edits")
 def api_batch_edits(db: Session = Depends(get_db), user: User = Depends(require_view)):
     everyone = _see_all_batches(user, db)
+    n = _actor_namer(db, user)
     return {"scope": "全部" if everyone else "本人",
-            "items": batchedit.list_batches(db, getattr(user, "username", None), everyone)}
+            "items": [_named(n, r, "username", "reverted_by")
+                      for r in batchedit.list_batches(db, getattr(user, "username", None), everyone)]}
 
 
 @app.get("/api/batch-edits/{batch_no}")
 def api_batch_edit_detail(batch_no: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
-    return batchedit.detail(db, _own_batch(db, user, batch_no))
+    d = batchedit.detail(db, _own_batch(db, user, batch_no), _is_super(user))
+    return _named(_actor_namer(db, user), d, "username", "reverted_by")
 
 
 @app.post("/api/batch-edits/{batch_no}/undo")
@@ -1143,8 +1362,17 @@ def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(g
                         user: User = Depends(require_write_role)):
     b = _own_batch(db, user, batch_no)
     rows = _latest_rows(db)
-    return batchedit.undo(db, b, getattr(user, "username", None), rows,
-                          lambda f: _scope_ok(user, f, db), _client_ip(request))
+    uname, owner_name = getattr(user, "username", None), b.username
+
+    def recheck():
+        """每筆重看：停用、或不再看得到這個批次（不是本人也不是最高管理員）→ None；否則回現在有沒有改派權。"""
+        actor = _actor_now(db, user)
+        if actor is None or not (_see_all_batches(actor, db) or (uname and owner_name == uname)):
+            return None
+        return _may_reassign(db, actor)
+
+    return batchedit.undo(db, b, uname, rows, lambda f: _scope_ok_now(db, user, f), _client_ip(request),
+                          reassign_denied=_REASSIGN_DENIED, recheck=recheck)
 
 
 # ── 整批轉單（W26）：負責人與部門一起換、轉單紀錄、整批收回。不寄任何信 ──
@@ -1166,10 +1394,7 @@ class TransferResolveIn(BaseModel):
 
 def _require_transfer_role(user, db) -> None:
     """管理員全部、部門窗口限自己部門（可轉到別部門）；負責人本人與一般使用者不能轉。"""
-    if _open_mode(db):
-        return
-    role = config.canon_role(getattr(user, "role", ""))
-    if role == config.ROLE_SUPER or (role == config.ROLE_DEPT_ADMIN and getattr(user, "department", None)):
+    if _open_mode(db) or access.perm_for(db, user).can_send:
         return
     raise HTTPException(status_code=403, detail="轉單限最高管理員或部門窗口")
 
@@ -1180,6 +1405,8 @@ def _transfer_plan(db: Session, user, body: TransferIn) -> dict:
         raise HTTPException(status_code=400, detail="未選取任何弱點")
     if len(body.ids) > batchedit.MAX_ITEMS:
         raise HTTPException(status_code=400, detail=batchedit.too_many_message(len(body.ids)))
+    if not _may_reassign(db, user):
+        raise HTTPException(status_code=403, detail=_REASSIGN_DENIED)
     try:
         target = transfers.check_target(db, body.owner, body.department, body.owner_pick, body.reason)
     except ValueError as e:
@@ -1203,9 +1430,11 @@ def _transfer_plan(db: Session, user, body: TransferIn) -> dict:
             "rows_by_key": rows_by_key}
 
 
-def _same_person(before: dict, target: dict) -> bool:
+def _same_person(before: dict, target: dict, f) -> bool:
+    emp = (getattr(target["person"], "employee_id", None) or "").strip()
     return (names.collapse(before["owner"]) == target["owner"]
-            and names.collapse(before["department"]) == target["department"])
+            and names.collapse(before["department"]) == target["department"]
+            and (not emp or f.owner_emp == emp))   # 同名不同員編＝換人
 
 
 @app.post("/api/transfers/preview")
@@ -1218,7 +1447,7 @@ def api_transfer_preview(body: TransferIn, db: Session = Depends(get_db),
     unchanged = 0
     for fid, _key, tgt in plan["ok"]:
         before = batchedit.state(db, tgt)
-        if _same_person(before, t):
+        if _same_person(before, t, tgt):
             unchanged += 1
             continue
         expect[str(fid)] = batchedit.sig(before)
@@ -1254,14 +1483,14 @@ def api_transfer(body: TransferIn, request: Request, db: Session = Depends(get_d
             todo.append((row[0], row[1]))
     # 預覽後才變成「可以轉」的（原本就一樣、後來被改掉）也算改過
     stale += [query.display_host(tgt) for k, (_f, _k, tgt) in now_ok.items()
-              if k not in body.expect and not _same_person(batchedit.state(db, tgt), target)]
+              if k not in body.expect and not _same_person(batchedit.state(db, tgt), target, tgt)]
     if stale:
         raise HTTPException(status_code=409, detail="預覽之後有 %d 筆資料被改過、移走或沒有權限了（%s），這次一筆都沒有轉；請重新預覽" % (
             len(stale), "、".join(str(x) for x in stale[:10]) + (" 等" if len(stale) > 10 else "")))
     if not todo:
         raise HTTPException(status_code=400, detail="沒有可以轉的弱點（已經是這位負責人，或沒有權限）")
     r = transfers.apply(db, user, target, todo, plan["rows_by_key"], body.expect, body.clear_target,
-                        lambda f: _scope_ok(user, f, db), _client_ip(request))
+                        lambda f: _transfer_ok_now(db, user, f), _client_ip(request))
     r["skipped"] = plan["skipped"]
     r["failed"] = plan["failed"] + r["failed"]
     r["notice"] = transfers.EXCEL_NOTICE
@@ -1279,7 +1508,7 @@ def api_transfer(body: TransferIn, request: Request, db: Session = Depends(get_d
 def api_transfers(db: Session = Depends(get_db), user: User = Depends(require_view)):
     everyone = _see_all_batches(user, db)
     return {"scope": "全部" if everyone else "跟我（我部門）有關的",
-            "items": transfers.list_transfers(db, user, everyone)}
+            "items": transfers.list_transfers(db, user, everyone, _actor_namer(db, user))}
 
 
 @app.get("/api/transfers/conflicts")
@@ -1296,7 +1525,7 @@ def api_transfer_resolve(body: TransferResolveIn, request: Request, db: Session 
     see_all = _see_all_batches(user, db)
     try:
         return transfers.resolve(db, user, body.item_ids, body.choice, _latest_rows(db),
-                                 lambda f: _scope_ok(user, f, db), see_all, _client_ip(request))
+                                 lambda f: _transfer_ok_now(db, user, f), see_all, _client_ip(request))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1304,7 +1533,8 @@ def api_transfer_resolve(body: TransferResolveIn, request: Request, db: Session 
 @app.get("/api/transfers/{transfer_no}")
 def api_transfer_detail(transfer_no: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
     t = db.get(Transfer, transfer_no)
-    d = None if t is None else transfers.detail(db, user, _see_all_batches(user, db), t, _open_mode(db))
+    d = None if t is None else transfers.detail(db, user, _see_all_batches(user, db), t, _open_mode(db),
+                                                _actor_namer(db, user))
     if d is None:
         raise HTTPException(status_code=404, detail="沒有這個轉單號，或跟你無關")
     return d
@@ -1320,7 +1550,9 @@ def api_transfer_undo(transfer_no: int, request: Request, db: Session = Depends(
     why = transfers.undo_block_reason(user, t, _open_mode(db))
     if why:
         raise HTTPException(status_code=403, detail=why)
-    return transfers.undo(db, t, user, _latest_rows(db), _client_ip(request))
+    open_mode = _open_mode(db)
+    return transfers.undo(db, t, user, _latest_rows(db), _client_ip(request),
+                          lambda: _actor_now(db, user), open_mode)
 
 
 # ── AI 表格匯入（W25）：貼上 → 檢查 → 預覽 → 確認 → 套用。寫入一律走批次修改(W24)與轉單(W26) ──
@@ -1352,7 +1584,8 @@ def _table_plan(db: Session, user, body: TableImportIn) -> tuple:
     rows_by_key = _latest_rows(db)
     plan = tableimport.build(db, body.text, body.choices.model_dump(), rows_by_key,
                              lambda rows: _rows_scope_ok(user, rows, db), can_transfer,
-                             _is_super(user) and not isinstance(user, _AnonUser))
+                             _is_super(user) and not isinstance(user, _AnonUser),
+                             None if _may_reassign(db, user) else _REASSIGN_DENIED, access.user_emp(db, user))
     return plan, rows_by_key
 
 
@@ -1362,6 +1595,13 @@ def api_table_preview(body: TableImportIn, db: Session = Depends(get_db),
     """只讀：檢查表格、算出每筆「原值 → 新值」。"""
     plan, _rows = _table_plan(db, user, body)
     plan.pop("_plan")
+    plan.pop("_unfinished")
+    n = _actor_namer(db, user)
+    for r in plan.get("seen_before", []) + plan.get("old_warnings", []):
+        _named(n, r, "by")
+    for g in plan.get("groups", []):
+        for item in g["items"]:
+            _named(n, item, "last_by")
     return plan
 
 
@@ -1380,9 +1620,11 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
     ip = _client_ip(request)
     out = {"batch_no": None, "transfer_nos": [], "changed": 0, "failed": [], "hosts": 0, "applied_ids": [],
            "attach_ids": [], "attach_denied": 0,
-           "partial": False, "message": "", "notice": "", "no_mail_notice": "；".join(plan["no_mail"])}
+           "partial": False, "message": "", "notice": "", "no_mail_notice": "；".join(plan["no_mail"]),
+           "blocked": tableimport.blocked_rows(plan["groups"])}
     if not entries:
-        out["message"] = "沒有差異，這次沒有寫入任何資料"
+        out["message"] = ("；".join(b["message"] for b in out["blocked"]) + "。這次沒有寫入任何資料"
+                          if out["blocked"] else "沒有差異，這次沒有寫入任何資料")
         return out
     row_nos = sorted({e["row"] for e in entries})
     summary = "貼上申請表（%d 組）" % len(row_nos)
@@ -1468,7 +1710,7 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
                 continue
             db.rollback()
             r = transfers.apply(db, user, target, todo, rows_by_key, body.expect, False,
-                                lambda f: _scope_ok(user, f, db), ip, pre_write=part_writer, batch_of=batch_of,
+                                lambda f: _transfer_ok_now(db, user, f), ip, pre_write=part_writer, batch_of=batch_of,
                                 progress=progress)
             bad = {x["id"] for x in r["failed"]}
             ok_ids = [fid for fid, _k in todo if fid not in bad]
@@ -1500,17 +1742,20 @@ def api_table_apply(body: TableImportIn, request: Request, db: Session = Depends
             out["changed"] = progress.get("changed", 0)
             state["no"] = state["no"] or progress.get("batch_no")
             out["transfer_nos"] = progress.get("transfer_nos", [])
-            write_audit(tableimport.aborted_detail(entries, done), len(entries) - len(done),
+            write_audit(tableimport.fingerprint_detail(entries, done, plan["_unfinished"], aborted=True), len(entries) - len(done),
                         "（套用中途出錯，請到批次修改紀錄與轉單紀錄核對）", show_acked=bool(done))
         except Exception:  # noqa: BLE001 - 不蓋掉原本的錯誤
             logging.getLogger(__name__).exception("貼上申請表：出錯後的操作紀錄也沒寫成")
         raise
     out["batch_no"] = state["no"]
     out["hosts"] = len(hosts)
+    row_of = {e["fid"]: e["row"] for e in entries}
+    for f in out["failed"]:
+        f["row"] = row_of[f["id"]]
     done = set(out["applied_ids"])
     written = [e for e in entries if e["fid"] in done]
     if done:
-        write_audit({"rows": sorted({e["hash"] for e in written})}, len(out["failed"]))   # 寫完資料馬上記，之後的整理失敗也不會漏
+        write_audit(tableimport.fingerprint_detail(entries, done, plan["_unfinished"]), len(out["failed"]))   # 寫完資料馬上記，之後的整理失敗也不會漏
         try:
             db.expire_all()   # 轉出去之後可能已不在自己權限內：掛附件只帶仍有權限的筆（規則同 _attach_many）
             now = _latest_rows(db)
@@ -1579,9 +1824,14 @@ def _attach_many(db: Session, user, id_list: list, data: bytes, name: str, kind:
             if batchedit.latest_batch_id(db) != lb_id:
                 db.rollback()
                 failed.append({"id": fid, "error": "上傳途中資料換了一批，這筆沒有掛上"}); continue
+            actor = _actor_now(db, user)
+            if actor is None:
+                db.rollback()
+                failed += [{"id": x[0], "error": _NOT_WRITTEN_DENIED} for x in todo[done:]]
+                break
             for f in rows:
                 db.refresh(f)
-            if not _rows_scope_ok(user, rows, db):
+            if not _rows_scope_ok(actor, rows, db):
                 db.rollback()
                 skipped.append({"id": fid, "error": "無權限"}); continue
             r = attachments.save_for_finding(db, row_id, data, name, kind, uname, commit=False, written=written)
@@ -1635,8 +1885,9 @@ def api_list_attachments(finding_id: int, db: Session = Depends(get_db),
     f = db.get(Finding, finding_id)
     if f is None:
         raise HTTPException(status_code=404, detail="弱點不存在")
-    _require_key(user, _latest_rows(db).get(cases.key_str(f)), db)
-    return attachments.list_for_finding(db, finding_id)
+    _require_read(user, _latest_rows(db).get(cases.key_str(f)), db)
+    n = _actor_namer(db, user)
+    return [_named(n, a, "uploaded_by") for a in attachments.list_for_finding(db, finding_id)]
 
 
 @app.post("/api/findings/{finding_id}/attachments")
@@ -1674,7 +1925,7 @@ def _attach_one(db: Session, user, finding_id: int, key: str, data: bytes, name:
         for stored in written:   # 已 rollback，清掉這次自己寫出、沒人參照的檔
             attachments.remove_if_unused(db, stored)
         raise
-    return r
+    return _named(_actor_namer(db, user), r, "uploaded_by")
 
 
 @app.get("/api/attachments/{att_id}/download")
@@ -1683,7 +1934,7 @@ def api_download_attachment(att_id: int, db: Session = Depends(get_db),
     a = db.get(Attachment, att_id)
     if a is None:
         raise HTTPException(status_code=404, detail="附件不存在")
-    _require_key(user, _latest_rows(db).get(a.vuln_key), db)
+    _require_read(user, _latest_rows(db).get(a.vuln_key), db)
     got = attachments.get_file(db, att_id)
     if not got:
         raise HTTPException(status_code=404, detail="附件不存在")
@@ -1728,9 +1979,11 @@ def api_get_ad_settings(db: Session = Depends(get_db), user: User = Depends(requ
 @app.post("/api/ad-settings")
 def api_set_ad_settings(body: dict, request: Request, db: Session = Depends(get_db),
                         user: User = Depends(require_super)):
+    global _last_open
     if isinstance(body, dict) and "presets" in body:
         appsettings.set_ldap_presets(db, body.get("presets") or [])   # 站點 IP 存 DB
     cfg = appsettings.set_ad_config(db, body or {})
+    _last_open = None   # 剛改過：舊值作廢，下次讀成功前一律要求登入
     _audit_after_commit(db, username=getattr(user, "username", None), action="ad_settings",
                        detail="enabled=%s servers=%s" % (cfg.get("enabled"), cfg.get("servers")),
                        ip=_client_ip(request))
@@ -1779,23 +2032,246 @@ class UserRoleIn(BaseModel):
     is_active: bool | None = None
     weekly_report: bool | None = None  # 每週部門週報開關（通常本人自管，super 也可代設）
     note: str | None = None          # 帳號註解（員編_姓名_部門_用途）
+    approval_no: str | None = None   # 指派弱點管理員要核准單號＋原因
+    reason: str | None = None
+
+
+# ── 角色設定（W23）：指派、撤銷、暫停後重新確認、清單匯出 ──
+class RoleGrantIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: int
+    role: str
+    departments: list[str] | None = None
+    approval_no: str | None = None
+    reason: str | None = None
+
+
+class RoleRevokeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: int
+    role: str
+
+
+class RoleReconfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    grant_id: int
+    departments: list[str] | None = None
+    approval_no: str | None = None
+    reason: str | None = None
+
+
+def _switch_role(db, actor, u, before: str, after: str, approval_no, reason, ip) -> None:
+    """帳號管理／本地帳號改角色：先撤舊的、再指派新的。"""
+    who = getattr(actor, "username", None)
+    if before in roles.GRANTABLE:
+        u.role = before
+    roles.drop_base_roles(db, who, u, after, ip)
+    if after in roles.GRANTABLE:
+        roles.grant(db, who, u, after, None, approval_no, reason, ip)
+    else:
+        u.role = after
+
+
+def _lock_admins(db: Session, actor) -> None:
+    """改帳號／角色的端點第一步：拿寫入鎖後重讀，並確認操作者自己還是管理員（可能剛被別人撤掉）。"""
+    aid = getattr(actor, "id", None)
+    roles.lock_admins(db)
+    if aid is None or _open_mode(db):
+        return
+    me = db.get(User, aid)
+    if me is None or not me.is_active or config.canon_role(me.role) != config.ROLE_SUPER:
+        raise HTTPException(status_code=403, detail="你的管理員權限剛剛被移除，這次沒有執行")
+
+
+def _move_window(db: Session, actor, u, new_dept, ip) -> bool:
+    """部門窗口換部門要走指派檢查（部門清單、人數上限、指派紀錄一起改）。不是窗口回 False，由呼叫端照舊寫。"""
+    if not any(g.role == config.ROLE_DEPT_ADMIN for g in roles.grants_of(db, u.id)) \
+            and config.canon_role(u.role) != config.ROLE_DEPT_ADMIN:
+        return False
+    if not new_dept:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="部門窗口一定要有部門；要清空請先改角色")
+    _role_change_nocommit(db, lambda: roles.grant(db, getattr(actor, "username", None), u, config.ROLE_DEPT_ADMIN,
+                                                  [new_dept], None, None, ip))
+    return True
+
+
+def _role_change(db: Session, fn):
+    """角色異動：任何一步擋下就整個 rollback，訊息原樣回給畫面。"""
+    try:
+        fn()
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    db.commit()
+
+
+def _role_change_nocommit(db: Session, fn):
+    try:
+        fn()
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _check_role_changes(db: Session) -> None:
+    """名錄有異動後：部門／主管變了的人暫停非預設角色（失敗記 log，不擋原本的作業）。"""
+    try:
+        identity.refresh(db)
+        roles.check_changes(db)
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        import logging
+        logging.getLogger("webvuln.roles").exception("名錄異動暫停角色失敗")
+
+
+@app.get("/api/roles")
+def api_roles(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    items = roles.listing(db)
+    db.commit()
+    users = [{"id": u.id, "username": u.username, "name": u.display_name, "department": u.department}
+             for u in db.execute(select(User).where(User.is_active.is_(True)).order_by(User.username)).scalars().all()
+             if not u.username.startswith(roles.MAIL_ONLY)]
+    return {"grants": items, "users": users, "departments": roles.known_departments(db),
+            "suggestions": roles.manager_suggestions(db), "mismatches": roles.dept_mismatches(db)}
+
+
+@app.post("/api/roles/grant")
+def api_role_grant(body: RoleGrantIn, request: Request, db: Session = Depends(get_db),
+                   user: User = Depends(require_super)):
+    _lock_admins(db, user)
+    u = db.get(User, body.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="帳號不存在")
+    _role_change(db, lambda: roles.grant(db, user.username, u, body.role, body.departments,
+                                          body.approval_no, body.reason, _client_ip(request)))
+    return {"ok": True}
+
+
+@app.post("/api/roles/revoke")
+def api_role_revoke(body: RoleRevokeIn, request: Request, db: Session = Depends(get_db),
+                    user: User = Depends(require_super)):
+    _lock_admins(db, user)
+    u = db.get(User, body.user_id)
+    if u is None:
+        raise HTTPException(status_code=404, detail="帳號不存在")
+    _role_change(db, lambda: roles.revoke(db, user.username, u, body.role, _client_ip(request)))
+    return {"ok": True}
+
+
+@app.post("/api/roles/reconfirm")
+def api_role_reconfirm(body: RoleReconfirmIn, request: Request, db: Session = Depends(get_db),
+                       user: User = Depends(require_super)):
+    from .models import RoleGrant
+    _lock_admins(db, user)
+    g = db.get(RoleGrant, body.grant_id)
+    if g is None:
+        raise HTTPException(status_code=404, detail="找不到這筆角色")
+    _role_change(db, lambda: roles.reconfirm(db, user.username, g, body.approval_no, body.reason,
+                                              body.departments, _client_ip(request)))
+    return {"ok": True}
+
+
+@app.get("/api/roles/unresolved")
+def api_unresolved(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    """認不出負責人的列（同名又沒有員編可對），加上指定的那一位已停用、還有同名在職者的列。"""
+    cands, items = {}, []
+    gone = directory.disabled_owner_rows(db)
+    gone_ids = {f.id for f, _k in gone}
+    for f, k in identity.unresolved(db) + gone:
+        if k not in cands:
+            cands[k] = identity.candidates(db, k)
+        items.append({"finding_id": f.id, "sheet_key": f.sheet_key, "host": query.display_host(f), "name": f.name,
+                      "severity": f.severity, "department": f.department, "owner": f.owner,
+                      "close_status": f.close_status, "candidates": cands[k], "owner_disabled": f.id in gone_ids})
+    items.sort(key=lambda x: (x["close_status"] == logic.CLOSE_DONE, x["owner"] or "", x["host"] or ""))
+    return {"items": items}
+
+
+class OwnerEmpIn(BaseModel):
+    finding_id: int
+    employee_id: str
+
+
+@app.post("/api/roles/unresolved/assign")
+def api_assign_owner_emp(body: OwnerEmpIn, request: Request, db: Session = Depends(get_db),
+                         user: User = Depends(require_super)):
+    """指定這一列的負責人是哪一位（同一個弱點的同名列一起套用；重匯不會洗掉）。指定錯了可以再指定一次。"""
+    _lock_admins(db, user)
+    f = db.get(Finding, body.finding_id)
+    batch = query.latest_batch(db)
+    if f is None or batch is None or f.batch_id != batch.id:
+        raise HTTPException(status_code=404, detail="這一列已經不在最新資料裡，請重新整理")
+    key = names.owner_key(f.owner)
+    emp = body.employee_id.strip()
+    if emp not in {c["employee_id"] for c in identity.candidates(db, key)}:
+        raise HTTPException(status_code=400, detail="這個員編不是「%s」的其中一位" % (f.owner or ""))
+    identity.pick(db, {cases.key_str(f)}, SimpleNamespace(employee_id=emp, chinese_name=key))
+    detail = "finding=%d 主機=%s 負責人=%s 員編=%s" % (f.id, f.host or "", f.owner, emp)
+    entry = AuditLog(username=user.username, action="owner_emp_assign", target="finding:%d" % f.id,
+                     detail=detail[:500], ip=_client_ip(request))
+    db.add(entry)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/roles/export")
+def api_role_export(request: Request, db: Session = Depends(get_db), user: User = Depends(require_super)):
+    """權限清單匯出（每季覆核用）。"""
+    from openpyxl import Workbook
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+    items = roles.listing(db)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "權限清單"
+    cols = [("username", "帳號"), ("name", "姓名"), ("role_label", "角色"), ("departments", "部門"),
+            ("status", "狀態"), ("approval_no", "核准單號"), ("reason", "原因"), ("granted_by", "指派人"),
+            ("granted_at", "指派時間"), ("suspend_reason", "暫停原因"), ("is_active", "帳號啟用")]
+    ws.append([c[1] for c in cols])
+    zh = {"active": "生效", "suspended": "暫停待確認"}
+    for it in items:
+        row = []
+        for key, _label in cols:
+            v = it.get(key)
+            if key == "departments":
+                v = "、".join(v or [])
+            elif key == "status":
+                v = zh.get(v, v)
+            elif key == "is_active":
+                v = "是" if v else "否"
+            v = ILLEGAL_CHARACTERS_RE.sub("", str(v or ""))
+            row.append("'" + v if v[:1] in ("=", "+", "-", "@") else v)
+        ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    db.commit()
+    _audit_after_commit(db, username=user.username, action="role_export", detail="count=%d" % len(items),
+                        ip=_client_ip(request))
+    return Response(content=buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": 'attachment; filename="role_list_%s.xlsx"' % dt.date.today().strftime("%Y%m%d")})
 
 
 @app.post("/api/users/{user_id}/role")
 def api_set_user_role(user_id: int, body: UserRoleIn, request: Request,
                       db: Session = Depends(get_db), user: User = Depends(require_super)):
+    _lock_admins(db, user)
     u = db.get(User, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="帳號不存在")
-    if body.role is not None:
-        if body.role not in (config.ROLE_SUPER, config.ROLE_DEPT_ADMIN, config.ROLE_USER):
-            raise HTTPException(status_code=400, detail="未知角色")
-        u.role = body.role
+    if body.role is not None and body.role not in (config.ROLE_SUPER, config.ROLE_DEPT_ADMIN, config.ROLE_USER):
+        raise HTTPException(status_code=400, detail="未知角色")
+    before_role = config.canon_role(u.role)
+    if body.is_active is False and roles.is_last_admin(db, u):
+        raise HTTPException(status_code=400, detail=roles.LAST_ADMIN)
     if body.department is not None:
         new_dept = deptmap.clean(body.department) or None
-        if new_dept != (u.department or None):   # 手填部門：之後 AD 登入／匯入不覆蓋；清空＝交回 AD 自動對應（V2.112）
-            u.department_source = deptmap.SRC_MANUAL if new_dept else None
-        u.department = new_dept
+        moved = new_dept != (u.department or None) and body.role in (None, before_role) \
+            and _move_window(db, user, u, new_dept, _client_ip(request))
+        if not moved:
+            if new_dept != (u.department or None):   # 手填部門：之後 AD 登入／匯入不覆蓋；清空＝交回 AD 自動對應（V2.112）
+                u.department_source = deptmap.SRC_MANUAL if new_dept else None
+            u.department = new_dept
     if body.email is not None:
         new_mail = body.email.strip() or None
         if (new_mail or "") != (u.email or ""):
@@ -1809,6 +2285,11 @@ def api_set_user_role(user_id: int, body: UserRoleIn, request: Request,
         u.weekly_report = body.weekly_report
     if body.note is not None:
         u.note = body.note.strip() or None
+    if body.role is not None and body.role != before_role:
+        _role_change(db, lambda: _switch_role(db, user, u, before_role, body.role, body.approval_no,
+                                              body.reason, _client_ip(request)))
+    if config.canon_role(u.role) not in (config.ROLE_SUPER, config.ROLE_DEPT_ADMIN):
+        u.weekly_report = False
     db.commit()
     _audit_after_commit(db, username=getattr(user, "username", None), action="set_user_role",
                        target=f"user:{u.username}", detail=f"role={u.role} dept={u.department} email={'Y' if u.email else 'N'}",
@@ -1855,23 +2336,54 @@ class EmailTestIn(BaseModel):
 
 
 @app.post("/api/email-test")
-def api_email_test(body: EmailTestIn, db: Session = Depends(get_db),
+def api_email_test(body: EmailTestIn, request: Request, db: Session = Depends(get_db),
                    user: User = Depends(require_super)):
     """寄一封測試信（確認伺服器連得上 relay）。"""
+    hooks = _send_hooks(request)
     cfg = appsettings.get_email_config(db)
-    return mailer.send_test(cfg, user, body.to)
+    return mailer.send_test(cfg, user, body.to, hooks=hooks)
+
+
+def _partial_note(s: dict) -> str:
+    """部分被拒不算在失敗裡，操作紀錄有才另記。"""
+    return " partial=%d" % s["partial"] if s.get("partial") else ""
+
+
+def _audit_sent_but_busy(db: Session, request: Request, username, action: str, detail: str) -> None:
+    """寄過信之後遇忙（要回 503）：仍留下是誰寄的；寫不進去由 _audit_after_commit 記 log。"""
+    if not request.state.send_started:
+        return
+    db.rollback()
+    _audit_after_commit(db, swallow_all=True, username=username, action=action,
+                        detail="寄送中遇忙，結果看寄送紀錄 " + detail, ip=_client_ip(request))
 
 
 def _require_send_role(user, db) -> str | None:
-    """一鍵發送：限 Super Admin 或部門窗口(dept_admin)。回傳發送範圍部門（窗口＝自己部門；super＝None）。"""
+    """一鍵發送：限 Super Admin 或部門窗口(dept_admin)。回傳發送範圍部門（窗口＝自己部門；super＝None）。
+    窗口一定要有部門，否則寄送範圍會變成全公司。"""
     if _open_mode(db):
         return None
-    role = config.canon_role(getattr(user, "role", ""))
-    if role == config.ROLE_SUPER:
+    perm = access.perm_for(db, user)
+    if perm.write_all:
         return None
-    if role == config.ROLE_DEPT_ADMIN:
-        return getattr(user, "department", None)
+    if perm.write_depts:
+        return next(iter(perm.write_depts))
+    if _window_without_dept(user):
+        raise HTTPException(status_code=403, detail=_NO_DEPT_DENIED)
     raise HTTPException(status_code=403, detail="需最高權限或部門窗口才能發送")
+
+
+def _mail_viewer(user, db) -> str | None:
+    """寄送輪的可見範圍：None＝最高管理員（全部）；字串＝部門窗口的部門。沒設部門的窗口由
+    _require_send_role 擋 403，不會拿到 None。"""
+    return _require_send_role(user, db)
+
+
+def _need_reload(body) -> JSONResponse | None:
+    """舊網頁快取送來的寄信請求（沒有 request_id／expected_last_run_id）→ 400，不寄。"""
+    if body is None or not body.request_id or "expected_last_run_id" not in body.model_fields_set:
+        return JSONResponse(status_code=400, content={"detail": "請重新整理網頁", "code": "need_reload"})
+    return None
 
 
 @app.get("/api/send-reminders/preview")
@@ -1884,7 +2396,10 @@ def api_send_reminders_preview(department: str | None = None, db: Session = Depe
     cfg = appsettings.get_email_config(db)
     plan = mailer.build_plan(db, cfg, department=dept)
     from_addr = mailer.sender_from(cfg, user)
+    viewer = _mail_viewer(user, db)
     return {
+        "last_run_id": mailer.last_run_id(db, "reminders", dept or None),
+        "recent_runs": mailer.recent_runs(db, dt.datetime.now(), viewer, "reminders", dept or None),
         "enabled": bool(cfg.get("enabled")),
         "configured": bool((cfg.get("smtp_host") or "").strip()),
         "from": from_addr,
@@ -1897,6 +2412,8 @@ def api_send_reminders_preview(department: str | None = None, db: Session = Depe
 class SendRemindersIn(BaseModel):
     owners: list[str] | None = None   # 只寄這些負責人；None＝全部（非 skip）
     department: str | None = None     # super 可指定；窗口一律自己部門
+    request_id: Annotated[str, StringConstraints(max_length=64)] | None = None   # 缺→400（舊網頁快取）
+    expected_last_run_id: int | None = None                                     # 欄位必須出現；沒寄過給 null
 
 
 @app.post("/api/send-reminders")
@@ -1904,16 +2421,30 @@ def api_send_reminders(body: SendRemindersIn, request: Request, db: Session = De
                        user: User = Depends(require_write_role)):
     """一鍵發送：伺服器直連公司 relay 寄出催辦信。回寄送摘要。"""
     scope = _require_send_role(user, db)
+    old_page = _need_reload(body)
+    if old_page is not None:
+        return old_page
     dept = scope if scope is not None else body.department
+    hooks = _send_hooks(request)
     cfg = appsettings.get_email_config(db)
+    username = getattr(user, "username", None)     # 寄送中會 rollback，先取出
     try:
-        summary = mailer.send_plan(db, cfg, user, selected_owners=body.owners, department=dept)
+        summary = mailer.send_plan(db, cfg, user, selected_owners=body.owners, department=dept,
+                                   request_id=body.request_id, expected_last_run_id=body.expected_last_run_id,
+                                   hooks=hooks, viewer_dept=_mail_viewer(user, db))
+    except automail.RunRefused as e:
+        return JSONResponse(status_code=409, content=e.body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="send_reminders",
+    except OperationalError:
+        _audit_sent_but_busy(db, request, username, "send_reminders", "dept=%s" % (dept or "全部"))
+        raise
+    if summary["replayed"]:   # 同一個請求重送：沒有再寄，不重複記操作紀錄
+        return summary
+    missed = _audit_after_commit(db, swallow_all=True, username=username, action="send_reminders",
                        detail="sent=%d fallback=%d skipped=%d failed=%d dept=%s" % (
                            summary["sent"], summary["fallback"], summary["skipped"],
-                           summary["failed"], dept or "全部"),
+                           summary["failed"], dept or "全部") + _partial_note(summary),
                        ip=_client_ip(request))
     summary["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return summary
@@ -1951,6 +2482,7 @@ _ACTION_LABEL = {
     "email_settings": "變更 Email 設定",
     "general_settings": "變更系統設定",
     "set_user_role": "變更帳號權限",
+    "dept_query": "查同部門落點",
     "login": "登入",
     "logout": "登出",
     "login_failed": "登入失敗",
@@ -1963,6 +2495,41 @@ _ACTION_LABEL = {
     "auto_mail_interrupted": "自動寄信：寄送中斷",
     "auto_mail_pause": "自動寄信：暫停本週",
     "auto_mail_escalate": "自動寄信：切換主管副本",
+    "owner_follow_source": "來源換人，負責人跟著換",
+    "owner_follow_restored": "恢復指定的負責人（來源回到記得的名字）",
+    "owner_emp_assign": "指定負責人是哪一位（員編）",
+    "auto_resolve_submit": "送審中自動解除",
+    "auto_resolve_confirm": "資安確認結案自動解除",
+    "recompute_rules": "依新判斷規則重算",
+    "delete_batch": "刪除匯入批次",
+    "case_backup": "匯出承辦狀態備份",
+    "case_restore": "還原承辦狀態",
+    "export": "匯出資料",
+    "ad_import": "匯入 AD 名單",
+    "ad_import_pick": "匯入 AD 名單：指定人員",
+    "fetch_ad_mails": "從 AD 補齊信箱",
+    "directory_login_sync": "登入時同步員工名錄",
+    "directory_source_convert": "名錄資料來源改為 AD 匯入",
+    "directory_person_save": "儲存名錄人員",
+    "directory_group_save": "儲存名錄群組",
+    "directory_group_delete": "刪除名錄群組",
+    "dept_auto_change": "部門自動對應",
+    "dept_legacy_cleanup": "舊部門名稱自動整理",
+    "dept_lock": "鎖定帳號部門",
+    "local_user": "新增／修改本機帳號",
+    "delete_user": "刪除帳號",
+    "seed_test_users": "建立測試帳號",
+    "role_grant": "授予角色",
+    "role_revoke": "收回角色",
+    "role_review": "角色需要複查",
+    "role_suspend": "角色暫停",
+    "role_export": "匯出角色清單",
+    "send_weekly": "寄送週報",
+    "set_my_weekly": "設定自己是否收週報",
+    "feedback_add": "新增意見回饋",
+    "feedback_handle": "處理意見回饋",
+    "feedback_settings": "變更意見回饋設定",
+    "feedback_confidential": "變更意見回饋的機密設定",
 }
 
 
@@ -1989,8 +2556,10 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
     role = config.canon_role(getattr(user, "role", ""))
     uname = getattr(user, "username", None)
     is_open = _open_mode(db)
+    perm = None if is_open else access.perm_for(db, user)
+    everyone = is_open or perm.view_all   # R1、R2（稽核唯讀調閱）
     q = select(AuditLog).order_by(AuditLog.at.desc()).limit(max(1, min(2000, limit)))
-    if not (is_open or role == config.ROLE_SUPER):
+    if not everyone:
         if role == config.ROLE_DEPT_ADMIN and getattr(user, "department", None):
             members = db.execute(select(User.username).where(User.department == user.department)).scalars().all()
             names = set(members) | ({uname} if uname else set())
@@ -1998,9 +2567,24 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         else:
             q = select(AuditLog).where(AuditLog.username == uname).order_by(AuditLog.at.desc()).limit(max(1, min(2000, limit)))
     rows = db.execute(q).scalars().all()
+    if not everyone and role == config.ROLE_DEPT_ADMIN:
+        # 別人（含同部門的管理員／稽核／主管）的紀錄只列「自己看得到的弱點」那些；系統管理、匯出等不列
+        visible = _latest_rows(db)
+        wider = set(db.execute(select(User.username).where(User.role.in_((config.ROLE_SUPER, "admin")))).scalars())
+        wider |= set(db.execute(select(User.username).join(RoleGrant, RoleGrant.user_id == User.id).where(
+            RoleGrant.role.in_((roles.COMPANY, roles.MANAGER)), RoleGrant.status == "active")).scalars())
+
+        def shown(a):
+            if a.username == uname:
+                return True
+            if (a.target or "").startswith("vuln:") and _can_read(user, visible.get(a.target[5:]), db):
+                return True
+            # 同部門承辦的佐證動作照列（檔名由下面 attach_mask 依範圍遮掉）
+            return a.action.startswith("attach") and a.username not in wider
+        rows = [a for a in rows if shown(a)]
     # V3.001（U13）：對象顯示「主機／弱點」、內容顯示白話（不再給內部代碼與程式格式）
     from .changes import attach_mask, audit_text
-    see_all = is_open or role == config.ROLE_SUPER
+    see_all = everyone
     latest_rows: dict = {}
     if not see_all and any(a.action in ("attach_add", "attach_del") for a in rows):
         latest_rows = _latest_rows(db)   # 整批讀一次就好
@@ -2021,6 +2605,9 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         for n in range(0, len(miss), 500):
             for c in db.execute(select(Case).where(Case.vuln_key.in_(miss[n:n + 500]))).scalars().all():
                 names[c.vuln_key] = "／".join(x for x in (c.host, c.plugin_id) if x) + "（已不在最新一批）"
+    # 紀錄內文可能寫了員編（指定負責人、名單匯入、寄信設定…）：只有最高管理員看完整的
+    scrub = None if is_open or _is_super(user) else directory.emp_scrubber(db)
+    who = _actor_namer(db, user)
     out = []
     for a in rows:
         tgt = (a.target or "")
@@ -2028,7 +2615,7 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
         if vuln:
             tgt = names.get(tgt[5:], tgt[5:])
         det = audit_text(a.detail) if vuln else a.detail
-        masked = attach_mask(a, me=uname, see_all=see_all, sees=lambda k: _key_ok(user, latest_rows.get(k), db))
+        masked = attach_mask(a, me=uname, see_all=see_all, sees=lambda k: _can_read(user, latest_rows.get(k), db))
         if masked:
             det = masked
         if a.action == "bulk_overlay":
@@ -2040,11 +2627,16 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
                 det, tgt = json.loads(a.detail or "{}").get("summary") or "", ""
             except (ValueError, AttributeError):
                 tgt = ""
+        if not who.full and tgt.startswith("user:"):   # 角色／帳號異動的對象也是帳號
+            tgt = "user:%s" % who.name(tgt[5:])
+        if scrub:
+            det = scrub(det)
+            tgt = tgt if vuln else scrub(tgt)
         out.append({"at": a.at.isoformat(timespec="seconds") if a.at else None,
-                    "username": a.username, "action": a.action,
+                    "username": who.name(a.username), "action": a.action,
                     "action_label": _ACTION_LABEL.get(a.action, a.action),
                     "target": tgt, "detail": det})
-    return {"scope": "全部" if (is_open or role == config.ROLE_SUPER) else
+    return {"scope": "全部" if everyone else
             ("本部門" if role == config.ROLE_DEPT_ADMIN else "本人"), "items": out}
 
 
@@ -2053,7 +2645,8 @@ def api_my_activity(limit: int = 300, db: Session = Depends(get_db),
 def api_mail_log(limit: int = 300, db: Session = Depends(get_db), user: User = Depends(require_super)):
     rows = db.execute(select(MailLog).order_by(MailLog.sent_at.desc())
                       .limit(max(1, min(2000, limit)))).scalars().all()
-    return [{"sent_at": m.sent_at.isoformat(timespec="seconds") if m.sent_at else None,
+    return [{"id": m.id, "run_id": m.run_id,
+             "sent_at": m.sent_at.isoformat(timespec="seconds") if m.sent_at else None,
              "sender": m.sender, "owner": m.owner, "to": m.to, "cc": m.cc,
              "mode": m.mode, "status": m.status, "count": m.count, "error": m.error}
             for m in rows]
@@ -2064,7 +2657,14 @@ def api_mail_log(limit: int = 300, db: Session = Depends(get_db), user: User = D
 def api_get_general_settings(db: Session = Depends(get_db), user: User = Depends(require_real_super)):
     cfg = dict(appsettings.get_general_config(db))
     cfg["allowed_email_domains_effective"] = directory.allowed_domains(db) or []
+    cfg.update(_backup_stall_effective(db))
     return cfg
+
+
+def _backup_stall_effective(db: Session) -> dict:
+    """畫面要看得出實際生效的秒數、是不是被環境變數蓋掉。"""
+    return {"backup_stall_seconds_effective": appsettings.backup_stall_seconds(db),
+            "backup_stall_env_override": config.BACKUP_STALL_SECONDS_ENV is not None}
 
 
 @app.post("/api/general-settings")
@@ -2076,11 +2676,12 @@ def api_set_general_settings(body: dict, request: Request, db: Session = Depends
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _audit_after_commit(db, username=getattr(user, "username", None), action="general_settings",
-                       detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s directory_stale_days=%s domains=%s" % (
+                       detail="session_ttl_hours=%s submit_stale_days=%s confirm_stale_days=%s directory_stale_days=%s domains=%s backup_stall_seconds=%s backup_alert_repeat_hours=%s" % (
                            cfg.get("session_ttl_hours"), cfg.get("submit_stale_days"), cfg.get("confirm_stale_days"),
-                           cfg.get("directory_stale_days"), cfg.get("allowed_email_domains")),
+                           cfg.get("directory_stale_days"), cfg.get("allowed_email_domains"),
+                           cfg.get("backup_stall_seconds"), cfg.get("backup_alert_repeat_hours")),
                        ip=_client_ip(request))
-    return cfg
+    return dict(cfg, **_backup_stall_effective(db))
 
 
 # ── 收件人涵蓋率：Super Admin 用自己帳密，一次從 AD 補齊負責人信箱 ──
@@ -2189,8 +2790,9 @@ async def api_ad_import(request: Request, db: Session = Depends(get_db), user: U
         if str(e) == "STALE":
             raise HTTPException(status_code=409, detail="預覽之後名單或帳號資料有變動，請重新預覽再套用")
         raise HTTPException(status_code=400, detail=str(e))
-    if body.apply:
+    if body.apply:   # 預覽只讀（P21）：暫停角色只在套用後做
         _audit_after_commit(db, username=who, action="ad_import", detail=adimport.summary_text(rep), ip=_client_ip(request))
+        _check_role_changes(db)
     return rep
 
 
@@ -2218,6 +2820,7 @@ def api_ad_import_confirm(body: AdPickIn, request: Request, db: Session = Depend
         res = adimport.confirm_pick(db, body.name, body.employee_id, body.batch_id, who)
     except adimport.ImportError_ as e:
         raise HTTPException(status_code=400, detail=str(e))
+    _check_role_changes(db)
     _audit_after_commit(db, username=who, action="ad_import_pick", target="owner:%s" % body.name[:80],
                        detail="employee_id=%s batch=%s %s" % (body.employee_id, body.batch_id, res["action"]),
                        ip=_client_ip(request))
@@ -2327,8 +2930,10 @@ def api_directory_person_save(body: PersonIn, request: Request, db: Session = De
                        detail="%s before=%s after=%s" % ("edit" if body.id else "add", before, {
                            "name": e.chinese_name, "department": e.department, "email": e.email, "enabled": e.enabled}),
                        ip=_client_ip(request))
-    return {"id": e.id, "name": e.chinese_name, "employee_id": e.employee_id, "department": e.department,
-            "email": e.email, "enabled": e.enabled, "source": e.source}
+    out = {"id": e.id, "name": e.chinese_name, "employee_id": e.employee_id, "department": e.department,
+           "email": e.email, "enabled": e.enabled, "source": e.source}
+    _check_role_changes(db)
+    return out
 
 
 @app.delete("/api/directory/groups/{gid}")
@@ -2354,6 +2959,8 @@ class MyWeeklyIn(BaseModel):
 def api_set_my_weekly(body: MyWeeklyIn, request: Request, db: Session = Depends(get_db),
                       user: User = Depends(require_login)):
     """部門窗口自行開/關『每週一自動收部門週報』。"""
+    if body.enabled and not access.perm_for(db, user).can_send:
+        raise HTTPException(status_code=403, detail="只有部門窗口或最高管理員可以開啟部門週報")
     u = db.get(User, user.id)
     if u is None:
         raise HTTPException(status_code=404, detail="帳號不存在")
@@ -2364,23 +2971,82 @@ def api_set_my_weekly(body: MyWeeklyIn, request: Request, db: Session = Depends(
     return {"weekly_report": bool(u.weekly_report)}
 
 
+class SendWeeklyIn(BaseModel):
+    request_id: Annotated[str, StringConstraints(max_length=64)] | None = None
+    expected_last_run_id: int | None = None
+
+
 @app.post("/api/send-weekly")
-def api_send_weekly(request: Request, only: str | None = None, db: Session = Depends(get_db),
-                    user: User = Depends(require_super)):
+def api_send_weekly(request: Request, body: SendWeeklyIn | None = None, only: str | None = None,
+                    db: Session = Depends(get_db), user: User = Depends(require_super)):
     """手動寄一次舊版部門週報（給有開「每週週報」的人）。only＝逗號分隔員編，只寄這些人。
     註：伺服器上從來沒有 cron 跑這支（2026-10-27 查證）；每週自動寄信改由 automail 排程負責。"""
+    old_page = _need_reload(body)
+    if old_page is not None:
+        return old_page
+    hooks = _send_hooks(request)
     cfg = appsettings.get_email_config(db)
     names = [x for x in (only or "").split(",") if x.strip()] or None
+    username = getattr(user, "username", None)     # 寄送中會 rollback，先取出
     try:
-        summary = mailer.send_weekly(db, cfg, only_usernames=names)
+        summary = mailer.send_weekly(db, cfg, only_usernames=names, request_id=body.request_id,
+                                     expected_last_run_id=body.expected_last_run_id, hooks=hooks,
+                                     by_user=username or "")
+    except automail.RunRefused as e:
+        return JSONResponse(status_code=409, content=e.body)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="send_weekly",
+    except OperationalError:
+        _audit_sent_but_busy(db, request, username, "send_weekly", "only=%d" % len(names or []))
+        raise
+    if summary["replayed"]:
+        return summary
+    missed = _audit_after_commit(db, swallow_all=True, username=username, action="send_weekly",
                        detail="sent=%d skipped=%d failed=%d" % (
-                           summary["sent"], summary["skipped"], summary["failed"]),
+                           summary["sent"], summary["skipped"], summary["failed"]) + _partial_note(summary),
                        ip=_client_ip(request))
     summary["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return summary
+
+
+# ── 寄送輪查詢（P18；只讀，不取鎖、不對帳）──
+@app.get("/api/send-weekly/status")
+def api_send_weekly_status(db: Session = Depends(get_db), user: User = Depends(require_super)):
+    """最近一輪週報（給 expected_last_run_id 用）。沒寄過兩欄都是 null。"""
+    rid = mailer.last_run_id(db, "weekly")
+    run = automail._run_row(db, rid) if rid else None
+    return {"last_run_id": rid, "run": mailer.run_view(db, run, dt.datetime.now()) if run is not None else None}
+
+
+@app.get("/api/mail-runs")
+def api_mail_runs(db: Session = Depends(get_db), user: User = Depends(require_write_role)):
+    """最高管理員看全部；部門窗口只看催辦：本部門有明細，全部門輪只有筆數。"""
+    viewer = _mail_viewer(user, db)
+    return {"items": mailer.recent_runs(db, dt.datetime.now(), viewer)}
+
+
+@app.get("/api/mail-runs/by-request/{request_id}")
+def api_mail_run_by_request(request_id: str, db: Session = Depends(get_db),
+                            user: User = Depends(require_write_role)):
+    """用請求識別碼查結果（網路中斷後）。只回本人送出的。"""
+    viewer = _mail_viewer(user, db)
+    run = db.execute(select(MailRun.__table__).where(
+        MailRun.request_id == request_id,
+        MailRun.by_user == (getattr(user, "username", None) or "")[:100])).one_or_none()
+    out = mailer.visible_run(db, run, dt.datetime.now(), viewer) if run is not None else None
+    if out is None:
+        raise HTTPException(status_code=404, detail="查無這次寄送")
+    return out
+
+
+@app.get("/api/mail-runs/{run_id}")
+def api_mail_run(run_id: int, db: Session = Depends(get_db), user: User = Depends(require_write_role)):
+    viewer = _mail_viewer(user, db)
+    run = automail._run_row(db, run_id)
+    out = mailer.visible_run(db, run, dt.datetime.now(), viewer, detail=True) if run is not None else None
+    if out is None:
+        raise HTTPException(status_code=404, detail="查無這次寄送")
+    return out
 
 
 # ── 每週自動寄信排程（Super Admin；2026-10-27）──
@@ -2394,7 +3060,9 @@ def _auto_mail_view(db: Session, user) -> dict:
                                                 cc_people=directory.windows_view(db, d.get("cc_people")),
                                                 escalate_people=directory.windows_view(db, d.get("escalate_people")))
                                            if isinstance(d, dict) else d for d in cfg.get("departments") or []]),
-        "state": automail.get_state(db),
+        "state": automail.state_view(db, now),
+        "last_run_id": automail.last_auto_run_id(db),
+        "this_week_stale": automail.this_week_stale(db, now),
         "server_now": now.isoformat(timespec="seconds"),
         "server_tz": now.astimezone().strftime("UTC%z"),
         "current_week": week, "this_week_status": automail.claim_status(db, week),
@@ -2463,7 +3131,7 @@ def api_auto_mail_put(body: dict, request: Request, db: Session = Depends(get_db
                            cfg["enabled"], cfg["weekday"], cfg["time"], cfg["catchup_until"],
                            cfg["dunning_days"], cfg["escalate_days"], len(cfg["alert_recipients"]), cfg["test_mode"],
                            ",".join(d["department"] for d in cfg["departments"] if d["enabled"]) or "（無）")
-                       + " 名單=" + ";".join("%s:窗口%s/CC%s+%s/主管%s+%s" % (
+                       + " 名單=" + ";".join("%s:窗口%s/CC:%s+%s/主管%s+%s" % (
                            d["department"], ",".join(w.get("employee_id", "") for w in d.get("windows") or []),
                            ",".join(w.get("employee_id", "") for w in d.get("cc_people") or []), len(d.get("cc") or []),
                            ",".join(w.get("employee_id", "") for w in d.get("escalate_people") or []), len(d.get("escalate_cc") or []))
@@ -2529,10 +3197,11 @@ def api_auto_mail_test(body: AutoMailTestIn, request: Request, db: Session = Dep
     dept = (body.department or "").strip()
     if dept not in query.departments(db):
         raise HTTPException(status_code=400, detail="請選擇部門")
-    s = automail.sample_test(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs, dept)
+    s = automail.sample_test(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs, dept,
+                             hooks=_send_hooks(request))
     missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_test",
                        detail="dept=%s to=%s sent=%d failed=%d %s" % (dept, ",".join(addrs), s["sent"], s["failed"],
-                                                                     s.get("error") or ""),
+                                                                     s.get("error") or "") + _partial_note(s),
                        ip=_client_ip(request))
     s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
@@ -2544,10 +3213,10 @@ def api_auto_mail_test_run(body: AutoMailTestIn, request: Request, db: Session =
     """完整測試寄送：跟正式一樣的每一封，全部改寄測試信箱。不佔用本週（週一正式寄送照常）。"""
     addrs = _test_addresses(body, user)
     s = automail.test_run(db, dt.datetime.now(), getattr(user, "username", None) or "", addrs,
-                          departments=body.departments)
+                          departments=body.departments, hooks=_send_hooks(request))
     missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_test_run",
                        detail="to=%s sent=%d failed=%d skipped=%d %s" % (
-                           ",".join(addrs), s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
+                           ",".join(addrs), s["sent"], s["failed"], s["skipped"], s.get("error") or "") + _partial_note(s),
                        ip=_client_ip(request))
     s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
@@ -2556,6 +3225,8 @@ def api_auto_mail_test_run(body: AutoMailTestIn, request: Request, db: Session =
 class AutoMailRunIn(BaseModel):
     confirm: bool = False
     force: bool = False
+    request_id: Annotated[str, StringConstraints(max_length=64)] | None = None   # 缺→400（舊網頁快取），不回 422
+    expected_last_run_id: int | None = None                                     # 欄位必須出現；沒寄過給 null
 
 
 @app.post("/api/auto-mail/run-now")
@@ -2564,14 +3235,22 @@ def api_auto_mail_run_now(body: AutoMailRunIn, request: Request, db: Session = D
     """立即寄出一次（正式）。需 confirm；會佔用本週（排程本週就不再寄），本週已寄過要 force。"""
     if not body.confirm:
         raise HTTPException(status_code=400, detail="請確認後再寄出（confirm）")
+    if not body.request_id or "expected_last_run_id" not in body.model_fields_set:
+        return JSONResponse(status_code=400, content={"detail": "請重新整理網頁", "code": "need_reload"})
     try:
-        s = automail.run_now(db, dt.datetime.now(), getattr(user, "username", None) or "", force=body.force)
+        s = automail.run_now(db, dt.datetime.now(), getattr(user, "username", None) or "", force=body.force,
+                             request_id=body.request_id, expected_last_run_id=body.expected_last_run_id,
+                             hooks=_send_hooks(request))
+    except automail.RunRefused as e:
+        return JSONResponse(status_code=409, content=e.body)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    if s["replayed"]:   # 同一個請求重送：沒有再寄，不重複記操作紀錄
+        return s
     missed = _audit_after_commit(db, swallow_all=True, username=getattr(user, "username", None), action="auto_mail_run_now",
                        detail="%sforce=%s sent=%d failed=%d skipped=%d %s" % (
                            "[測試模式] " if s["record"]["test_mode"] else "", body.force,
-                           s["sent"], s["failed"], s["skipped"], s.get("error") or ""),
+                           s["sent"], s["failed"], s["skipped"], s.get("error") or "") + _partial_note(s),
                        ip=_client_ip(request))
     s["record_pending"] = missed   # 只代表「操作紀錄沒寫入」
     return s
@@ -2601,6 +3280,8 @@ class LocalUserIn(BaseModel):
     display_name: str | None = None
     department: str | None = None
     note: str | None = None
+    approval_no: str | None = None   # 指派弱點管理員要核准單號＋原因
+    reason: str | None = None
 
 
 @app.post("/api/users/local")
@@ -2614,23 +3295,36 @@ def api_create_local_user(body: LocalUserIn, request: Request, db: Session = Dep
     if not body.password or len(body.password) < 4:
         raise HTTPException(status_code=400, detail="密碼至少 4 碼")
     role = body.role if body.role in (config.ROLE_SUPER, config.ROLE_DEPT_ADMIN, config.ROLE_USER) else config.ROLE_USER
+    pw_hash = security.hash_password(body.password)   # 較慢，在拿寫入鎖之前算好
+    _lock_admins(db, user)
     u = db.execute(select(User).where(User.username == uname)).scalars().first()
     created = u is None
     if u is None:
-        u = User(username=uname, is_active=True)
+        u = User(username=uname, is_active=True, role=config.ROLE_USER)
         db.add(u)
-    u.password_hash = security.hash_password(body.password)
-    u.role = role
+    before_role = config.canon_role(u.role)
+    u.password_hash = pw_hash
     u.is_active = True
     if body.display_name is not None:
         u.display_name = body.display_name.strip() or uname
     elif created and not u.display_name:
         u.display_name = uname
     if body.department is not None:
-        u.department = deptmap.clean(body.department) or None
-        u.department_source = deptmap.SRC_MANUAL if u.department else None
+        new_dept = deptmap.clean(body.department) or None
+        moved = not created and role == before_role and new_dept != (u.department or None) \
+            and _move_window(db, user, u, new_dept, _client_ip(request))
+        if not moved:
+            u.department = new_dept
+            u.department_source = deptmap.SRC_MANUAL if u.department else None
     if body.note is not None:
         u.note = body.note.strip() or None
+    if role != before_role:
+        # 原本就有指派紀錄的角色（管理員／窗口）一律走撤銷：鎖、最後一位管理員保護、紀錄標撤銷
+        if role == config.ROLE_DEPT_ADMIN and not u.department and before_role not in roles.GRANTABLE:
+            u.role = role
+        else:
+            _role_change(db, lambda: _switch_role(db, user, u, before_role, role, body.approval_no,
+                                                  body.reason, _client_ip(request)))
     db.commit()
     _audit_after_commit(db, username=getattr(user, "username", None), action="local_user",
                        target=f"user:{uname}", detail=f"{'create' if created else 'update'} role={role}",
@@ -2641,6 +3335,8 @@ def api_create_local_user(body: LocalUserIn, request: Request, db: Session = Dep
 
 class SeedTestIn(BaseModel):
     password: str
+    approval_no: str | None = None   # 會建出一個弱點管理員 → 要核准單號＋原因
+    reason: str | None = None
 
 
 @app.post("/api/users/seed-test")
@@ -2658,8 +3354,15 @@ def api_seed_test_users(body: SeedTestIn, request: Request, db: Session = Depend
         if u is not None:
             out.append({"username": uname, "status": "exists"})
             continue
-        db.add(User(username=uname, display_name=disp, role=role, is_active=True,
-                    password_hash=security.hash_password(body.password)))
+        nu = User(username=uname, display_name=disp, role=config.ROLE_USER, is_active=True,
+                  password_hash=security.hash_password(body.password))
+        db.add(nu)
+        db.flush()
+        if role == config.ROLE_SUPER:
+            _role_change_nocommit(db, lambda: roles.grant(db, user.username, nu, role, None, body.approval_no,
+                                                          body.reason, _client_ip(request)))
+        else:
+            nu.role = role
         created += 1
         out.append({"username": uname, "status": "created"})
     if created:
@@ -2673,33 +3376,72 @@ def api_seed_test_users(body: SeedTestIn, request: Request, db: Session = Depend
 def api_delete_user(user_id: int, request: Request, db: Session = Depends(get_db),
                     user: User = Depends(require_super)):
     """刪除帳號（Super Admin）。防呆：不能刪自己、不能刪最後一個啟用中的 Super Admin。
-    AD 帳號刪掉後，該員下次登入會重新自動建立（回到預設一般角色）。"""
+    AD 帳號刪掉後，該員下次登入會重新自動建立（回到預設一般角色）。
+    在 AD 設定 Super Admin 清單裡的帳號不能刪：角色紀錄會跟著刪掉，下次 AD 登入查無紀錄就自己升回管理員。"""
+    _lock_admins(db, user)
     u = db.get(User, user_id)
     if u is None:
         raise HTTPException(status_code=404, detail="帳號不存在")
     if getattr(user, "id", None) == u.id:
         raise HTTPException(status_code=400, detail="不能刪除你自己正在使用的帳號")
-    if config.canon_role(u.role) == config.ROLE_SUPER:
-        others = db.execute(select(func.count(User.id)).where(
-            User.role.in_((config.ROLE_SUPER, "admin")), User.is_active.is_(True),
-            User.id != u.id)).scalar() or 0
-        if others == 0:
-            raise HTTPException(status_code=400, detail="這是最後一個 Super Admin，不能刪除（否則沒人能管理）")
+    listed = {str(x).strip().casefold() for x in appsettings.get_ad_config(db).get("super_admins") or []} - {""}
+    if listed & {(u.username or "").strip().casefold(), (u.employee_id or "").strip().casefold()}:
+        raise HTTPException(status_code=400, detail="此帳號在 AD 設定的 Super Admin 清單內，請先從清單移除再刪除")
+    if roles.is_last_admin(db, u):
+        raise HTTPException(status_code=400, detail="這是最後一個 Super Admin，不能刪除（否則沒人能管理）")
     uname = u.username
-    db.delete(u)   # UserSession 以 FK ondelete=CASCADE 連帶清除
+    from .models import RoleGrant
+    for g in db.execute(select(RoleGrant).where(RoleGrant.user_id == u.id)).scalars().all():
+        g.status, g.revoked_by, g.revoked_at = "revoked", user.username, dt.datetime.now()
+    db.flush()
+    db.delete(u)   # UserSession、role_grant 以 FK ondelete=CASCADE 連帶清除（指派歷程留在操作紀錄）
     db.commit()
     _audit_after_commit(db, username=getattr(user, "username", None), action="delete_user",
                        target=f"user:{uname}", ip=_client_ip(request))
     return {"deleted": True, "username": uname}
 
 
+def _log_export(db: Session, user, request: Request, kind: str, condition: str, count: int) -> None:
+    """匯出與列印都留紀錄：誰、何時、什麼條件、幾筆（W23）。"""
+    _audit_after_commit(db, username=getattr(user, "username", None), action="export",
+                        detail="%s count=%d %s" % (kind, count, names.collapse(condition)[:200]), ip=_client_ip(request))
+
+
+class ExportLogIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: str
+    condition: str | None = None
+    count: int = 0
+
+
+@app.post("/api/export/log")
+def api_export_log(body: ExportLogIn, request: Request, db: Session = Depends(get_db),
+                   user: User = Depends(require_view)):
+    """畫面端產生的 CSV／列印：由前端回報留紀錄（筆數是畫面回報值）。"""
+    if body.kind not in ("csv", "print"):
+        raise HTTPException(status_code=400, detail="未知類型")
+    _log_export(db, user, request, body.kind, body.condition or "", max(0, body.count))
+    return {"ok": True}
+
+
 @app.get("/api/export")
-def api_export(batch_id: int | None = None, department: str | None = None,
-               db: Session = Depends(get_db)):
-    """原封匯出 xlsx：欄位與來源 1:1，缺值標『無原始資料』，另附管理摘要頁。可依部門篩選。"""
+def api_export(request: Request, batch_id: int | None = None, department: str | None = None,
+               db: Session = Depends(get_db), user: User = Depends(require_view)):
+    """原封匯出 xlsx：欄位與來源 1:1，缺值標『無原始資料』，另附管理摘要頁。可依部門篩選。
+    只含看得到的範圍；一般使用者不能整份匯出（W23）。"""
+    if not (_open_mode(db) or access.perm_for(db, user).can_export_all):
+        raise HTTPException(status_code=403, detail="權限不足：一般使用者不能整份匯出")
     wb, filename = export.build_workbook(db, batch_id=batch_id, department=department)
     data = export.to_bytes(wb)
     disp = f"attachment; filename*=UTF-8''{quote(filename)}"
+    q = db.execute(select(func.count(Finding.id)).where(Finding.batch_id == (batch_id or batchedit.latest_batch_id(db)))) \
+        if not department or department == "全部" else db.execute(select(func.count(Finding.id)).where(
+            Finding.batch_id == (batch_id or batchedit.latest_batch_id(db)), Finding.department == department))
+    total = q.scalar() or 0
+    if query.VIEW_SCOPE.get() is not None:
+        rows_ = db.execute(select(Finding).where(Finding.batch_id == (batch_id or batchedit.latest_batch_id(db)))).scalars().all()
+        total = sum(1 for f in export.visible_rows(db, batch_id or batchedit.latest_batch_id(db), rows_) if (not department or department in ("全部", f.department)))
+    _log_export(db, user, request, "xlsx", "batch=%s department=%s" % (batch_id or "最新", department or "全部"), total)
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2713,17 +3455,36 @@ class ExportRowsIn(BaseModel):
 
 
 @app.post("/api/export/rows")
-def api_export_rows(body: ExportRowsIn, db: Session = Depends(get_db)):
+def api_export_rows(body: ExportRowsIn, request: Request, db: Session = Depends(get_db), user: User = Depends(require_view)):
     """清單完整匯出（xlsx）：原檔欄序、日期／數字型別還原、不換行，承辦欄接在最後，可整段貼回原 Excel。"""
     if not body.ids:
         raise HTTPException(status_code=400, detail="沒有要匯出的資料")
     if len(body.ids) > 20000:
         raise HTTPException(status_code=400, detail="一次最多 20000 筆")
-    allowed = {f.id for f in db.execute(select(Finding).where(Finding.id.in_(body.ids))).scalars().all()
-               if query._in_view(f)}   # 登入範圍外的不匯
+    found = db.execute(select(Finding).where(Finding.id.in_(body.ids))).scalars().all()
+    ok, history = True, set()   # history＝只給當批內容的舊列（現行承辦欄清空）
+    if query.VIEW_SCOPE.get() is not None:
+        lb = batchedit.latest_batch_id(db)
+        latest = _latest_rows(db)
+        changes.load_ownership(db)
+        for f in found:
+            if f.batch_id == lb:   # 現行的列：同身分每一列都要看得到
+                ok = ok and query._in_view(f) and _can_read(user, latest.get(cases.key_str(f)), db)
+                continue
+            got = changes.old_row_access(f)   # 舊批的列：跟比較畫面同一套
+            ok = ok and got is not None
+            if got == "history":
+                history.add(f.id)
+    if not ok:   # 混到看不到的列＝整批擋下（W23）
+        raise HTTPException(status_code=403, detail="權限不足：清單裡有你看不到範圍的弱點，不能匯出")
+    allowed = {f.id for f in found}
     info = {}
     rb = query._row_builder(db, dt.date.today())
     for f in db.execute(select(Finding).where(Finding.id.in_(list(allowed)))).scalars().all():
+        if f.id in history:
+            prog = changes.snap_progress_of(db, f.batch_id, f)
+            info[f.id] = {"progress": logic.progress_display(prog) or None}
+            continue
         d = rb(f)
         info[f.id] = {"progress": logic.progress_display(d["progress"]) or None,
                       "progress_state": d["progress_state"], "target_date": d["target_date"], "track_note": d["track_note"]}
@@ -2732,6 +3493,7 @@ def api_export_rows(body: ExportRowsIn, db: Session = Depends(get_db)):
         import re as _re
         filename = _re.sub(r'[\\/:*?"<>|]', "_", body.title)[:80] + ".xlsx"
     disp = f"attachment; filename*=UTF-8''{quote(filename)}"
+    _log_export(db, user, request, "xlsx-rows", "勾選清單", len(allowed))
     return Response(content=export.to_bytes(wb),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": disp})
