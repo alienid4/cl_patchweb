@@ -317,3 +317,47 @@ def test_manual_rollback_reopens_stuck_service(mp, tmp_path):
 def test_stop_wait_longer_than_systemd_default(mp):
     # systemd 預設 90 秒才強制收掉卡住的服務；等得比它短會把本來停得掉的判成失敗
     assert int(re.search(r"^STOP_WAIT=(\d+)", mp.PATCH_SH, re.M).group(1)) > 90
+
+
+@pytest.mark.parametrize("me,ok", [
+    ({"authenticated": False, "open_write": False}, True),    # 已開登入：401 是正常的
+    ({"authenticated": False, "open_write": True}, False),    # 免登入卻回 401：有問題
+    (None, False),                                            # 問不到 /api/me：不放行
+])
+def test_verify_login_mode_accepts_401_only_when_login_required(mp, tmp_path, me, ok):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            code, body = 200, "window.APP_VERSION = 'V1.01';"
+            if self.path == "/api/health":
+                body = json.dumps({"status": "ok", "auto_mail": {"enabled": False}})
+            elif self.path == "/api/summary":
+                code, body = 401, "{}"
+            elif self.path == "/api/me":
+                code, body = (200, json.dumps(me)) if me else (500, "x")
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        script = tmp_path / "verify.py"
+        script.write_text(_heredoc(mp.PATCH_SH, 'cat > "$BACKUP/verify.py"'), encoding="utf-8")
+        # pid 用本測試程序：非 Linux 沒有 /proc 時「持續在跑」那關不在本測試範圍
+        r = subprocess.run([sys.executable, str(script), "http://127.0.0.1:%d" % srv.server_port,
+                            "1.01", "5", "", "1"], capture_output=True, encoding="utf-8",
+                           env={**os.environ, "PYTHONUTF8": "1"}, timeout=60)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    if ok:
+        assert "已開登入" in r.stdout and "要 200" not in r.stdout, r.stdout + r.stderr
+    else:
+        assert r.returncode == 1 and "要 200" in r.stdout, r.stdout + r.stderr
+
+
+def test_patch_sh_reads_db_with_new_code_after_upgrade(mp):
+    assert "query.summary(s)" in mp.PATCH_SH
