@@ -84,6 +84,11 @@ class Perm:
         return self.write_own and self.owns(owner, owner_emp)
 
     @property
+    def personal_only(self) -> bool:
+        """純一般使用者（只有 R5，沒有任何其他角色）：只有「我的弱點」與回報頁（W80）。"""
+        return self.roles == ("R5",)
+
+    @property
     def can_write(self) -> bool:
         return self.write_all or bool(self.write_depts) or self.write_own
 

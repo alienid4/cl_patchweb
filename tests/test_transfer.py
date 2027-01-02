@@ -383,9 +383,10 @@ def test_excel_third_party_flags_conflict(client, engine, world, owner, dept):
     assert [x["host"] for x in cf] == ["h1"] and cf[0]["excel"] == "%s／%s" % (dept, owner)
     _login(client, "winB")
     assert len(client.get("/api/transfers/conflicts").json()["items"]) == 1
-    for who in ("winA", "u_li"):
-        _login(client, who)
-        assert client.get("/api/transfers/conflicts").json()["items"] == []
+    _login(client, "winA")
+    assert client.get("/api/transfers/conflicts").json()["items"] == []
+    _login(client, "u_li")
+    assert client.get("/api/transfers/conflicts").status_code == 403   # W80：一般使用者沒有轉單頁
     _login(client, "winA")
     r = client.post("/api/transfers/conflicts/resolve", json={"item_ids": [cf[0]["item_id"]], "choice": "excel"})
     assert r.json()["done"] == 0
@@ -412,8 +413,11 @@ def test_resolve_conflict(client, engine, world, choice, expected):
 # ── 紀錄 ──
 def test_record_visible_to_both_units_only(client, world):
     no = _transfer(client, [world["h1"], world["h2"]])["transfer_no"]
-    for who, n in (("winA", 1), ("winB", 1), ("boss", 1), ("u_c", 0)):
+    for who, n in (("winA", 1), ("winB", 1), ("boss", 1), ("u_c", None)):
         _login(client, who)
+        if n is None:   # W80：一般使用者沒有轉單紀錄
+            assert client.get("/api/transfers").status_code == 403
+            continue
         items = client.get("/api/transfers").json()["items"]
         assert len(items) == n, who
         if n:
@@ -422,7 +426,7 @@ def test_record_visible_to_both_units_only(client, world):
                 no, "甲部／王大明", "乙部／李小華", "業務移交", 2, 2)
             assert t["at"] and t["by"] == "甲窗口"
     _login(client, "u_c")
-    assert client.get("/api/transfers/%d" % no).status_code == 404
+    assert client.get("/api/transfers/%d" % no).status_code == 403   # W80：一般使用者沒有轉單頁
 
 
 # ── 實跑情境：20 筆、統計、催辦預覽收件人、整批收回 ──

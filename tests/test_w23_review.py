@@ -226,7 +226,9 @@ def test_unresolved_list_assign_and_todo(client, engine, monkeypatch):
 def test_dept_query_has_port(client, engine, monkeypatch):
     _same_name(client, engine)
     monkeypatch.setattr(config, "NO_AUTH", False)
-    _as(client, "u1")
+    with factory(engine)() as s:
+        security.create_user(s, "qwin", "pw12345", role="dept_admin", display_name="查詢窗口", department=A)
+    _as(client, "qwin")
     item = client.get("/api/dept-query?q=h1").json()["items"][0]
     assert (item["host"], item["port"]) == ("h1", "443")
 

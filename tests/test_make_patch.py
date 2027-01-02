@@ -361,3 +361,37 @@ def test_verify_login_mode_accepts_401_only_when_login_required(mp, tmp_path, me
 
 def test_patch_sh_reads_db_with_new_code_after_upgrade(mp):
     assert "query.summary(s)" in mp.PATCH_SH
+
+
+def test_two_bases_one_package(mp, tmp_path, monkeypatch):
+    # 同一包給兩個舊版本：版號都記下來，兩邊改過的檔都要收
+    first = mp.base
+    _write(mp.repo, "APP/frontend/config/version.js", b"window.APP_VERSION = 'V1.02';\n")
+    _write(mp.repo, "APP/webvuln/extra.py", b"C = 1\n")
+    _git(mp.repo, "add", "-A")
+    _git(mp.repo, "commit", "-q", "-m", "third")
+    out = tmp_path / "two"
+    monkeypatch.setattr(sys, "argv", ["make_patch.py", "HEAD~1", str(out), "--also-base=" + first])
+    mp.main()
+    (tgz,) = out.glob("patch_*.tar.gz")
+    with tarfile.open(tgz) as tf:
+        top = tf.getmembers()[0].name
+        assert tf.extractfile(f"{top}/BASE_VERSION").read() == b"1.01\n1.00\n"
+        assert {"files/webvuln/extra.py", "files/webvuln/main.py", "files/deploy/run.sh"} <= _names(tf)
+        assert "webvuln/old_name.py" in tf.extractfile(f"{top}/DELETE.txt").read().decode()
+
+
+@pytest.mark.parametrize("installed,ok", [("3.004", True), ("3.005", True), ("3.003", False), ("3.00", False), ("", False)])
+def test_patch_sh_accepts_only_listed_bases(mp, tmp_path, installed, ok):
+    bash = _bash()
+    if not bash:
+        pytest.skip("沒有 bash")
+    sh = mp.PATCH_SH
+    block = sh[sh.index('BASE_VERS="$('):sh.index("# DELETE.txt 整份先檢查")]
+    (tmp_path / "BASE_VERSION").write_bytes(b"3.004\n3.005\n")
+    script = f'HERE=.; OLD_VER="{installed}"; NEW_VER=3.006\n{block}\necho PASSED\n'
+    (tmp_path / "check.sh").write_bytes(script.encode("utf-8"))
+    r = subprocess.run([bash, "check.sh"], cwd=tmp_path, capture_output=True, encoding="utf-8", errors="replace")
+    assert ("PASSED" in r.stdout) is ok, r.stdout + r.stderr
+    if not ok:
+        assert "V3.004 或 V3.005" in r.stdout

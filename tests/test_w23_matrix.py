@@ -16,6 +16,8 @@ DEPT_READ = ("r1", "r2", "r3", "r4")       # 看得到整個甲部
 ALL_READ = ("r1", "r2")                    # 看得到全公司
 WRITE_OWN = ("r1", "r4", "r5")
 WRITE_DEPT = ("r1", "r4")
+NOT_R5 = ("r1", "r2", "r3", "r4")         # W80：純一般使用者拿掉的功能
+WRITE_NOT_R5 = ("r1", "r4")
 
 # (方法, 路由樣板, 實際網址, 內容, 可用角色)。{own}＝甲部、r5 名下；{peer}＝甲部、別人名下；{other}＝乙部
 ENTRIES = []
@@ -25,14 +27,16 @@ def E(method, route, allow, url=None, body=None):
     ENTRIES.append((method, route, url or route, body, allow))
 
 
-for r in ("/api/sheets", "/api/departments", "/api/owners", "/api/reconcile", "/api/owner-summary", "/api/summary",
-          "/api/findings", "/api/ranking", "/api/sla", "/api/close-stats", "/api/trend", "/api/snapshot",
-          "/api/batches", "/api/compare", "/api/compare/rows", "/api/snapshot-meta", "/api/matrix",
-          "/api/stage-stats", "/api/report", "/api/cases", "/api/me", "/api/batch-edits", "/api/transfers",
-          "/api/transfers/conflicts", "/api/my-activity", "/api/directory/status", "/api/directory/departments"):
+for r in ("/api/departments", "/api/owners", "/api/findings", "/api/snapshot", "/api/snapshot-meta", "/api/me",
+          "/api/directory/status", "/api/batch-edits"):
     E("GET", r, ALL)
-E("GET", "/api/dept-query", ALL, "/api/dept-query?q=h1")
-E("GET", "/api/directory/search", ALL, "/api/directory/search?q=王一")
+for r in ("/api/sheets", "/api/reconcile", "/api/owner-summary", "/api/summary", "/api/ranking", "/api/sla",
+          "/api/close-stats", "/api/trend", "/api/batches", "/api/compare", "/api/compare/rows", "/api/matrix",
+          "/api/stage-stats", "/api/report", "/api/cases", "/api/transfers",
+          "/api/transfers/conflicts", "/api/my-activity", "/api/directory/departments"):
+    E("GET", r, NOT_R5)
+E("GET", "/api/dept-query", NOT_R5, "/api/dept-query?q=h1")
+E("GET", "/api/directory/search", NOT_R5, "/api/directory/search?q=王一")
 E("GET", "/api/health", ALL)
 
 # 寄送輪查詢（P18）：能寄信的角色才看得到；週報狀態限弱點管理員
@@ -57,8 +61,8 @@ E("GET", "/api/findings/{finding_id}/raw", ALL_READ, "/api/findings/{other}/raw"
 
 # 貼上申請表（W25）：唯讀角色擋；能改哪些列由內容逐筆判斷（test_w23_merge）
 sheet = {"text": "IP\t處理進度\n10.0.0.1\t處理中"}
-E("POST", "/api/table-import/preview", WRITE_OWN, body=sheet)
-E("POST", "/api/table-import/apply", WRITE_OWN, body=sheet)
+E("POST", "/api/table-import/preview", WRITE_NOT_R5, body=sheet)
+E("POST", "/api/table-import/apply", WRITE_NOT_R5, body=sheet)
 
 # 回報與許願池（W22）：登入就能用；處理與設定限弱點管理員
 E("GET", "/api/feedback", ALL)
@@ -101,8 +105,8 @@ E("POST", "/api/batch-edits/{batch_no}/undo", WRITE_OWN, "/api/batch-edits/999/u
 tr = {"ids": ["{own}"], "owner": "李二", "department": A, "reason": "測", "expect": {}}
 E("POST", "/api/transfers/preview", WRITE_DEPT, body=tr)
 E("POST", "/api/transfers", WRITE_DEPT, body=tr)
-E("GET", "/api/transfers/{transfer_no}", ALL, "/api/transfers/999")
-E("POST", "/api/transfers/{transfer_no}/undo", WRITE_OWN, "/api/transfers/999/undo")
+E("GET", "/api/transfers/{transfer_no}", NOT_R5, "/api/transfers/999")
+E("POST", "/api/transfers/{transfer_no}/undo", WRITE_NOT_R5, "/api/transfers/999/undo")
 E("POST", "/api/transfers/conflicts/resolve", WRITE_DEPT, body={"item_ids": [999], "choice": "excel"})
 
 # 寄信

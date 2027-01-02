@@ -56,9 +56,7 @@ def _apply(client, text, pre, **choices):
 def test_paste_plain_user_cannot_reassign(client, world, who_to):
     login(client, "plain")
     text = "IP\t弱點編號\t負責人\n%s\tp2\t%s" % (IP2, who_to)
-    pre = _paste(client, text)
-    item = pre["groups"][0]["items"][0]
-    assert item["outcome"] == "blocked" and "部門窗口" in item["error"] and pre["can_apply"] is False
+    assert client.post("/api/table-import/preview", json={"text": text}).status_code == 403   # W80：一般使用者不能貼表
     assert finding(world, "p2").owner == "李四" and finding(world, "p2").owner_emp == E4
 
 

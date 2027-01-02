@@ -346,11 +346,7 @@ def test_activity_owner_after_transfer_keeps_only_own_bulk_name(client, engine, 
     _activity_setup(client, engine, monkeypatch)
     _transfer(client)
     _login(client, "u_wang")
-    for action, _, d in _activity(client):
-        if action == "attach_bulk":
-            assert ".pdf" in d            # 本人的批次紀錄照舊
-        else:
-            assert d in ("上傳了佐證", "刪除了佐證"), (action, d)
+    assert client.get("/api/my-activity").status_code == 403   # W80：一般使用者沒有操作紀錄頁
 
 
 def test_activity_window_in_scope(client, engine, monkeypatch, uploads):

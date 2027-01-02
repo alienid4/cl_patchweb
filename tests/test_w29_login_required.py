@@ -95,10 +95,16 @@ def test_logged_in_scope_same_on_list_export_stats(client, engine, monkeypatch, 
     else:
         cells = _export_cells(client)
         assert "h-mine" in cells and "h-other" not in cells
+    removed = ("/api/cases", "/api/summary", "/api/report") if who == "wang" else ()   # W80：一般使用者拿掉的功能
+    for url in removed:
+        assert client.get(url).status_code == 403, url
     for url in ("/api/snapshot?full=1", "/api/cases", "/api/summary", "/api/report", "/api/owners"):
+        if url in removed:
+            continue
         body = client.get(url)
         assert body.status_code == 200 and "h-other" not in body.text and "他人" not in body.text, url
-    assert client.get("/api/summary").json() and client.get("/api/reconcile").status_code == 200
+    if not removed:
+        assert client.get("/api/summary").json() and client.get("/api/reconcile").status_code == 200
     client.post("/api/logout")
     assert client.get("/api/findings").status_code == 401
 

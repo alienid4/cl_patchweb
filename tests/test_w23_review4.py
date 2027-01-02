@@ -220,7 +220,7 @@ def test_gone_rows_can_still_be_exported(client, engine, monkeypatch, who):
     monkeypatch.setattr(config, "NO_AUTH", False)
     login(client, who)
     r = client.post("/api/export/rows", json={"ids": [old]})
-    assert r.status_code == 200, r.text
+    assert r.status_code == (403 if who == "u1" else 200), r.text   # W80：一般使用者沒有比較畫面，舊批的列不給
 
 
 def test_window_compare_keeps_opening_numbers(client, engine, monkeypatch):

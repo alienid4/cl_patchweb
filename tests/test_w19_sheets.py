@@ -23,4 +23,7 @@ def test_sheet_list_follows_scope(client, engine, monkeypatch):
         client.cookies.clear()
         assert client.post("/api/login", json={"username": who, "password": "pw12345"}).status_code == 200
         assert [s["name"] for s in client.get("/api/snapshot").json()["sheets"]] == want
+        if who == "own":   # W80：一般使用者沒有總覽
+            assert client.get("/api/sheets").status_code == 403
+            continue
         assert [s["sheet_key"] for s in client.get("/api/sheets").json()] == want

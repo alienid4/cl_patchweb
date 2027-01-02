@@ -750,3 +750,15 @@ body.modal-open { overflow: hidden; }
 
 /* [網頁版加] 左側大項收合箭頭 */
 .webext-chev{float:right;font-size:22px;line-height:1;opacity:.9;cursor:pointer;padding:0 6px;margin-top:-2px}   /* 使用者 2026-10-06：箭頭太小，放大好點 */
+
+/* [網頁版加] 純一般使用者的「我的弱點」（W80）：左欄收窄、表格折行，1366 寬不用左右捲 */
+body.wx-personal .sheet-nav { flex-basis: 190px; }
+.wx-mine-count { font-size: 24px; font-weight: 700; margin: 4px 0 10px; }
+.tracking-table.wx-mine { min-width: 0; }
+.tracking-table.wx-mine th, .tracking-table.wx-mine td { padding: 9px 8px; font-size: 15.5px; white-space: normal; overflow-wrap: anywhere; text-align: left; vertical-align: top; }
+.tracking-table.wx-mine th { overflow-wrap: normal; word-break: keep-all; }
+.tracking-table.wx-mine td:nth-child(1), .tracking-table.wx-mine td:nth-child(4), .tracking-table.wx-mine td:nth-child(5),
+.tracking-table.wx-mine td:nth-child(6), .tracking-table.wx-mine td:last-child { white-space: nowrap; overflow-wrap: normal; }
+.tracking-table.wx-mine td:nth-child(2) { min-width: 130px; }
+.tracking-table.wx-mine td:nth-child(7) { min-width: 190px; }
+.tracking-table.wx-mine tr.wx-late td { color: #c0392b; background: #fdecea; font-weight: 600; }

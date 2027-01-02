@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
@@ -137,6 +138,16 @@ _PUBLIC_API = frozenset({"/api/health", "/api/login", "/api/logout", "/api/me"})
 _API_DOCS = frozenset({app.docs_url, app.redoc_url, app.openapi_url, app.swagger_ui_oauth2_redirect_url})
 
 
+# 純一般使用者（只有 R5）拿掉的功能，後端一併 403（W80，使用者 2027-01-02：只看自己的弱點，其他都看不到）。
+# 總覽／週報／查核／批次比較／查同部門落點／貼上申請表／其他功能裡的紀錄／轉單／名錄搜尋。回報與許願池保留。
+_PERSONAL_BLOCKED = re.compile(
+    r"/api/(summary|owner-summary|ranking|sla|matrix|stage-stats|sheets|report|close-stats|trend|reconcile|batches|cases"
+    r"|dept-query|my-activity|directory/search|directory/departments"
+    r"|(compare|table-import|transfers)(/.*)?)/?")
+_PERSONAL_DENIED = "權限不足：一般使用者只能看自己名下的弱點"
+_NOT_MINE = "（已不在你名下）"
+
+
 @app.middleware("http")
 async def _view_scope(request: Request, call_next):
     """登入者能看的範圍（見 access.Scope／query.VIEW_SCOPE）；沒登入又不是免登入模式 → 401。只套在 /api/；非免登入模式另外關掉說明頁。"""
@@ -153,7 +164,12 @@ async def _view_scope(request: Request, call_next):
                 user = security.get_session_user(db, request.cookies.get(config.SESSION_COOKIE))
                 if user is None and path not in _PUBLIC_API:
                     return JSONResponse(status_code=401, content={"detail": "請先登入"})
-                sc = access.scope_for(db, user)
+                perm = None if user is None else access.perm_for(db, user)
+                sc = None if perm is None else perm.scope
+                if perm is not None and perm.personal_only:
+                    if _PERSONAL_BLOCKED.fullmatch(path):
+                        return JSONResponse(status_code=403, content={"detail": _PERSONAL_DENIED})
+                    request.state.personal_only = True
         finally:
             gen.close()
     tok = query.VIEW_SCOPE.set(sc)
@@ -489,6 +505,7 @@ def api_me(user: User | None = Depends(current_user), db: Session = Depends(get_
             "todo": {"roles": alerts, "unresolved": len(identity.unresolved(db)) + len(directory.disabled_owner_rows(db))}
             if perm.write_all else None,
             "roles": list(perm.roles), "home": perm.home,
+            "personal_only": not open_mode and perm.personal_only,
             "can_write": open_mode or perm.can_write, "can_send": open_mode or perm.can_send,
             "can_export_all": open_mode or perm.can_export_all,
             "read_departments": None if (open_mode or perm.view_all) else sorted(perm.read_depts),
@@ -612,7 +629,9 @@ def api_sheets(db: Session = Depends(get_db)):
 
 
 @app.get("/api/departments")
-def api_departments(db: Session = Depends(get_db)):
+def api_departments(request: Request, db: Session = Depends(get_db)):
+    if getattr(request.state, "personal_only", False):   # 只給自己弱點所在的部門
+        return sorted({f.department for f in query._latest_findings(db) if f.department})
     return query.departments(db)
 
 
@@ -858,16 +877,19 @@ def api_delete_batch(batch_id: int, request: Request, db: Session = Depends(get_
 
 
 @app.get("/api/snapshot-meta")
-def api_snapshot_meta(db: Session = Depends(get_db)):
+def api_snapshot_meta(request: Request, db: Session = Depends(get_db)):
     """輕量：最新批次識別（匯入時間/檔名/列數），供前端快取判斷『資料換了沒』，免下載整包 snapshot。"""
     b = query.latest_batch(db)
     if not b:
         return {"batch_id": None, "imported_at": None, "source_file": None, "row_count": 0,
                 "rules_version": logic.RULES_VERSION, "batch_rules_version": None}
     dd = importcheck.data_date(b.source_file)
+    rows = b.row_count
+    if getattr(request.state, "personal_only", False):   # 不給全公司筆數
+        rows = len(query._latest_findings(db))
     return {"batch_id": b.id,
             "imported_at": b.imported_at.isoformat() if b.imported_at else None,
-            "source_file": b.source_file, "row_count": b.row_count,
+            "source_file": b.source_file, "row_count": rows,
             "data_date": dd.isoformat() if dd else None,
             # 規則版本（V2.110）：兩個不同＝最新一批是舊規則算的，管理者開頁時前端會就地重算
             "rules_version": logic.RULES_VERSION, "batch_rules_version": b.rules_version,
@@ -1352,14 +1374,21 @@ def api_batch_edits(db: Session = Depends(get_db), user: User = Depends(require_
 
 
 @app.get("/api/batch-edits/{batch_no}")
-def api_batch_edit_detail(batch_no: int, db: Session = Depends(get_db), user: User = Depends(require_view)):
+def api_batch_edit_detail(batch_no: int, request: Request, db: Session = Depends(get_db),
+                          user: User = Depends(require_view)):
     d = batchedit.detail(db, _own_batch(db, user, batch_no), _is_super(user))
+    if getattr(request.state, "personal_only", False):   # 以前當窗口時改的列可能已是別人的（W80）
+        rows = _latest_rows(db)
+        for it, out in zip(batchedit.items_of(db, batch_no), d["items"]):
+            if not _can_read(user, rows.get(it.vuln_key), db):
+                out.update(host=_NOT_MINE, name=_NOT_MINE, changes=[])
     return _named(_actor_namer(db, user), d, "username", "reverted_by")
 
 
 @app.post("/api/batch-edits/{batch_no}/undo")
 def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(get_db),
                         user: User = Depends(require_write_role)):
+    personal = getattr(request.state, "personal_only", False)
     b = _own_batch(db, user, batch_no)
     rows = _latest_rows(db)
     uname, owner_name = getattr(user, "username", None), b.username
@@ -1371,8 +1400,13 @@ def api_batch_edit_undo(batch_no: int, request: Request, db: Session = Depends(g
             return None
         return _may_reassign(db, actor)
 
-    return batchedit.undo(db, b, uname, rows, lambda f: _scope_ok_now(db, user, f), _client_ip(request),
-                          reassign_denied=_REASSIGN_DENIED, recheck=recheck)
+    out = batchedit.undo(db, b, uname, rows, lambda f: _scope_ok_now(db, user, f), _client_ip(request),
+                         reassign_denied=_REASSIGN_DENIED, recheck=recheck)
+    if personal:   # 以前當窗口時改的列可能已是別人的：沒權限的不回主機與弱點名稱（W80）
+        for k in out.get("kept", []):
+            if k.get("reason") in ("沒有權限", "已不在最新一批資料裡"):
+                k["host"] = k["name"] = _NOT_MINE
+    return out
 
 
 # ── 整批轉單（W26）：負責人與部門一起換、轉單紀錄、整批收回。不寄任何信 ──
@@ -3471,7 +3505,8 @@ def api_export_rows(body: ExportRowsIn, request: Request, db: Session = Depends(
             if f.batch_id == lb:   # 現行的列：同身分每一列都要看得到
                 ok = ok and query._in_view(f) and _can_read(user, latest.get(cases.key_str(f)), db)
                 continue
-            got = changes.old_row_access(f)   # 舊批的列：跟比較畫面同一套
+            # 舊批的列：跟比較畫面同一套；一般使用者沒有比較畫面，舊列可能已是別人的，一律不給（W80）
+            got = None if getattr(request.state, "personal_only", False) else changes.old_row_access(f)
             ok = ok and got is not None
             if got == "history":
                 history.add(f.id)

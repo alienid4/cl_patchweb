@@ -26,7 +26,7 @@ def test_work_pages_show_own_rows_with_english_name_suffix(client, engine, monke
     seed(client, engine)
     monkeypatch.setattr(config, "NO_AUTH", False)
     login(client)
-    assert client.get("/api/report").json()["unresolved"] == 2   # 修前 0：承辦作業整個是空的
+    assert len(client.get("/api/findings").json()) == 2   # 修前 0：承辦作業整個是空的
 
 
 def test_snapshot_follows_same_scope(client, engine, monkeypatch):
@@ -47,10 +47,18 @@ def test_anonymous_cannot_read(client, engine, monkeypatch):
     assert client.get("/api/me").status_code == 200
 
 
+def _window(engine, name="win", dept="資訊架構部"):   # 一般使用者沒有查同部門落點（W80）
+    with sessionmaker(bind=engine, expire_on_commit=False, class_=Session)() as s:
+        security.create_user(s, name, "pw12345", role="dept_admin", display_name="窗口" + name, department=dept)
+
+
 def test_dept_query_only_listed_columns_and_logged(client, engine, monkeypatch):
     seed(client, engine)
+    _window(engine)
     monkeypatch.setattr(config, "NO_AUTH", False)
     login(client)
+    assert client.get("/api/dept-query?q=10.30").status_code == 403
+    login(client, "win")
     assert client.get("/api/dept-query").status_code == 400          # 沒給條件不列
     assert client.get("/api/dept-query?q=a").status_code == 400
     r = client.get("/api/dept-query?q=10.30")
@@ -64,8 +72,8 @@ def test_dept_query_only_listed_columns_and_logged(client, engine, monkeypatch):
 def test_dept_query_not_other_department(client, engine, monkeypatch):
     seed(client, engine)
     with sessionmaker(bind=engine, expire_on_commit=False, class_=Session)() as s:
-        security.create_user(s, "other", "pw12345", role="user", display_name="虛竹", department="網路部")
-        security.create_user(s, "nodept", "pw12345", role="user", display_name="無名")
+        security.create_user(s, "other", "pw12345", role="dept_admin", display_name="虛竹", department="網路部")
+        security.create_user(s, "nodept", "pw12345", role="dept_admin", display_name="無名")
     monkeypatch.setattr(config, "NO_AUTH", False)
     login(client, "other")
     assert client.get("/api/dept-query?q=10.30").json()["count"] == 0

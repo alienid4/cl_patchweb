@@ -53,6 +53,10 @@ def test_moved_out_rows_export_with_current_fields_blank(client, engine, monkeyp
     old = _moved_by_excel(client, engine)
     monkeypatch.setattr(config, "NO_AUTH", False)
     login(client, who)
+    if who == "u1":   # W80：一般使用者沒有比較畫面，舊批的列一律不給
+        assert client.get("/api/compare/rows?side=minus&metric=unresolved").status_code == 403
+        assert _export(client, [old]).status_code == 403
+        return
     minus = client.get("/api/compare/rows?side=minus&metric=unresolved").json()
     assert [r["id"] for r in minus] == [old]
     r = _export(client, [old])

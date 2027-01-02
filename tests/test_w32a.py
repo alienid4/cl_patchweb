@@ -50,10 +50,10 @@ def test_old_batch_follows_assignment_like_compare(client, engine, monkeypatch):
 
     boss = nums()
     assert boss == (1, (2, 1), (2, 1), (2, 1))
-    login(client, "E1")
-    assert nums() == boss
-    login(client, "E2")      # 另一位同名的人：舊批新批都看不到
-    assert nums() == (0, (0, 0), (0, 0), (0, 0))
+    for who, n in (("E1", 3), ("E2", 0)):   # 一般使用者沒有比較／週報（W80）；清單照指定分，同名的另一位看不到
+        login(client, who)
+        assert client.get("/api/compare").status_code == 403
+        assert len(client.get("/api/findings?status=全部").json()) == n, who
 
 
 # ── 中-2 附帶：其中一位停用，不可自動歸給剩下那位 ──

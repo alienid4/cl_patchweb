@@ -97,7 +97,7 @@ def world(client, engine, monkeypatch):
 
 
 # ── 操作紀錄 ──
-@pytest.mark.parametrize("viewer", [AUDIT, WIN, NONAME, PLAIN])
+@pytest.mark.parametrize("viewer", [AUDIT, WIN, NONAME])   # 一般使用者沒有操作紀錄頁（W80）
 def test_activity_shows_names_only(client, world, viewer):
     login(client, viewer)
     r = _ok(client.get("/api/my-activity?limit=2000"))

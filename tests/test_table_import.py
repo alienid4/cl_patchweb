@@ -5,6 +5,8 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import re
+
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -371,6 +373,7 @@ def _super(engine):
 
 
 def test_no_permission_rows_are_counted_not_shown(data, engine, monkeypatch):
+    _allow_personal_paste(monkeypatch)
     cred = _user(engine, "u1", "user", "王大明", "甲部")
     monkeypatch.setattr(config, "NO_AUTH", False)
     assert data.post("/api/login", json=cred).status_code == 200
@@ -1039,8 +1042,15 @@ def _login(client, engine, monkeypatch, name, role, display, dept):
     assert client.post("/api/login", json=cred).status_code == 200
 
 
+def _allow_personal_paste(monkeypatch):
+    """W80 起一般使用者整個不能用貼表（test_w80_personal 驗）；這幾條驗的是貼表本身逐列的權限判斷，先拿掉那道擋。"""
+    from webvuln import main as m
+    monkeypatch.setattr(m, "_PERSONAL_BLOCKED", re.compile(r"(?!)"))
+
+
 def _f7_first_user_then_window(client, engine, monkeypatch, second_dept):
     """一列兩台：王大明只寫得進第一台，第二台被擋；之後甲部窗口重貼同一份要能補寫。回傳第一次的套用結果。"""
+    _allow_personal_paste(monkeypatch)
     _import(client, [_row("10.0.1.1", owner="陳小美", dept="乙部"), _row("10.0.1.2", **second_dept)])
     _people(engine)
     text = T("10.0.1.1-2\tp1\t處理中\t陳小美\t乙部\t移交", head=F7_HEAD)

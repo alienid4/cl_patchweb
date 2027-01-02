@@ -149,9 +149,13 @@ def test_search_masking_permissions_and_open_mode(client, session, engine, monke
     monkeypatch.setattr(config, "FORCE_OPEN", False)
     f = sessionmaker(bind=engine, expire_on_commit=False, class_=Session)
     with f() as s:
-        security.create_user(s, "u1", "pw12345", role="user", display_name="甲")
+        security.create_user(s, "u1", "pw12345", role="dept_admin", display_name="甲", department="資訊架構部")
+        security.create_user(s, "r5", "pw12345", role="user", display_name="丙")
         security.create_user(s, "s1", "pw12345", role="super_admin", display_name="乙")
     monkeypatch.setattr(config, "NO_AUTH", False)
+    client.post("/api/login", json={"username": "r5", "password": "pw12345"})
+    assert client.get("/api/directory/search", params={"q": "陳小美"}).status_code == 403   # W80：一般使用者不能搜名錄
+    client.post("/api/logout")
     client.post("/api/login", json={"username": "u1", "password": "pw12345"})
     it = client.get("/api/directory/search", params={"q": "陳小美"}).json()["items"][0]
     assert it["employee_id"] == "****0001" and "90000001" not in str(it)

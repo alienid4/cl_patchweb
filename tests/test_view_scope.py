@@ -35,8 +35,7 @@ def test_view_scope_by_role(client, engine, monkeypatch):
     _login(client, "u1")   # 一般使用者：只看自己負責的 2 筆
     rows = client.get("/api/findings").json()
     assert sorted(r["owner"] for r in rows) == ["段譽", "段譽"]
-    rep = client.get("/api/report").json()
-    assert rep["unresolved"] == 2
+    assert client.get("/api/report").status_code == 403   # W80：一般使用者沒有週報
 
     _login(client, "d1")   # 部門窗口：自己部門 4 筆
     assert len(client.get("/api/findings").json()) == 4

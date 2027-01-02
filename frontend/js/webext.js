@@ -187,7 +187,9 @@
       try { var r = await fetch('/api/snapshot-meta', { cache: 'no-store' }); if (r.ok) m = await r.json(); } catch (e) {}
       var batchChanged = m && (m.batch_id !== _meta.batch_id || m.ov_sig !== _meta.ov_sig || m.imported_at !== _meta.imported_at);
       if (batchChanged || _loadedDay !== _todayKey()) {
-        if (await loadFromServer()) {
+        if (me.personal_only) {   // 沒有整包快照可重載：重抓清單就好
+          if (m) { _meta = m; _loadedDay = _todayKey(); showDataFile(m.source_file); refreshGov(); }
+        } else if (await loadFromServer()) {
           if (batchChanged) UI.toast('伺服器資料已更新為「' + (m.source_file || '') + '」，畫面已重新載入', 'info');
           postLoadChecks();
         }
@@ -2075,7 +2077,7 @@
     if (_dirStatus && !_dirStatus.failed && !force) return _dirStatus;
     try { _dirStatus = await jget('/api/directory/status'); }
     catch (e) { _dirStatus = { active: false, failed: true, warning: '名錄狀態讀取失敗' }; }
-    try { var dd = await jget('/api/directory/departments'); _dirDepts = dd.items || []; } catch (e) { _dirDepts = null; }
+    try { var dd = me.personal_only ? null : await jget('/api/directory/departments'); _dirDepts = dd && (dd.items || []); } catch (e) { _dirDepts = null; }
     return _dirStatus;
   }
   // opts: {initial, placeholder, groups(預設 true), onPick}
@@ -2541,7 +2543,7 @@
     if (who) {
       if (me.authenticated) {
         // 看得到的範圍跟著角色（後端 VIEW_SCOPE 擋），這裡講清楚，免得以為資料少了
-        var scopeTxt = !me.read_departments ? '' : (me.read_departments.length ? '；只顯示 ' + me.read_departments.join('、') + ' 的弱點'
+        var scopeTxt = me.personal_only ? '；只顯示你名下的弱點' : !me.read_departments ? '' : (me.read_departments.length ? '；只顯示 ' + me.read_departments.join('、') + ' 的弱點'
           : '；清單與統計只算你名下的，同部門別人的請用「查同部門落點」');
         who.textContent = '歡迎 ' + (me.display_name || me.username) + '（' + _roleLabel(me.roles) + '）登入' + scopeTxt + online;
       } else if (me.open_write) {
@@ -6014,16 +6016,53 @@
     inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') run(); });
   }
 
+  // 純一般使用者（W80）：畫面只有自己名下的未結弱點。逾期的排最前面；欄位少到 1366 寬不用左右捲
+  // <wxMine>
+  function mineSort(rows) {
+    function late(r) { return r.overdue_days > 0 ? r.overdue_days : 0; }
+    return rows.slice().sort(function (a, b) {
+      if (late(a) !== late(b)) return late(b) - late(a);
+      var x = a.effective_due || '9999', y = b.effective_due || '9999';
+      return x < y ? -1 : x > y ? 1 : 0;
+    });
+  }
+  function mineAction(r) {
+    var p = r.progress || '';
+    if (p === '等複掃') return '已回報結案申請中：等資安複掃確認';
+    if (p === '展延送審中' || p === '例外送審中') return '申請已送出：等資安核准（核准前仍算未結）';
+    if (p === '要申請展延' || p === '要申請例外') return '送出' + p.slice(3) + '申請，送出後把進度改成「' + p.slice(3) + '送審中」';
+    var next = r.stage === '首次展延中' ? '例外' : '展延';
+    if (r.overdue_days > 0) return '已逾期：立即修補' + (r.stage === '例外管理中' ? '' : '；修不完就提' + next + '申請');
+    if (r.apply_bucket === 'app') return '展延／例外已核准：到期日前修好';
+    if (r.should_apply) return '快到期：修好它；來不及就先提' + next + '申請';
+    if (p === '處理中') return '修補中：修好後把進度改成「結案申請中」';
+    return '安排修補：修好後把進度改成「結案申請中」';
+  }
+  // </wxMine>
   async function renderMineInto(host) {
     if (!host) return;
-    host.innerHTML = '';
     var rows;
     try { rows = await jget('/api/findings?status=' + encodeURIComponent('未結案')); }
-    catch (e) { host.appendChild(U.el('p', { class: 'empty-hint', text: '讀不到資料，請重新整理。' })); return; }
-    var box = U.el('div'); host.appendChild(box);
-    if (!reportTable(box, '我的弱點（未結案）', rows, renderMineInto, false)) {
-      box.appendChild(U.el('p', { class: 'empty-hint', text: '目前沒有你名下的未結弱點。' }));
-    }
+    catch (e) { host.innerHTML = ''; host.appendChild(U.el('p', { class: 'empty-hint', text: '讀不到資料，請重新整理。' })); return; }
+    host.innerHTML = '';
+    if (!rows.length) { host.appendChild(U.el('p', { class: 'wx-mine-count', text: '目前沒有要處理的' })); return; }
+    rows = mineSort(rows);
+    var head = headWithListExport('你有 ' + rows.length + ' 筆要處理', function () { return rows; });
+    head.firstChild.className = 'wx-mine-count';
+    host.appendChild(head);
+    var table = U.el('table', { class: 'tracking-table wx-mine' });
+    table.appendChild(U.el('thead', {}, [U.el('tr', {}, ['#', '主機與埠', '弱點名稱', '風險', '到期日', '逾期天數', '現在要做什麼', '操作'].map(function (h) {
+      return U.el('th', { text: h }); }))]));
+    table.appendChild(U.el('tbody', {}, rows.map(function (r, i) {
+      var late = r.overdue_days > 0;
+      return U.el('tr', late ? { class: 'wx-late' } : {}, [
+        U.el('td', { text: String(i + 1) }), U.el('td', { text: r.host || '' }), U.el('td', { text: r.name || r.plugin_id || '' }),
+        U.el('td', { text: r.severity || '' }), U.el('td', { text: r.effective_due || '—' }),
+        U.el('td', { text: late ? String(r.overdue_days) : '—' }), U.el('td', { text: mineAction(r) }),
+        opsCell(r, function () { renderMineInto(host); }),
+      ]);
+    })));
+    host.appendChild(table); makeSortable(table);
   }
 
   // 部門窗口的首頁（承辦作業）：本部門未結弱點，直接改負責人／進度、寄本部門的信
@@ -6250,9 +6289,30 @@
     if (nav && window.MutationObserver) {
       new MutationObserver(function () {
         // 原本重建 nav(換部門/結案狀態)會清掉我的大項→此時收起我的檢視、還原原本流程，再重新注入
-        if (!nav.querySelector('.webext-navgroup')) { hideWebextView(); injectNavGroup(); }
+        if (!nav.dataset.personal && !nav.querySelector('.webext-navgroup')) { hideWebextView(); injectNavGroup(); }
       }).observe(nav, { childList: true });
     }
+  }
+
+  async function startPersonal() {
+    // 這台瀏覽器若留著單機版的本機資料（main.js 會先畫出來），清掉重載
+    if (_lsGet('vulnDashboard.v2') !== null) { await clearLocalData(); location.reload(); return; }
+    await clearLocalData();
+    document.body.classList.add('wx-personal');
+    var nav = document.getElementById('sheet-nav');
+    nav.dataset.personal = '1';
+    nav.innerHTML = '';
+    var item = { label: '我的弱點', render: renderMineInto };
+    var b = U.el('button', { class: 'sheet-item nav-summary webext-navitem wx-mine-nav', title: item.label },
+      [U.el('span', { class: 'sheet-name', text: item.label })]);
+    b.addEventListener('click', function () { showWebextView(item, b); });
+    nav.appendChild(b);
+    fbInjectNav();
+    ['upload-section', 'header-search', 'more-btn'].forEach(function (id) { var el = document.getElementById(id); if (el) el.classList.add('hidden'); });
+    document.getElementById('main-content').classList.remove('hidden');
+    if (UI.setWatermarkUser) UI.setWatermarkUser((me.display_name || me.username) + '（' + me.username + '）');
+    showWebextView(item, b);
+    try { var m = await jget('/api/snapshot-meta'); _meta = m; _loadedDay = _todayKey(); showDataFile(m.source_file); } catch (e) {}
   }
 
   function start() {
@@ -6271,6 +6331,7 @@
         }
         dropBoot(); openLogin(); return;
       }
+      if (me.personal_only) return startPersonal().then(dropBoot);
       return loadFromServer().then(function (ok) {   // 有伺服器資料就自動載入
         if (!ok && up) up.classList.remove('hidden');   // 沒資料→回到上傳畫面
         dropBoot();
@@ -6612,7 +6673,7 @@
 
   function fbInjectNav() {
     var nav = document.getElementById('sheet-nav');
-    if (!nav || nav.querySelector('.wx-fb-nav') || !nav.querySelector('.webext-navgroup')) return;   // 等承辦作業大項先注入
+    if (!nav || nav.querySelector('.wx-fb-nav') || !(nav.dataset.personal || nav.querySelector('.webext-navgroup'))) return;   // 等承辦作業大項先注入
     var b = U.el('button', { class: 'sheet-item nav-summary webext-navitem wx-fb-nav', title: 'Bug 回報與許願池' },
       [U.el('span', { class: 'sheet-name', text: 'Bug 回報與許願池' })]);
     b._webextHooked = true;   // 不要被掛上「點了就收起承辦檢視」
